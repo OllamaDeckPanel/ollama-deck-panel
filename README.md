@@ -6,6 +6,8 @@
 
 **有没有 GPU 都能用**：没有显卡的服务器会自动以纯 CPU 模式运行，模型推荐列表会按本机内存标注“CPU 流畅 / 可用 / 较慢”。
 
+**也能装在 Vast.ai 这类 Docker 容器里**：没有 systemd 时自动进入容器模式，由面板直接管理 Ollama；装完马上给一个 Cloudflare 临时地址（`https://xxx.trycloudflare.com`），不用开放端口就能打开面板，之后再绑定自己的域名。
+
 - 单个二进制 + SQLite，零外部依赖；前端打包在程序里
 - 兼容 OpenAI 接口，Open WebUI、LobeChat、Cherry Studio、各类 SDK 填地址和密钥即可用
 - Ollama 被锁定只监听本机，所有外部请求都要经过网关的 IP 规则和密钥校验
@@ -19,7 +21,21 @@ Ubuntu 22.04+ / Debian 12+，amd64 或 arm64，需要 root：
 curl -fsSL https://raw.githubusercontent.com/OllamaDeckPanel/ollama-deck-panel/main/scripts/install.sh | sudo bash
 ```
 
-脚本会自动下载最新版本，安装 Ollama（官方脚本）和 cloudflared，注册 systemd 服务。结束时打印面板地址和**初始化码**，浏览器打开 `http://服务器IP:9090`，用初始化码创建管理员即可。
+脚本会自动下载最新版本，安装 Ollama（官方脚本）和 cloudflared，注册 systemd 服务，并开一个 Cloudflare 临时地址。结束时打印面板地址（局域网地址 + `https://xxx.trycloudflare.com` 临时地址）和**初始化码**，打开任意一个，用初始化码创建管理员即可。不想要临时地址加 `--no-quick-tunnel`，之后也可以在「外网访问」页随时开关。
+
+### 在 Vast.ai（或其他没有 systemd 的容器）上安装
+
+在实例的终端里（Vast 默认就是 root）执行同一条命令，不需要 `sudo`：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/OllamaDeckPanel/ollama-deck-panel/main/scripts/install.sh | bash
+```
+
+- 自动识别为容器模式：面板以 root 运行，Ollama 由面板直接启动（`ollama serve`，只听 127.0.0.1），GPU 实例会自动用上显卡。
+- 装完会打印 `https://xxx.trycloudflare.com/?code=初始化码`，直接在浏览器打开即可，不需要在 Vast 模板里映射端口。
+- 实例重启后自动启动：如果有 `/root/onstart.sh`（Vast 会在每次启动时执行），脚本会把 `/usr/local/bin/ollamadeck-start` 加进去；没有的话在模板的 On-start Script 里加这一行。
+- 临时地址每次重启都会变。长期使用请到「外网访问」绑定自己的域名，并填写“面板子域名”（例如 `panel.example.com`），之后就可以关掉临时地址。
+- 日志：`tail -f /var/log/ollamadeck.log`；模型默认存在 `/root/.ollama/models`，可在「Ollama 服务」里改成持久化磁盘（如 `/workspace/ollama-models`）。
 
 带参数安装（例如面板只听本机、关闭局域网入口）：
 
@@ -52,6 +68,8 @@ tar xzf ollamadeck-*-linux.tar.gz && cd ollamadeck-*/ && sudo ./install.sh
 | `--skip-cloudflared` | 不安装 cloudflared |
 | `--proxy http://IP:端口` | 下载时走代理 |
 | `--version v0.1.0` | 安装指定版本（默认最新） |
+| `--no-quick-tunnel` | 安装后不自动开 Cloudflare 临时地址 |
+| `--container` | 强制使用容器模式（没有 systemd 时会自动启用） |
 | `--uninstall [--purge]` | 卸载（`--purge` 同时删除数据；Ollama 和模型不动） |
 
 ## 功能一览
@@ -61,12 +79,13 @@ tar xzf ollamadeck-*-linux.tar.gz && cd ollamadeck-*/ && sudo ./install.sh
 | Ollama | 一键安装/升级（可选版本）、启停、查看日志、可视化配置运行参数（常驻时长、并发、上下文、模型目录、代理等） |
 | 模型 | 已装列表、拉取（带进度）、推荐目录（按内存/CPU 标注）、详情、复制、删除、预加载/卸载 |
 | 自定义模型 | 表单或 Modelfile 创建派生模型；上传或从服务器路径导入 GGUF，可选重新量化 |
-| API 密钥 | 创建/吊销/过期时间；限制可用模型、每分钟请求数、并发；密钥级 IP 白名单；模型管理权限默认关闭 |
+| API 密钥 | 创建/吊销/过期时间；限制可用模型、每分钟请求数、并发；密钥级 IP 白名单；**附加提示词**（自动加到每次调用的系统提示词后面）；模型管理权限默认关闭 |
 | IP 访问控制 | 全局允许/拒绝规则（IPv4/IPv6/CIDR），公网与局域网入口分开设置；局域网免密钥；规则测试 |
-| 外网访问 | Cloudflare Tunnel：粘贴 API Token 自动建隧道 + DNS；或手动粘贴隧道 Token；连通测试；解除绑定自动清理 |
+| 外网访问 | 临时地址（trycloudflare，面板/API 各一个开关）；Cloudflare Tunnel：粘贴 API Token 自动建隧道 + DNS，可随时添加/更换面板域名；或手动粘贴隧道 Token；连通测试；解除绑定自动清理 |
+| 资源监控 | CPU、内存、磁盘空间、磁盘读写、网络、NVIDIA GPU（利用率/显存/温度）的实时图表，保留最近 30 分钟；容器里按容器的资源限额计算 |
 | 用量与日志 | Token 用量按天/密钥/模型统计；请求日志（不存内容）；管理操作审计 |
-| 用户 | 管理员与普通用户；普通用户只管理自己的密钥、看自己的用量 |
-| 试一试 | 面板内流式对话，可随时停止；显示思考过程、首字延迟和 tokens/秒；离开页面对话不丢 |
+| 用户 | 管理员与普通用户；可为每个用户限定可用模型、设置**预设提示词**（作用于他在面板里的对话和他的所有密钥）；普通用户登录后可直接在「试一试」里对话 |
+| 试一试 | 面板内流式对话，可随时停止；显示思考过程、首字延迟和 tokens/秒；离开页面对话不丢；**可发送图片和视频**（视觉模型，视频在浏览器里抽帧）；显示模型能力 |
 | ollama.com 账号 | 在面板里登录/退出 ollama.com（拉取云端模型、私有模型需要） |
 | 找回模型 | 扫描服务器上其他目录（如 `~/.ollama/models`）里用终端下载的模型，一键导入到 Ollama 服务 |
 
@@ -84,7 +103,7 @@ tar xzf ollamadeck-*-linux.tar.gz && cd ollamadeck-*/ && sudo ./install.sh
 
 ## 系统要求
 
-- Ubuntu 22.04+ 或 Debian 12+，amd64 或 arm64，systemd
+- Ubuntu 22.04+ 或 Debian 12+，amd64 或 arm64；有 systemd 的服务器，或 Vast.ai 等没有 systemd 的 Docker 容器
 - 内存：纯 CPU 跑 1.5B 模型至少 4 GB，跑 4B 建议 8 GB，跑 7–8B 建议 16 GB
 - 能访问 ollama.com、github.com（装 Ollama 和 cloudflared 用；网络不好可加 `--proxy`）
 
@@ -104,13 +123,31 @@ tar xzf ollamadeck-*-linux.tar.gz && cd ollamadeck-*/ && sudo ./install.sh
 
 6. **外网访问**（可选）：见下一节。
 
+## 图片和视频
+
+「试一试」可以上传、粘贴或拖入图片和视频，交给**视觉模型**（例如 `qwen2.5vl`、`gemma3`、`llava`、`minicpm-v`，模型页拉取后能力里会显示“看图”）。
+
+- 图片会在浏览器里压缩到 1280px 以内再发送。
+- Ollama 不能直接读视频，面板会在浏览器里按时间均匀截取 4–12 帧，连同时间点一起作为图片发给模型。
+- **输出目前只能是文字**（描述、问答、OCR、总结等）。Ollama 在 Linux 上还不支持生成图片或视频（它的文生图目前只是 macOS 上的实验功能，Linux 版会返回 “image generation models are not currently supported”）。
+- 通过 API 调用时，OpenAI 格式的 `image_url`（base64）和 Ollama 原生的 `images` 字段都可以直接用。
+
+## 预设提示词
+
+- **用户预设提示词**（「用户」页 → 模型与提示词）：这个用户在面板里的对话、以及他所有 API 密钥的调用，都会自动把这段内容附加到系统提示词后面。
+- **密钥附加提示词**（创建/编辑密钥时填写）：只对这个密钥生效，排在用户预设之后。
+- 生效接口：`/v1/chat/completions`、`/api/chat`（附加到第一条 system 消息后，没有就新加一条）、`/api/generate`（附加到 `system` 字段）。向量接口不受影响。
+- 注意：请求里带了 system 消息时，模型 Modelfile 里自带的 SYSTEM 会被覆盖，这是 Ollama 本身的行为。
+
 ## 绑定 Cloudflare 域名
 
-前提：域名已经托管在 Cloudflare。
+前提：域名已经托管在 Cloudflare。还没有域名时，可以先用「外网访问」页的**临时地址**（trycloudflare，不需要账号，但每次重启会变、有并发限制，不适合生产）。
 
 **自动配置（推荐）**：在 Cloudflare 创建一个 API Token，权限为 `Account · Cloudflare Tunnel · Edit` 和 `Zone · DNS · Edit`（Zone 范围可只选这个域名）。在面板「外网访问」粘贴 Token → 选域名 → 填子域名（如 `ai`）→ 创建。面板会自动建隧道、写入口规则和 DNS、启动 cloudflared。完成后点“测试公网连通”，看到 401 提示即表示整条链路已通（未带密钥被网关拒绝，说明请求确实到了网关）。
 
 **手动模式**：自己在 Cloudflare Zero Trust 里建隧道，Public Hostname 的服务填 `http://127.0.0.1:8080`，把隧道 Token 粘贴到面板即可。
+
+**面板域名**：创建时填“面板子域名”，或者绑定以后在「外网访问」里随时添加/更换，面板就能通过 `https://panel.example.com` 长期访问。强烈建议在 Cloudflare Zero Trust → Access 里给它加一层登录保护。绑好之后可以把临时地址关掉。
 
 解除绑定时，自动模式会把 Cloudflare 上的隧道和 DNS 记录一起删掉。
 
@@ -134,7 +171,7 @@ tar xzf ollamadeck-*-linux.tar.gz && cd ollamadeck-*/ && sudo ./install.sh
 | 任何有效密钥 | `/v1/models` `/api/tags` `/api/show` `/api/version` `/api/ps`（列表按密钥可用模型过滤） |
 | 模型管理（默认关，仅管理员可授予） | `/api/pull` `/api/create` `/api/delete` `/api/copy` `/api/push` `/api/blobs/*` |
 
-面板用户分两种：**管理员**管理一切；**普通用户**只能看模型、管理自己的密钥、看自己的用量。
+面板用户分两种：**管理员**管理一切；**普通用户**可以在「试一试」里和模型对话、管理自己的密钥、看自己的用量（可用模型和预设提示词由管理员设置）。
 
 ## 用量统计
 
@@ -166,6 +203,8 @@ sudo ollamadeck reset-password admin 新密码
 sudo ollamadeck reset-acl               # 清空全局 IP 规则
 ```
 
+容器模式（Vast.ai 等）没有 systemctl：日志 `tail -f /var/log/ollamadeck.log`，重启面板 `pkill -f '/usr/local/bin/ollamadeck serve'; sleep 1; /usr/local/bin/ollamadeck-start`，Ollama 的启停和日志都在面板「Ollama 服务」页。
+
 配置文件：`/etc/ollamadeck/ollamadeck.env`（监听地址等，改完 `sudo systemctl restart ollamadeck`）
 数据目录：`/var/lib/ollamadeck`（SQLite 数据库 + 主密钥，备份复制整个目录）
 Ollama 覆盖配置：`/etc/systemd/system/ollama.service.d/ollamadeck.conf`（由面板生成）
@@ -179,9 +218,12 @@ Ollama 覆盖配置：`/etc/systemd/system/ollama.service.d/ollamadeck.conf`（�
 - 面板会检查 11434 是否意外监听在非本机地址并告警。
 - **面板端口不要直接暴露到公网。** 如需外网管理，可在绑定域名时填“面板子域名”，并在 Cloudflare Zero Trust 里给它加 Access 登录保护。
 
-## 已知限制（v0.1）
+## 已知限制（v0.3）
 
-- 只支持单机；Docker 部署、多版本 Ollama 并存、面板自升级、2FA、按 Token 配额都还没有。
+- 只支持单机；多版本 Ollama 并存、面板自升级、2FA、按 Token 配额都还没有。
+- 不能生成图片/视频（Ollama 在 Linux 上不支持），只能看图/看视频帧后输出文字。
+- 容器模式下面板以 root 运行（容器本身就是隔离边界）。
+- 资源监控只在内存里保留最近 30 分钟；GPU 监控只支持 NVIDIA（需要 nvidia-smi）。
 - 不帮你安装显卡驱动，只检测和提示。
 - GGUF 浏览器上传不支持断点续传；经 Cloudflare 访问面板时单次上传上限 100 MB，大文件请在局域网上传或用“服务器路径”导入。分卷 GGUF 需先合并。
 - 面板“安装 Ollama”使用官方在线脚本；国内镜像尚未内置，可在「设置」里配置代理。

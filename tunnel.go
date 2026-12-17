@@ -478,3 +478,109 @@ func (tm *TunnelManager) test(ctx context.Context) (bool, string) {
 	}
 	return false, fmt.Sprintf("返回 %d：%s（DNS 刚创建时可能需要等 1–2 分钟）", resp.StatusCode, strings.TrimSpace(string(b)))
 }
+
+// setPanelHostname adds (sub != "") or removes (sub == "") the panel hostname on an
+// API-mode tunnel that is already bound, so the panel can get its own fixed domain later.
+func (tm *TunnelManager) setPanelHostname(ctx context.Context, sub string, force bool) (*TunnelConfig, error) {
+	c, ok := tm.config()
+	if !ok {
+		return nil, errors.New("还没有绑定隧道")
+	}
+	if c.Mode != "api" {
+		return nil, errors.New("手动模式请在 Cloudflare 后台为隧道添加 Public Hostname，Service 填 http://" + localPanelAddr(tm.app.cfg.PanelAddr))
+	}
+	tok, err := tm.app.decrypt(c.APITokenEnc)
+	if err != nil {
+		return nil, errors.New("读取已保存的 Cloudflare Token 失败")
+	}
+	var zone cfZone
+	if err := cfAPI(ctx, tok, "GET", "/zones/"+c.ZoneID, nil, &zone); err != nil {
+		return nil, err
+	}
+	sub = strings.ToLower(strings.TrimSpace(sub))
+	newHost := ""
+	if sub != "" {
+		if !reSub.MatchString(sub) {
+			return nil, errors.New("子域名格式错误")
+		}
+		newHost = sub + "." + zone.Name
+		if newHost == c.Hostname {
+			return nil, errors.New("面板子域名不能和 API 子域名相同")
+		}
+	}
+	if newHost == c.PanelHostname {
+		return c, nil
+	}
+	// write the new ingress first
+	ingress := []map[string]any{{"hostname": c.Hostname, "service": "http://" + tm.app.cfg.TunnelAddr, "originRequest": map[string]any{}}}
+	if newHost != "" {
+		ingress = append(ingress, map[string]any{"hostname": newHost, "service": "http://" + localPanelAddr(tm.app.cfg.PanelAddr)})
+	}
+	ingress = append(ingress, map[string]any{"service": "http_status:404"})
+	listRecs := func(h string) ([]string, error) {
+		var recs []struct {
+			ID string `json:"id"`
+		}
+		if err := cfAPI(ctx, tok, "GET", "/zones/"+c.ZoneID+"/dns_records?name="+h, nil, &recs); err != nil {
+			return nil, err
+		}
+		ids := []string{}
+		for _, r := range recs {
+			ids = append(ids, r.ID)
+		}
+		return ids, nil
+	}
+	if newHost != "" {
+		ids, err := listRecs(newHost)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) > 0 && !force {
+			return nil, fmt.Errorf("DNS 记录 %s 已存在。换一个子域名，或勾选“覆盖已有记录”", newHost)
+		}
+		for _, id := range ids {
+			if err := cfAPI(ctx, tok, "DELETE", "/zones/"+c.ZoneID+"/dns_records/"+id, nil, nil); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := cfAPI(ctx, tok, "PUT", "/accounts/"+c.AccountID+"/cfd_tunnel/"+c.TunnelID+"/configurations", map[string]any{"config": map[string]any{"ingress": ingress}}, nil); err != nil {
+		return nil, err
+	}
+	// remove the old panel record
+	if c.PanelHostname != "" {
+		if ids, err := listRecs(c.PanelHostname); err == nil {
+			keep := []string{}
+			for _, id := range c.DNSRecordIDs {
+				drop := false
+				for _, o := range ids {
+					if o == id {
+						drop = true
+					}
+				}
+				if drop {
+					cfAPI(ctx, tok, "DELETE", "/zones/"+c.ZoneID+"/dns_records/"+id, nil, nil)
+				} else {
+					keep = append(keep, id)
+				}
+			}
+			c.DNSRecordIDs = keep
+		}
+	}
+	if newHost != "" {
+		var rec struct {
+			ID string `json:"id"`
+		}
+		if err := cfAPI(ctx, tok, "POST", "/zones/"+c.ZoneID+"/dns_records", map[string]any{
+			"type": "CNAME", "name": newHost, "content": c.TunnelID + ".cfargotunnel.com", "proxied": true, "comment": "OllamaDeck panel",
+		}, &rec); err != nil {
+			return nil, err
+		}
+		c.DNSRecordIDs = append(c.DNSRecordIDs, rec.ID)
+	}
+	c.PanelHostname = newHost
+	if err := tm.app.setSettingJSON("tunnel", c); err != nil {
+		return nil, err
+	}
+	return c, nil
+}

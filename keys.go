@@ -24,20 +24,48 @@ type APIKey struct {
 	LastUsedIP     *string  `json:"last_used_ip"`
 	CreatedAt      int64    `json:"created_at"`
 	IPRules        []IPRule `json:"ip_rules"`
+	SystemPrompt   string   `json:"system_prompt"`
+	// from the owning user
+	UserPrompt        string   `json:"user_system_prompt"`
+	UserAllowedModels []string `json:"user_allowed_models"`
+}
+
+const maxPresetPrompt = 16000
+
+func cleanModels(in []string) []string {
+	out := []string{}
+	for _, m := range in {
+		if m = strings.TrimSpace(m); m != "" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// presetPrompt is what gets appended to calls made with this key: the user's preset, then the key's.
+func (k *APIKey) presetPrompt() string {
+	var parts []string
+	for _, p := range []string{k.UserPrompt, k.SystemPrompt} {
+		if p = strings.TrimSpace(p); p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 var validScopes = map[string]bool{"inference": true, "embed": true, "models:write": true}
 
-const keyCols = `k.id,k.user_id,u.username,k.name,k.prefix,k.scopes,k.allowed_models,k.rpm_limit,k.max_concurrency,k.expires_at,k.revoked_at,k.last_used_at,k.last_used_ip,k.created_at`
+const keyCols = `k.id,k.user_id,u.username,k.name,k.prefix,k.scopes,k.allowed_models,k.rpm_limit,k.max_concurrency,k.expires_at,k.revoked_at,k.last_used_at,k.last_used_ip,k.created_at,k.system_prompt,u.system_prompt,u.allowed_models`
 
 func scanKey(row interface{ Scan(...any) error }) (*APIKey, error) {
 	var k APIKey
-	var scopes, models string
+	var scopes, models, umodels string
 	err := row.Scan(&k.ID, &k.UserID, &k.Username, &k.Name, &k.Prefix, &scopes, &models, &k.RPMLimit, &k.MaxConcurrency,
-		&k.ExpiresAt, &k.RevokedAt, &k.LastUsedAt, &k.LastUsedIP, &k.CreatedAt)
+		&k.ExpiresAt, &k.RevokedAt, &k.LastUsedAt, &k.LastUsedIP, &k.CreatedAt, &k.SystemPrompt, &k.UserPrompt, &umodels)
 	if err != nil {
 		return nil, err
 	}
+	k.UserAllowedModels = parseModelList(umodels)
 	json.Unmarshal([]byte(scopes), &k.Scopes)
 	json.Unmarshal([]byte(models), &k.AllowedModels)
 	if k.Scopes == nil {
@@ -96,8 +124,9 @@ type KeyInput struct {
 	RPMLimit       int      `json:"rpm_limit"`
 	MaxConcurrency int      `json:"max_concurrency"`
 	ExpiresAt      *int64   `json:"expires_at"`
-	IPWhitelist    []string `json:"ip_whitelist"` // CIDRs; empty = no per-key restriction
-	IPEntry        string   `json:"ip_entry"`     // entry the whitelist applies to
+	IPWhitelist    []string `json:"ip_whitelist"`  // CIDRs; empty = no per-key restriction
+	IPEntry        string   `json:"ip_entry"`      // entry the whitelist applies to
+	SystemPrompt   string   `json:"system_prompt"` // appended to every call made with this key
 }
 
 func (in *KeyInput) normalize(isAdmin bool) error {
@@ -126,6 +155,10 @@ func (in *KeyInput) normalize(isAdmin bool) error {
 		}
 	}
 	in.AllowedModels = models
+	in.SystemPrompt = strings.TrimSpace(in.SystemPrompt)
+	if len(in.SystemPrompt) > maxPresetPrompt {
+		return errf("附加提示词太长")
+	}
 	if in.RPMLimit < 0 || in.MaxConcurrency < 0 {
 		return errf("限流值不能为负")
 	}
@@ -161,8 +194,8 @@ func (a *App) createKey(userID int64, in KeyInput) (*APIKey, string, error) {
 		return nil, "", err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`INSERT INTO api_keys(user_id,name,prefix,key_hash,scopes,allowed_models,rpm_limit,max_concurrency,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		userID, in.Name, prefix, sha256hex(plain), jsonStr(in.Scopes), jsonStr(in.AllowedModels), in.RPMLimit, in.MaxConcurrency, in.ExpiresAt, time.Now().Unix())
+	res, err := tx.Exec(`INSERT INTO api_keys(user_id,name,prefix,key_hash,scopes,allowed_models,rpm_limit,max_concurrency,expires_at,created_at,system_prompt) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		userID, in.Name, prefix, sha256hex(plain), jsonStr(in.Scopes), jsonStr(in.AllowedModels), in.RPMLimit, in.MaxConcurrency, in.ExpiresAt, time.Now().Unix(), in.SystemPrompt)
 	if err != nil {
 		return nil, "", err
 	}
@@ -201,8 +234,8 @@ func (a *App) updateKey(id int64, in KeyInput) error {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.Exec(`UPDATE api_keys SET name=?,scopes=?,allowed_models=?,rpm_limit=?,max_concurrency=?,expires_at=? WHERE id=?`,
-		in.Name, jsonStr(in.Scopes), jsonStr(in.AllowedModels), in.RPMLimit, in.MaxConcurrency, in.ExpiresAt, id)
+	_, err = tx.Exec(`UPDATE api_keys SET name=?,scopes=?,allowed_models=?,rpm_limit=?,max_concurrency=?,expires_at=?,system_prompt=? WHERE id=?`,
+		in.Name, jsonStr(in.Scopes), jsonStr(in.AllowedModels), in.RPMLimit, in.MaxConcurrency, in.ExpiresAt, in.SystemPrompt, id)
 	if err != nil {
 		return err
 	}

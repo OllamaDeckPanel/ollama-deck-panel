@@ -214,15 +214,28 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 					fail(403, "permission_denied", "此 Key 不允许使用模型 "+model)
 					return
 				}
+				if key != nil && model != "" && !modelAllowed(key.UserAllowedModels, model) {
+					fail(403, "permission_denied", "此 Key 所属用户不允许使用模型 "+model)
+					return
+				}
+				changed := false
+				if key != nil {
+					if p := key.presetPrompt(); p != "" && applyPresetPrompt(r.URL.Path, m, p) {
+						changed = true
+					}
+				}
 				// ask Ollama for usage in OpenAI streams so we can count tokens
 				if r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/completions" {
 					if s, _ := m["stream"].(bool); s {
 						if _, has := m["stream_options"]; !has {
 							m["stream_options"] = map[string]any{"include_usage": true}
-							body, _ = json.Marshal(m)
+							changed = true
 							injectedUsage = true
 						}
 					}
+				}
+				if changed {
+					body, _ = json.Marshal(m)
 				}
 			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
@@ -230,7 +243,7 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 			r.Header.Set("Content-Length", strconv.Itoa(len(body)))
 		} else if strings.HasPrefix(r.URL.Path, "/v1/models/") && key != nil {
 			m := strings.TrimPrefix(r.URL.Path, "/v1/models/")
-			if !modelAllowed(key.AllowedModels, m) {
+			if !modelAllowed(key.AllowedModels, m) || !modelAllowed(key.UserAllowedModels, m) {
 				fail(404, "not_found", "模型不存在: "+m)
 				return
 			}
@@ -266,8 +279,8 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 			ModifyResponse: func(resp *http.Response) error {
 				resp.Header.Del("Access-Control-Allow-Origin")
 				l.status = resp.StatusCode
-				if key != nil && len(key.AllowedModels) > 0 && (r.URL.Path == "/v1/models" || r.URL.Path == "/api/tags") && resp.StatusCode == 200 {
-					return filterModelList(resp, key.AllowedModels)
+				if key != nil && (len(key.AllowedModels) > 0 || len(key.UserAllowedModels) > 0) && (r.URL.Path == "/v1/models" || r.URL.Path == "/api/tags") && resp.StatusCode == 200 {
+					return filterModelList(resp, key.AllowedModels, key.UserAllowedModels)
 				}
 				resp.Body = &usageReader{rc: resp.Body, u: &usage, dropUsageOnly: injectedUsage}
 				return nil
@@ -292,7 +305,7 @@ func setCORS(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 }
 
-func filterModelList(resp *http.Response, allowed []string) error {
+func filterModelList(resp *http.Response, allowed ...[]string) error {
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil {
@@ -312,7 +325,11 @@ func filterModelList(resp *http.Response, allowed []string) error {
 				if name == "" {
 					name, _ = o["name"].(string)
 				}
-				if modelAllowed(allowed, name) {
+				ok := true
+				for _, al := range allowed {
+					ok = ok && modelAllowed(al, name)
+				}
+				if ok {
 					keep = append(keep, it)
 				}
 			}

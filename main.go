@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-var Version = "0.2.0"
+var Version = "0.3.0"
 
 type Config struct {
 	PanelAddr   string // panel web UI + management API
@@ -25,6 +25,10 @@ type Config struct {
 	DataDir     string
 	Cloudflared string
 	SelfBin     string // path used for "sudo <bin> helper ..."
+	// ManageOllama: no systemd (Docker / Vast.ai): the panel runs "ollama serve" itself
+	ManageOllama bool
+	// QuickTunnel: on first start, open a temporary trycloudflare.com URL for the panel
+	QuickTunnel bool
 }
 
 func env(k, def string) string {
@@ -36,7 +40,7 @@ func env(k, def string) string {
 
 func loadConfig() *Config {
 	self, _ := os.Executable()
-	return &Config{
+	c := &Config{
 		PanelAddr:   env("OLLAMADECK_PANEL_ADDR", "0.0.0.0:9090"),
 		TunnelAddr:  env("OLLAMADECK_TUNNEL_ADDR", "127.0.0.1:8080"),
 		LanAddr:     env("OLLAMADECK_LAN_ADDR", "0.0.0.0:8081"),
@@ -45,6 +49,9 @@ func loadConfig() *Config {
 		Cloudflared: env("OLLAMADECK_CLOUDFLARED", "/usr/local/bin/cloudflared"),
 		SelfBin:     env("OLLAMADECK_BIN", self),
 	}
+	c.ManageOllama = env("OLLAMADECK_MANAGE_OLLAMA", "") == "1"
+	c.QuickTunnel = env("OLLAMADECK_QUICK_TUNNEL", "") == "1"
+	return c
 }
 
 func usage() {
@@ -135,11 +142,20 @@ func serve(cfg *Config) {
 		}()
 	}
 	go app.backgroundLoop(ctx)
+	go app.metrics.run(ctx)
+	if cfg.ManageOllama {
+		app.ollamaProc.startIfInstalled()
+	}
 	app.tunnel.startIfConfigured()
+	app.quick.startConfigured()
 
 	<-ctx.Done()
 	log.Println("shutting down")
 	app.tunnel.stop()
+	app.quick.stopAll()
+	if cfg.ManageOllama {
+		app.ollamaProc.stop()
+	}
 	sctx, c2 := context.WithTimeout(context.Background(), 5*time.Second)
 	defer c2()
 	for _, s := range servers {

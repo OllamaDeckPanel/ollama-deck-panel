@@ -1,6 +1,7 @@
 import { get, fmtBytes, fmtNum } from '../api'
 import { Badge, Copy, ErrorBox, useLoad } from '../ui'
 import type { Me } from '../App'
+import { Ring, useMetrics, rate } from './Monitor'
 
 export default function Overview({ me, go }: { me: Me; go: (p: string) => void }) {
   const { data, error } = useLoad(() => get('/overview'), [], 10000)
@@ -14,7 +15,7 @@ export default function Overview({ me, go }: { me: Me; go: (p: string) => void }
   const tun = data.tunnel
   const nModels = models.data?.models?.length || 0
   const nKeys = (keys.data || []).filter((k: any) => !k.revoked_at).length
-  const baseURL = ep.tunnel_url || ep.lan_urls?.[0] || 'http://服务器IP:8081'
+  const baseURL = ep.tunnel_url || ep.quick_api_url || ep.lan_urls?.[0] || 'http://服务器IP:8081'
 
   const steps = isAdmin ? [
     { done: ol?.reachable, label: '安装并启动 Ollama', page: 'ollama' },
@@ -70,6 +71,8 @@ export default function Overview({ me, go }: { me: Me; go: (p: string) => void }
         </div>
       </div>
 
+      {isAdmin && <MiniMonitor go={go} />}
+      {isAdmin && data.container_mode && <div className="alert info small">容器模式（如 Vast.ai）：Ollama 由面板直接启动和管理，没有 systemd。容器重启后会自动恢复（安装脚本已写入启动项）。</div>}
       {isAdmin && (
         <div className="grid2">
           <div className="card">
@@ -101,6 +104,11 @@ export default function Overview({ me, go }: { me: Me; go: (p: string) => void }
         <h3>API 地址</h3>
         <table className="kv"><tbody>
           <tr><td>公网（Cloudflare）</td><td>{ep.tunnel_url ? <><code>{ep.tunnel_url}/v1</code> <Copy text={ep.tunnel_url + '/v1'} /></> : <span className="muted">未绑定{isAdmin && <> · <a href="#/tunnel">去绑定</a></>}</span>}</td></tr>
+          {ep.panel_url && <tr><td>面板域名</td><td><code>{ep.panel_url}</code> <Copy text={ep.panel_url} /></td></tr>}
+          {(ep.quick_panel_url || ep.quick_api_url) && <tr><td>临时地址<div className="muted small">重启后会变</div></td><td>
+            {ep.quick_panel_url && <div>面板 <code>{ep.quick_panel_url}</code> <Copy text={ep.quick_panel_url} /></div>}
+            {ep.quick_api_url && <div>API <code>{ep.quick_api_url}/v1</code> <Copy text={ep.quick_api_url + '/v1'} /></div>}
+          </td></tr>}
           <tr><td>局域网直连</td><td>{ep.lan_enabled ? ep.lan_urls.map((u: string) => <div key={u}><code>{u}/v1</code> <Copy text={u + '/v1'} /></div>) : <span className="muted">已关闭</span>}</td></tr>
         </tbody></table>
         <p className="muted small">兼容 OpenAI 接口（/v1/chat/completions、/v1/embeddings、/v1/models）和 Ollama 原生接口（/api/chat、/api/generate、/api/embed）。</p>
@@ -115,6 +123,25 @@ client = OpenAI(base_url="${baseURL}/v1", api_key="odk_你的密钥")
 r = client.chat.completions.create(model="qwen3:1.7b", messages=[{"role":"user","content":"你好"}])
 print(r.choices[0].message.content)`}</pre>
         {sys?.gpu?.mode === 'cpu' && ep.tunnel_url && <p className="muted small">提示：纯 CPU 推理较慢，经 Cloudflare 访问时请尽量使用 <code>"stream": true</code>，否则超过约 100 秒没有返回会被 Cloudflare 断开（524）。</p>}
+      </div>
+    </div>
+  )
+}
+
+function MiniMonitor({ go }: { go: (p: string) => void }) {
+  const { samples, disks } = useMetrics(5000)
+  const cur = samples[samples.length - 1]
+  if (!cur) return null
+  const d = disks[0]
+  return (
+    <div className="card">
+      <div className="row between"><h3>资源</h3><button className="ghost small" onClick={() => go('monitor')}>查看图表 →</button></div>
+      <div className="rings mini-rings">
+        <Ring value={cur.cpu} label="CPU" sub={`负载 ${cur.load1.toFixed(2)}`} />
+        <Ring value={cur.mem_total ? cur.mem_used / cur.mem_total * 100 : 0} label="内存" sub={`${fmtBytes(cur.mem_used)} / ${fmtBytes(cur.mem_total)}`} />
+        {d && <Ring value={d.total ? d.used / d.total * 100 : 0} label={d.label} sub={`剩余 ${fmtBytes(d.free)}`} />}
+        {(cur.gpus || []).map((g, i) => <Ring key={i} value={g.util} label={'GPU' + ((cur.gpus || []).length > 1 ? i : '')} sub={`显存 ${(g.mem_used_mb / 1024).toFixed(1)} GB`} />)}
+        <div className="ring"><div className="ring-label" style={{ marginTop: 20 }}>网络</div><div className="small">↓ {rate(cur.net_rx)}</div><div className="small">↑ {rate(cur.net_tx)}</div></div>
       </div>
     </div>
   )

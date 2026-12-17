@@ -31,6 +31,19 @@ type User struct {
 	Disabled  bool   `json:"disabled"`
 	Created   int64  `json:"created_at"`
 	LastLogin *int64 `json:"last_login_at"`
+	// preset prompt appended to every model call this user makes (panel chat and all of their API keys)
+	SystemPrompt string `json:"system_prompt"`
+	// models this user may use; empty = all
+	AllowedModels []string `json:"allowed_models"`
+}
+
+func parseModelList(s string) []string {
+	out := []string{}
+	json.Unmarshal([]byte(s), &out)
+	if out == nil {
+		out = []string{}
+	}
+	return out
 }
 
 func (u *User) isAdmin() bool { return u != nil && u.Role == "admin" }
@@ -56,7 +69,11 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 }
 
 func readJSON(r *http.Request, v any) error {
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	return readJSONLimit(r, v, 1<<20)
+}
+
+func readJSONLimit(r *http.Request, v any, limit int64) error {
+	dec := json.NewDecoder(io.LimitReader(r.Body, limit))
 	if err := dec.Decode(v); err != nil {
 		return errors.New("请求格式错误")
 	}
@@ -112,6 +129,7 @@ func (a *App) panelHandler() http.Handler {
 	api("POST /panel/api/playground", "user", a.hPlayground)
 	// admin
 	api("GET /panel/api/system", "admin", a.hSystem)
+	api("GET /panel/api/metrics", "admin", a.hMetrics)
 	api("GET /panel/api/ollama/status", "admin", a.hOllamaStatus)
 	api("POST /panel/api/ollama/install", "admin", a.hOllamaInstall)
 	api("POST /panel/api/ollama/service", "admin", a.hOllamaService)
@@ -154,6 +172,8 @@ func (a *App) panelHandler() http.Handler {
 	api("POST /panel/api/tunnel/cf/setup", "admin", a.hTunnelSetup)
 	api("POST /panel/api/tunnel/manual", "admin", a.hTunnelManual)
 	api("POST /panel/api/tunnel/restart", "admin", a.hTunnelRestart)
+	api("POST /panel/api/tunnel/quick", "admin", a.hQuickTunnel)
+	api("POST /panel/api/tunnel/panel-host", "admin", a.hTunnelPanelHost)
 	api("POST /panel/api/tunnel/test", "admin", a.hTunnelTest)
 	api("DELETE /panel/api/tunnel", "admin", a.hTunnelRemove)
 
@@ -214,11 +234,13 @@ func (a *App) sessionUser(r *http.Request) *User {
 	}
 	var u User
 	var ll *int64
-	err = a.db.QueryRow(`SELECT u.id,u.username,u.role,u.disabled,u.created_at,u.last_login_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`,
-		sha256hex(c.Value), time.Now().Unix()).Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.Created, &ll)
+	var models string
+	err = a.db.QueryRow(`SELECT u.id,u.username,u.role,u.disabled,u.created_at,u.last_login_at,u.system_prompt,u.allowed_models FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`,
+		sha256hex(c.Value), time.Now().Unix()).Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.Created, &ll, &u.SystemPrompt, &models)
 	if err != nil || u.Disabled {
 		return nil
 	}
+	u.AllowedModels = parseModelList(models)
 	u.LastLogin = ll
 	return &u
 }
@@ -370,16 +392,24 @@ func (a *App) hChangePassword(w http.ResponseWriter, r *http.Request) {
 // ---------- overview / system ----------
 
 type Endpoints struct {
-	TunnelURL  string   `json:"tunnel_url"`
-	LANURLs    []string `json:"lan_urls"`
-	LANEnabled bool     `json:"lan_enabled"`
+	TunnelURL     string   `json:"tunnel_url"`
+	LANURLs       []string `json:"lan_urls"`
+	LANEnabled    bool     `json:"lan_enabled"`
+	QuickAPIURL   string   `json:"quick_api_url"`
+	QuickPanelURL string   `json:"quick_panel_url"`
+	PanelURL      string   `json:"panel_url"`
 }
 
 func (a *App) endpoints() Endpoints {
 	e := Endpoints{LANURLs: []string{}}
 	if c, ok := a.tunnel.config(); ok && c.Hostname != "" {
 		e.TunnelURL = "https://" + c.Hostname
+		if c.PanelHostname != "" {
+			e.PanelURL = "https://" + c.PanelHostname
+		}
 	}
+	qs := a.quick.status()
+	e.QuickAPIURL, e.QuickPanelURL = qs["api"].URL, qs["panel"].URL
 	if a.cfg.LanAddr != "" {
 		e.LANEnabled = true
 		port := a.cfg.LanAddr[strings.LastIndex(a.cfg.LanAddr, ":")+1:]
@@ -397,7 +427,7 @@ func (a *App) endpoints() Endpoints {
 
 func (a *App) hOverview(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	out := map[string]any{"endpoints": a.endpoints(), "version": Version}
+	out := map[string]any{"endpoints": a.endpoints(), "version": Version, "container_mode": a.cfg.ManageOllama}
 	if u.isAdmin() {
 		out["system"] = a.systemInfo()
 		out["ollama"] = a.ollamaStatus(r.Context())
@@ -480,9 +510,18 @@ func (a *App) hOllamaInstall(w http.ResponseWriter, r *http.Request) {
 		title += " " + in.Version
 	}
 	t := a.tasks.start("install", title, func(ctx context.Context, t *Task) error {
-		return a.sudoHelper(ctx, "", func(l string) {
+		if a.cfg.ManageOllama {
+			a.ollamaProc.stop()
+		}
+		err := a.sudoHelper(ctx, "", func(l string) {
 			a.tasks.update(t, func(t *Task) { t.Log = append(t.Log, l); t.Message = l })
 		}, args...)
+		if a.cfg.ManageOllama {
+			if e := a.ollamaProc.start(); e != nil && err == nil {
+				return e
+			}
+		}
+		return err
 	})
 	a.audit(currentUser(r), panelIP(r), "ollama_install", in.Version, nil)
 	writeJSON(w, 202, t)
@@ -495,8 +534,25 @@ func (a *App) hOllamaService(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "未知操作")
 		return
 	}
-	out, err := a.sudoHelperOutput(r.Context(), "", "ollama-service", in.Action)
 	a.audit(currentUser(r), panelIP(r), "ollama_"+in.Action, "", nil)
+	if a.cfg.ManageOllama {
+		var err error
+		switch in.Action {
+		case "start":
+			err = a.ollamaProc.start()
+		case "stop":
+			a.ollamaProc.stop()
+		case "restart":
+			err = a.ollamaProc.restart()
+		}
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
+	out, err := a.sudoHelperOutput(r.Context(), "", "ollama-service", in.Action)
 	if err != nil {
 		writeErr(w, 500, err.Error()+"\n"+out)
 		return
@@ -511,7 +567,7 @@ func (a *App) hOllamaConfig(w http.ResponseWriter, r *http.Request) {
 	for k := range allowedOllamaEnv {
 		keys = append(keys, k)
 	}
-	writeJSON(w, 200, map[string]any{"env": env, "allowed": keys})
+	writeJSON(w, 200, map[string]any{"env": env, "allowed": keys, "managed": a.cfg.ManageOllama})
 }
 
 func (a *App) hOllamaConfigSave(w http.ResponseWriter, r *http.Request) {
@@ -538,6 +594,27 @@ func (a *App) hOllamaConfigSave(w http.ResponseWriter, r *http.Request) {
 		}
 		clean[k] = v
 	}
+	if a.cfg.ManageOllama {
+		c2, err := validateOllamaEnv(clean)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if d := c2["OLLAMA_MODELS"]; d != "" {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				writeErr(w, 400, "创建模型目录失败: "+err.Error())
+				return
+			}
+		}
+		a.setSettingJSON("ollama_env", c2)
+		a.audit(currentUser(r), panelIP(r), "ollama_config", "", c2)
+		if err := a.ollamaProc.restart(); err != nil {
+			writeErr(w, 500, "已保存，但重启 Ollama 失败: "+err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
 	b, _ := json.Marshal(clean)
 	out, err := a.sudoHelperOutput(r.Context(), string(b), "ollama-env")
 	if err != nil {
@@ -550,6 +627,10 @@ func (a *App) hOllamaConfigSave(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) hOllamaLogs(w http.ResponseWriter, r *http.Request) {
+	if a.cfg.ManageOllama {
+		writeJSON(w, 200, map[string]string{"logs": strings.Join(a.ollamaProc.sup.tail(300), "\n")})
+		return
+	}
 	out, err := a.sudoHelperOutput(r.Context(), "", "ollama-logs")
 	if err != nil && out == "" {
 		writeErr(w, 500, err.Error())
@@ -577,6 +658,19 @@ func (a *App) hModels(w http.ResponseWriter, r *http.Request) {
 	a.ollama.do(r.Context(), "GET", "/api/ps", nil, &ps)
 	if ps.Models == nil {
 		ps.Models = []map[string]any{}
+	}
+	if u := currentUser(r); u != nil && len(u.AllowedModels) > 0 {
+		filter := func(in []map[string]any) []map[string]any {
+			out := []map[string]any{}
+			for _, m := range in {
+				n, _ := m["name"].(string)
+				if modelAllowed(u.AllowedModels, n) {
+					out = append(out, m)
+				}
+			}
+			return out
+		}
+		tags.Models, ps.Models = filter(tags.Models), filter(ps.Models)
 	}
 	writeJSON(w, 200, map[string]any{"models": tags.Models, "running": ps.Models})
 }
@@ -852,11 +946,43 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		Messages []map[string]any `json:"messages"`
 		Think    *bool            `json:"think"`
 	}
-	if err := readJSON(r, &in); err != nil {
-		writeErr(w, 400, err.Error())
+	// images (and video frames) arrive base64-encoded, so allow a large body here
+	if err := readJSONLimit(r, &in, 64<<20); err != nil {
+		writeErr(w, 400, "请求格式错误或图片太大（单次最多约 48 MB）")
 		return
 	}
-	body := map[string]any{"model": in.Model, "messages": in.Messages, "stream": true}
+	msgs := make([]map[string]any, 0, len(in.Messages))
+	for _, m := range in.Messages {
+		role, _ := m["role"].(string)
+		content, _ := m["content"].(string)
+		if role != "system" && role != "user" && role != "assistant" {
+			continue
+		}
+		out := map[string]any{"role": role, "content": content}
+		if imgs, ok := m["images"].([]any); ok && len(imgs) > 0 {
+			clean := []string{}
+			for _, im := range imgs {
+				s, _ := im.(string)
+				if i := strings.Index(s, ";base64,"); strings.HasPrefix(s, "data:") && i > 0 {
+					s = s[i+8:]
+				}
+				if s != "" {
+					clean = append(clean, s)
+				}
+			}
+			out["images"] = clean
+		}
+		msgs = append(msgs, out)
+	}
+	u := currentUser(r)
+	if u != nil && !modelAllowed(u.AllowedModels, in.Model) {
+		writeErr(w, 403, "你的账号没有使用模型 "+in.Model+" 的权限")
+		return
+	}
+	if u != nil && strings.TrimSpace(u.SystemPrompt) != "" {
+		msgs = appendSystemPrompt(msgs, u.SystemPrompt)
+	}
+	body := map[string]any{"model": in.Model, "messages": msgs, "stream": true}
 	if in.Think != nil {
 		body["think"] = *in.Think
 	}
@@ -881,6 +1007,9 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		}
 		if e.SigninURL != "" || isAuthError(errors.New(e.Error)) {
 			e.Error += "（需要登录 ollama.com 账号：到「Ollama 服务」页登录）"
+		}
+		if strings.Contains(e.Error, "image input is not supported") {
+			e.Error = "这个模型不支持图片输入，请换一个视觉模型（例如 qwen2.5vl、gemma3、llava）。原始错误: " + e.Error
 		}
 		writeErr(w, 502, e.Error)
 		return

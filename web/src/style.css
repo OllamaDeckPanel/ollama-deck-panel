@@ -155,3 +155,19 @@ ul.muted li, ul li { margin: 3px 0; }
 a.btn { display: inline-block; border: 1px solid var(--border); border-radius: 6px; padding: 7px 14px; text-decoration: none; color: var(--text); }
 a.btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
 a.btn.small { padding: 3px 8px; font-size: 12.5px; }
+.thumbs { display: flex; flex-wrap: wrap; gap: 6px; }
+.thumbs img { width: 72px; height: 72px; object-fit: cover; border-radius: 6px; cursor: zoom-in; border: 1px solid var(--border); }
+.attach-bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+.attach { display: flex; align-items: center; gap: 6px; border: 1px solid var(--border); border-radius: 8px; padding: 4px 6px; }
+.attach img { width: 40px; height: 40px; object-fit: cover; border-radius: 4px; }
+.lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: flex; align-items: center; justify-content: center; z-index: 100; cursor: zoom-out; }
+.lightbox img { max-width: 92vw; max-height: 92vh; border-radius: 8px; }
+.rings { display: flex; flex-wrap: wrap; gap: 18px 28px; justify-content: space-around; }
+.ring { display: flex; flex-direction: column; align-items: center; text-align: center; min-width: 120px; }
+.ring-label { font-weight: 600; margin-top: 2px; }
+.chart-svg { width: 100%; height: 140px; display: block; margin: 6px 0 2px; cursor: crosshair; }
+.chart .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+.disk-row { margin: 10px 0; }
+.bar { height: 8px; border-radius: 4px; background: var(--border); overflow: hidden; margin-top: 4px; }
+.bar > div { height: 100%; border-radius: 4px; transition: width .4s; }
+.mini-rings .ring svg { width: 72px; height: 72px; }

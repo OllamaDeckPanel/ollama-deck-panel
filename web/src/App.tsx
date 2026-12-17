@@ -11,11 +11,13 @@ import OllamaPage from './pages/Ollama'
 import Users from './pages/Users'
 import Settings from './pages/Settings'
 import Playground from './pages/Playground'
+import Monitor from './pages/Monitor'
 
-export type Me = { id: number; username: string; role: 'admin' | 'user' }
+export type Me = { id: number; username: string; role: 'admin' | 'user'; system_prompt?: string; allowed_models?: string[] }
 
 const NAV: { id: string; label: string; admin?: boolean; icon: string }[] = [
   { id: 'overview', label: '概览', icon: '◎' },
+  { id: 'monitor', label: '资源监控', admin: true, icon: '▦' },
   { id: 'models', label: '模型', icon: '◆' },
   { id: 'playground', label: '试一试', icon: '✎' },
   { id: 'keys', label: 'API 密钥', icon: '⚿' },
@@ -75,7 +77,8 @@ export default function App() {
   const pages: Record<string, React.ReactNode> = {
     overview: <Overview me={me} go={go} />,
     models: <Models me={me} />,
-    playground: <Playground />,
+    playground: <Playground me={me} />,
+    monitor: <Monitor />,
     keys: <Keys me={me} />,
     access: <Access />,
     tunnel: <Tunnel />,

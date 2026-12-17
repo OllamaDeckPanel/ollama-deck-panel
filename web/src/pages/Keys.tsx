@@ -31,7 +31,7 @@ export default function Keys({ me }: { me: Me }) {
                     <td><code>odk_{k.prefix}_…</code></td>
                     {isAdmin && <td>{k.username}</td>}
                     <td className="small">{k.scopes.map((s: string) => SCOPES.find(x => x[0] === s)?.[1].split('（')[0] || s).join('、')}</td>
-                    <td className="small">{k.allowed_models.length ? k.allowed_models.join(', ') : <span className="muted">全部</span>}</td>
+                    <td className="small">{k.allowed_models.length ? k.allowed_models.join(', ') : <span className="muted">全部</span>}{(k.system_prompt || k.user_system_prompt) && <div><Badge kind="info">附加提示词</Badge></div>}</td>
                     <td className="small">{k.rpm_limit ? k.rpm_limit + ' 次/分' : '不限'}{k.max_concurrency ? ` · 并发 ${k.max_concurrency}` : ''}</td>
                     <td className="small">{k.ip_rules.length ? k.ip_rules.map((r: any) => r.cidr).join(', ') + (k.ip_rules[0].entry !== 'all' ? `（${k.ip_rules[0].entry === 'tunnel' ? '公网' : '局域网'}）` : '') : <span className="muted">不限</span>}</td>
                     <td className="small">{fmtTime(k.last_used_at)}{k.last_used_ip && <div className="muted">{k.last_used_ip}</div>}</td>
@@ -78,6 +78,7 @@ function KeyEditor({ me, k, onClose, onSaved }: { me: Me; k: any; onClose: () =>
   const [ips, setIps] = useState((k.ip_rules || []).map((r: any) => r.cidr).join('\n'))
   const [ipEntry, setIpEntry] = useState(k.ip_rules?.[0]?.entry || 'all')
   const [owner, setOwner] = useState<number>(0)
+  const [prompt, setPrompt] = useState(k.system_prompt || '')
   const [err, setErr] = useState('')
   const toggle = (arr: string[], v: string) => (arr.includes(v) ? arr.filter(x => x !== v) : [...arr, v])
   const save = async () => {
@@ -88,6 +89,7 @@ function KeyEditor({ me, k, onClose, onSaved }: { me: Me; k: any; onClose: () =>
       expires_at: exp ? Math.floor(new Date(exp + 'T23:59:59').getTime() / 1000) : null,
       ip_whitelist: ips.split(/[\n,，\s]+/).map((s: string) => s.trim()).filter(Boolean), ip_entry: ipEntry,
       user_id: owner || undefined,
+      system_prompt: prompt,
     }
     try {
       if (isNew) onSaved(await post('/keys', body))
@@ -143,6 +145,9 @@ function KeyEditor({ me, k, onClose, onSaved }: { me: Me; k: any; onClose: () =>
           </Field>
         </div>
       </div>
+      <Field label="附加提示词（可选）" hint={<>用这个密钥的每次对话都会自动把这段内容附加到系统提示词后面（OpenAI /v1/chat/completions、Ollama /api/chat、/api/generate 都生效）。例如固定回答语言、身份、格式要求。{k.user_system_prompt ? <> 该用户本身还有一段预设提示词，会排在这段前面。</> : null}</>}>
+        <textarea rows={3} value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="例如：你是公司的客服助手，请始终用简体中文、简洁地回答。" />
+      </Field>
       <ErrorBox error={err} />
       <button className="primary" onClick={save} disabled={!name}>{isNew ? '创建' : '保存'}</button>
     </Modal>
