@@ -123,7 +123,12 @@ else
   SRC_DIR="$(mktemp -d)"
   trap 'rm -rf "$SRC_DIR"' EXIT
   echo "从 GitHub Releases 下载（$REPO，$ODK_VERSION）"
-  curl -fL --retry 3 --progress-bar -o "$SRC_DIR/ollamadeck-linux-$ARCH" "$BASE/ollamadeck-linux-$ARCH" || die "下载失败: $BASE/ollamadeck-linux-$ARCH"
+  if ! curl -fL --retry 3 --progress-bar -o "$SRC_DIR/ollamadeck-linux-$ARCH" "$BASE/ollamadeck-linux-$ARCH"; then
+    c_red "下载失败: $BASE/ollamadeck-linux-$ARCH"
+    c_yellow "如果刚刚发布了新 Release，GitHub Actions 需要约 3–5 分钟编译上传安装包，请稍后重试。"
+    c_yellow "也可以检查服务器能否访问 github.com，或加 --proxy http://代理地址:端口"
+    exit 1
+  fi
   curl -fsSL --retry 3 -o "$SRC_DIR/SHA256SUMS" "$BASE/SHA256SUMS" || c_yellow "未能下载 SHA256SUMS，跳过校验"
 fi
 BIN_SRC="$SRC_DIR/ollamadeck-linux-$ARCH"
