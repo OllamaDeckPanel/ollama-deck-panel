@@ -27,15 +27,18 @@ import (
 )
 
 type App struct {
-	cfg       *Config
-	db        *sql.DB
-	masterKey []byte
-	ollama    *OllamaClient
-	tasks     *TaskManager
-	tunnel    *TunnelManager
-	limiter   *Limiter
-	acl       *ACLCache
-	loginFail sync.Map // ip -> *failInfo
+	cfg        *Config
+	db         *sql.DB
+	masterKey  []byte
+	ollama     *OllamaClient
+	tasks      *TaskManager
+	tunnel     *TunnelManager
+	quick      *QuickTunnels
+	ollamaProc *OllamaProcess
+	metrics    *Metrics
+	limiter    *Limiter
+	acl        *ACLCache
+	loginFail  sync.Map // ip -> *failInfo
 }
 
 const schema = `
@@ -137,6 +140,16 @@ func NewApp(cfg *Config) (*App, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
 	}
+	// v0.3 columns (ALTER fails harmlessly when the column already exists)
+	for _, q := range []string{
+		`ALTER TABLE users ADD COLUMN system_prompt TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN allowed_models TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE api_keys ADD COLUMN system_prompt TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := db.Exec(q); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return nil, fmt.Errorf("migrate: %w", err)
+		}
+	}
 	mk, err := loadOrCreateKey(filepath.Join(cfg.DataDir, "master.key"))
 	if err != nil {
 		return nil, err
@@ -147,6 +160,9 @@ func NewApp(cfg *Config) (*App, error) {
 	app.limiter = NewLimiter()
 	app.acl = &ACLCache{app: app}
 	app.tunnel = &TunnelManager{app: app}
+	app.quick = &QuickTunnels{app: app, tunnels: map[string]*quickTunnel{}}
+	app.ollamaProc = &OllamaProcess{app: app}
+	app.metrics = &Metrics{}
 	return app, nil
 }
 

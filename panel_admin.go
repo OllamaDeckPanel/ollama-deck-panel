@@ -221,7 +221,7 @@ func (a *App) hAuditLogs(w http.ResponseWriter, r *http.Request) {
 // ---------- users ----------
 
 func (a *App) hListUsers(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.db.Query(`SELECT id,username,role,disabled,created_at,last_login_at FROM users ORDER BY id`)
+	rows, err := a.db.Query(`SELECT id,username,role,disabled,created_at,last_login_at,system_prompt,allowed_models FROM users ORDER BY id`)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -230,16 +230,26 @@ func (a *App) hListUsers(w http.ResponseWriter, r *http.Request) {
 	out := []User{}
 	for rows.Next() {
 		var u User
-		rows.Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.Created, &u.LastLogin)
+		var models string
+		rows.Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.Created, &u.LastLogin, &u.SystemPrompt, &models)
+		u.AllowedModels = parseModelList(models)
 		out = append(out, u)
 	}
 	writeJSON(w, 200, out)
 }
 
 func (a *App) hCreateUser(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Username, Password, Role string }
+	var in struct {
+		Username, Password, Role string
+		SystemPrompt             string   `json:"system_prompt"`
+		AllowedModels            []string `json:"allowed_models"`
+	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	if len(in.SystemPrompt) > maxPresetPrompt {
+		writeErr(w, 400, "附加提示词太长")
 		return
 	}
 	in.Username = strings.TrimSpace(in.Username)
@@ -250,7 +260,7 @@ func (a *App) hCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "用户名不能为空，密码至少 8 位")
 		return
 	}
-	if _, err := a.db.Exec(`INSERT INTO users(username,password_hash,role,created_at) VALUES(?,?,?,?)`, in.Username, hashPassword(in.Password), in.Role, time.Now().Unix()); err != nil {
+	if _, err := a.db.Exec(`INSERT INTO users(username,password_hash,role,created_at,system_prompt,allowed_models) VALUES(?,?,?,?,?,?)`, in.Username, hashPassword(in.Password), in.Role, time.Now().Unix(), strings.TrimSpace(in.SystemPrompt), jsonStr(cleanModels(in.AllowedModels))); err != nil {
 		writeErr(w, 400, "创建失败（用户名可能已存在）")
 		return
 	}
@@ -270,6 +280,9 @@ func (a *App) hUpdateUser(w http.ResponseWriter, r *http.Request) {
 		Role     string `json:"role"`
 		Disabled *bool  `json:"disabled"`
 		Password string `json:"password"`
+		// nil = unchanged
+		SystemPrompt  *string   `json:"system_prompt"`
+		AllowedModels *[]string `json:"allowed_models"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(w, 400, err.Error())
@@ -293,6 +306,16 @@ func (a *App) hUpdateUser(w http.ResponseWriter, r *http.Request) {
 		if *in.Disabled {
 			a.db.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
 		}
+	}
+	if in.SystemPrompt != nil {
+		if len(*in.SystemPrompt) > maxPresetPrompt {
+			writeErr(w, 400, "附加提示词太长")
+			return
+		}
+		a.db.Exec(`UPDATE users SET system_prompt=? WHERE id=?`, strings.TrimSpace(*in.SystemPrompt), id)
+	}
+	if in.AllowedModels != nil {
+		a.db.Exec(`UPDATE users SET allowed_models=? WHERE id=?`, jsonStr(cleanModels(*in.AllowedModels)), id)
 	}
 	if in.Password != "" {
 		if err := a.setPassword(cur.Username, in.Password); err != nil {
@@ -467,7 +490,47 @@ func (a *App) hSaveSettings(w http.ResponseWriter, r *http.Request) {
 // ---------- tunnel ----------
 
 func (a *App) hTunnelStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, a.tunnel.status(r.Context()))
+	st := a.tunnel.status(r.Context())
+	writeJSON(w, 200, map[string]any{"named": st, "quick": a.quick.status(), "panel_addr": a.cfg.PanelAddr,
+		"configured": st.Configured, "config": st.Config, "running": st.Running, "connected": st.Connected, "cf_status": st.CFStatus,
+		"logs": st.Logs, "error": st.Error, "cloudflared_installed": st.Cloudflared, "gateway_addr": st.GatewayPort})
+}
+
+func (a *App) hQuickTunnel(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Kind    string `json:"kind"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := readJSON(r, &in); err != nil || (in.Kind != "panel" && in.Kind != "api") {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	if err := a.quick.setEnabled(in.Kind, in.Enabled); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	a.audit(currentUser(r), panelIP(r), "quick_tunnel", in.Kind, map[string]bool{"enabled": in.Enabled})
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (a *App) hTunnelPanelHost(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Subdomain string `json:"subdomain"`
+		Force     bool   `json:"force"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
+	defer cancel()
+	c, err := a.tunnel.setPanelHostname(ctx, in.Subdomain, in.Force)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	a.audit(currentUser(r), panelIP(r), "tunnel_panel_host", c.PanelHostname, nil)
+	writeJSON(w, 200, map[string]any{"ok": true, "panel_hostname": c.PanelHostname})
 }
 
 func (a *App) hTunnelZones(w http.ResponseWriter, r *http.Request) {

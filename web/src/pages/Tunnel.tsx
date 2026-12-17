@@ -12,6 +12,8 @@ export default function Tunnel() {
     <div>
       <h1>外网访问（Cloudflare Tunnel）</h1>
       {!s.cloudflared_installed && <div className="alert warn">没有找到 cloudflared。重新运行 install.sh 会自动安装，或手动放到 /usr/local/bin/cloudflared。</div>}
+      <Quick s={s} reload={st.reload} />
+      <h2>固定域名（推荐长期使用）</h2>
       {s.configured ? (
         <div className="card">
           <div className="row between">
@@ -23,7 +25,7 @@ export default function Tunnel() {
           </div>
           <table className="kv"><tbody>
             <tr><td>API 地址</td><td>{s.config.hostname ? <><code>https://{s.config.hostname}/v1</code> <Copy text={`https://${s.config.hostname}/v1`} /></> : '-'}</td></tr>
-            {s.config.panel_hostname && <tr><td>面板地址</td><td><code>https://{s.config.panel_hostname}</code></td></tr>}
+            <tr><td>面板地址</td><td>{s.config.panel_hostname ? <><a href={'https://' + s.config.panel_hostname} target="_blank" rel="noreferrer"><code>https://{s.config.panel_hostname}</code></a> <Copy text={`https://${s.config.panel_hostname}`} /></> : <span className="muted">未绑定</span>}</td></tr>
             <tr><td>模式</td><td>{s.config.mode === 'api' ? 'API 自动创建' : '手动粘贴隧道 Token'}</td></tr>
             {s.config.tunnel_id && <tr><td>隧道 ID</td><td className="small"><code>{s.config.tunnel_id}</code></td></tr>}
             <tr><td>转发到</td><td><code>http://{s.gateway_addr}</code>（OllamaDeck 网关，不是 11434）</td></tr>
@@ -38,7 +40,8 @@ export default function Tunnel() {
               const r = await del('/tunnel'); r.warnings?.forEach((w: string) => toast(w, 'err')); toast('已解除绑定'); st.reload()
             }}>解除绑定</button>
           </div>
-          {s.config.mode === 'manual' && <p className="muted small">手动模式下，请在 Cloudflare 后台把隧道的 Public Hostname 指向 <code>http://{s.gateway_addr}</code>。</p>}
+          {s.config.mode === 'manual' && <p className="muted small">手动模式下，请在 Cloudflare 后台把隧道的 Public Hostname 指向 <code>http://{s.gateway_addr}</code>；如果也想用域名打开面板，再加一条 Public Hostname 指向 <code>http://{s.panel_addr}</code>。</p>}
+          {s.config.mode === 'api' && <PanelHost s={s} reload={st.reload} />}
           <h4>cloudflared 日志</h4>
           <pre className="log">{s.logs.join('\n') || '（暂无）'}</pre>
         </div>
@@ -55,6 +58,71 @@ export default function Tunnel() {
           {mode === 'api' ? <ApiWizard onDone={st.reload} /> : <Manual onDone={st.reload} gateway={s.gateway_addr} />}
         </>
       )}
+    </div>
+  )
+}
+
+function Quick({ s, reload }: { s: any; reload: () => void }) {
+  const toast = useToast()
+  const [busy, setBusy] = useState('')
+  const q = s.quick || {}
+  const toggle = async (kind: string, enabled: boolean) => {
+    if (!enabled && kind === 'panel' && location.hostname.endsWith('trycloudflare.com') && !confirm('你现在正是通过这个临时地址访问面板，关闭后页面会立即断开。确定关闭？')) return
+    setBusy(kind)
+    try { await post('/tunnel/quick', { kind, enabled }); toast(enabled ? '已开启，几秒后会出现临时地址' : '已关闭') } catch (e: any) { toast(e.message, 'err') } finally { setBusy(''); reload() }
+  }
+  const row = (kind: string, title: string, suffix: string, hint: string) => {
+    const t = q[kind] || {}
+    return (
+      <tr>
+        <td><b>{title}</b><div className="muted small">{hint}</div></td>
+        <td>
+          {t.enabled ? (t.url ? <><a href={t.url + suffix} target="_blank" rel="noreferrer"><code>{t.url + suffix}</code></a> <Copy text={t.url + suffix} /></> : <span className="muted">{t.running ? '正在向 Cloudflare 申请地址…' : '未运行（看下面的日志）'}</span>) : <span className="muted">未开启</span>}
+        </td>
+        <td style={{ whiteSpace: 'nowrap' }}>
+          <button className={t.enabled ? 'ghost' : ''} disabled={!!busy || !s.cloudflared_installed} onClick={() => toggle(kind, !t.enabled)}>{busy === kind ? '…' : t.enabled ? '关闭' : '开启'}</button>
+        </td>
+      </tr>
+    )
+  }
+  const logs = [...(q.panel?.logs || []), ...(q.api?.logs || [])]
+  return (
+    <div className="card">
+      <h3>临时地址（Cloudflare Quick Tunnel）</h3>
+      <p className="small">不需要 Cloudflare 账号和域名，开启后自动得到一个 <code>https://xxx.trycloudflare.com</code> 地址。适合刚装好时先打开面板，或在 Vast.ai 这类没有公网端口的机器上临时使用。</p>
+      <table className="kv"><tbody>
+        {row('panel', '面板', '', '用来打开这个管理面板')}
+        {row('api', 'API', '/v1', '对外调用模型，同样要 API 密钥 + IP 规则')}
+      </tbody></table>
+      <div className="alert warn small">临时地址每次重启服务都会变，Cloudflare 也不保证可用性和速度（有并发限制，不适合生产）。长期使用请在下面绑定自己的域名，绑好面板域名后可以把临时地址关掉。</div>
+      {logs.length > 0 && <details><summary className="small">cloudflared 日志</summary><pre className="log">{logs.join('\n')}</pre></details>}
+    </div>
+  )
+}
+
+function PanelHost({ s, reload }: { s: any; reload: () => void }) {
+  const toast = useToast()
+  const zone = (s.config.hostname || '').split('.').slice(1).join('.')
+  const [sub, setSub] = useState((s.config.panel_hostname || '').split('.')[0] || 'panel')
+  const [force, setForce] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const save = async (value: string) => {
+    setErr(''); setBusy(true)
+    try { const r = await post('/tunnel/panel-host', { subdomain: value, force }); toast(r.panel_hostname ? '面板域名已绑定：' + r.panel_hostname : '已解除面板域名'); reload() } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
+  }
+  return (
+    <div style={{ marginTop: 12 }}>
+      <h4>面板域名</h4>
+      <p className="muted small">把面板也绑到自己的域名上（和 API 共用同一条隧道）。建议在 Cloudflare Zero Trust → Access 里给这个域名再加一层登录保护。</p>
+      <div className="row gap-s wrap">
+        <input value={sub} onChange={e => setSub(e.target.value)} style={{ width: 140 }} />
+        <span className="muted">.{zone || '你的域名'}</span>
+        <button className="primary" disabled={busy || !sub} onClick={() => save(sub)}>{busy ? '处理中…' : s.config.panel_hostname ? '更换' : '绑定面板域名'}</button>
+        {s.config.panel_hostname && <button className="ghost danger" disabled={busy} onClick={() => confirm('删除面板域名的 DNS 记录和入口规则？') && save('')}>解除</button>}
+      </div>
+      <label className="small"><input type="checkbox" checked={force} onChange={e => setForce(e.target.checked)} /> 如果同名 DNS 记录已存在，删除后覆盖</label>
+      <ErrorBox error={err} />
     </div>
   )
 }
@@ -100,7 +168,7 @@ function ApiWizard({ onDone }: { onDone: () => void }) {
             <Field label="域名"><select value={zone} onChange={e => setZone(e.target.value)}>{zones.map(z => <option key={z.id} value={z.id}>{z.name}</option>)}</select></Field>
             <Field label="API 子域名" hint={<>API 地址将是 <code>https://{sub || '?'}.{zoneName}/v1</code></>}><input value={sub} onChange={e => setSub(e.target.value)} /></Field>
           </div>
-          <Field label="面板子域名（可选）" hint="留空则面板不经公网暴露（推荐只在内网或通过 SSH 隧道访问面板）。如果填写，强烈建议在 Cloudflare Zero Trust 里为它加一层 Access 登录保护。">
+          <Field label="面板子域名（建议填写）" hint="填写后可以用自己的域名长期打开面板，之后就能关掉临时地址。强烈建议在 Cloudflare Zero Trust 里为它加一层 Access 登录保护。留空则面板不经公网暴露。">
             <input value={panelSub} onChange={e => setPanelSub(e.target.value)} placeholder="例如 panel" />
           </Field>
           <label className="small"><input type="checkbox" checked={force} onChange={e => setForce(e.target.checked)} /> 如果同名 DNS 记录已存在，删除后覆盖</label>

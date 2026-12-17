@@ -47,7 +47,7 @@ export default function OllamaPage() {
           {s && (
             <table className="kv"><tbody>
               <tr><td>安装</td><td>{s.installed ? <>{s.bin_path}</> : <Badge kind="warn">未安装</Badge>}</td></tr>
-              <tr><td>服务</td><td>{s.service_active === 'active' ? <Badge kind="ok">active</Badge> : <Badge kind="err">{s.service_active || 'unknown'}</Badge>}</td></tr>
+              <tr><td>服务</td><td>{s.service_active === 'active' ? <Badge kind="ok">{s.managed ? '运行中（面板托管）' : 'active'}</Badge> : s.service_active === 'external' ? <Badge kind="warn">使用已有的 Ollama 进程</Badge> : <Badge kind="err">{s.service_active || 'unknown'}</Badge>}{s.managed && <div className="muted small">容器模式：没有 systemd，Ollama 由面板直接启动</div>}</td></tr>
               <tr><td>版本</td><td>{s.version ? 'v' + s.version : '-'} {latest && s.version && latest !== s.version && <Badge kind="info">最新 v{latest}</Badge>}</td></tr>
               <tr><td>监听</td><td>127.0.0.1:11434 {s.exposed_addrs?.length ? <Badge kind="err">同时暴露在 {s.exposed_addrs.join(', ')}</Badge> : <Badge kind="ok">仅本机</Badge>}</td></tr>
               {s.error && !s.reachable && <tr><td>错误</td><td className="err-text small">{s.error}</td></tr>}
@@ -80,7 +80,7 @@ export default function OllamaPage() {
       <DiskModels />
       <div className="card">
         <h3>运行参数</h3>
-        <p className="muted small">保存后写入 systemd 覆盖文件并重启 Ollama。OLLAMA_HOST 固定为 127.0.0.1:11434，不能修改。</p>
+        <p className="muted small">保存后重启 Ollama 生效（普通服务器写入 systemd 覆盖文件；容器模式由面板直接带上这些变量启动）。OLLAMA_HOST 固定为 127.0.0.1:11434，不能修改。</p>
         <div className="grid3">
           {ENV.map(e => (
             <Field key={e.k} label={e.label} hint={<><code>{e.k}</code> · {e.hint}</>}>

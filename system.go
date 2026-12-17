@@ -156,6 +156,14 @@ func (a *App) modelsDir() string {
 	if a.getSettingJSON("ollama_env", &env) && env["OLLAMA_MODELS"] != "" {
 		return env["OLLAMA_MODELS"]
 	}
+	if a.cfg.ManageOllama { // ollama serve runs as the panel's user (root in containers)
+		if v := os.Getenv("OLLAMA_MODELS"); v != "" {
+			return v
+		}
+		if h, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(h, ".ollama", "models")
+		}
+	}
 	return "/usr/share/ollama/.ollama/models"
 }
 
@@ -222,6 +230,7 @@ type OllamaStatus struct {
 	Installed     bool     `json:"installed"`
 	BinPath       string   `json:"bin_path"`
 	ServiceActive string   `json:"service_active"`
+	Managed       bool     `json:"managed"` // container mode: the panel runs ollama serve itself
 	Reachable     bool     `json:"reachable"`
 	Version       string   `json:"version"`
 	ExposedAddrs  []string `json:"exposed_addrs"` // non-loopback listeners on 11434
@@ -229,7 +238,7 @@ type OllamaStatus struct {
 }
 
 func (a *App) ollamaStatus(ctx context.Context) OllamaStatus {
-	st := OllamaStatus{}
+	st := OllamaStatus{Managed: a.cfg.ManageOllama}
 	for _, p := range []string{"/usr/local/bin/ollama", "/usr/bin/ollama"} {
 		if _, err := os.Stat(p); err == nil {
 			st.Installed, st.BinPath = true, p
@@ -241,7 +250,15 @@ func (a *App) ollamaStatus(ctx context.Context) OllamaStatus {
 			st.Installed, st.BinPath = true, p
 		}
 	}
-	if out, err := exec.Command("systemctl", "is-active", "ollama").Output(); err == nil || len(out) > 0 {
+	if a.cfg.ManageOllama {
+		if a.ollamaProc.sup.isRunning() {
+			st.ServiceActive = "active"
+		} else if portInUse("127.0.0.1:11434") {
+			st.ServiceActive = "external"
+		} else {
+			st.ServiceActive = "inactive"
+		}
+	} else if out, err := exec.Command("systemctl", "is-active", "ollama").Output(); err == nil || len(out) > 0 {
 		st.ServiceActive = strings.TrimSpace(string(out))
 	}
 	v, err := a.ollama.version(ctx)
@@ -446,6 +463,10 @@ func helperInstallOllama(args []string) error {
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("官方安装脚本失败: %w", err)
+	}
+	if _, err := os.Stat("/run/systemd/system"); err != nil {
+		fmt.Println(">>> 当前环境没有 systemd（Docker / Vast.ai 等容器），Ollama 将由 OllamaDeck 面板直接启动和管理")
+		return nil
 	}
 	fmt.Println(">>> 写入 systemd 覆盖配置，Ollama 只监听 127.0.0.1:11434")
 	if _, err := os.Stat(overridePath); err != nil {
