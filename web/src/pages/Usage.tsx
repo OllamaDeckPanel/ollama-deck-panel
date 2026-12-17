@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import { get, fmtNum, fmtTime } from '../api'
-import { Badge, Empty, useLoad } from '../ui'
+import { get, del, fmtNum, fmtTime } from '../api'
+import { Badge, Empty, useLoad, useToast } from '../ui'
 import type { Me } from '../App'
 
 function Bars({ rows }: { rows: any[] }) {
@@ -44,6 +44,12 @@ export default function Usage({ me }: { me: Me }) {
   const [days, setDays] = useState(30)
   const [tab, setTab] = useState<'usage' | 'requests' | 'audit'>('usage')
   const [onlyErr, setOnlyErr] = useState(false)
+  const toast = useToast()
+  const isAdmin = me.role === 'admin'
+  const clear = async (path: string, what: string, reload: () => void) => {
+    if (!confirm(`确定清空全部${what}？此操作不可恢复。`)) return
+    try { const r = await del(path); toast(`已清空 ${r.deleted} 条${what}`); reload() } catch (e: any) { toast(e.message, 'err') }
+  }
   const u = useLoad(() => get(`/usage?days=${days}`), [days])
   const logs = useLoad(() => (tab === 'requests' ? get<any[]>('/logs/requests?limit=300' + (onlyErr ? '&status=error' : '')) : Promise.resolve([])), [tab, onlyErr], tab === 'requests' ? 5000 : 0)
   const audit = useLoad(() => (tab === 'audit' ? get<any[]>('/logs/audit') : Promise.resolve([])), [tab])
@@ -61,7 +67,10 @@ export default function Usage({ me }: { me: Me }) {
           <div className="card">
             <div className="row between">
               <h3>最近 {days} 天：{fmtNum(totals.req)} 次请求 · 输入 {fmtNum(totals.p)} · 输出 {fmtNum(totals.c)} tokens</h3>
-              <select value={days} onChange={e => setDays(Number(e.target.value))}><option value={7}>7 天</option><option value={30}>30 天</option><option value={90}>90 天</option></select>
+              <div className="row gap-s">
+                <select value={days} onChange={e => setDays(Number(e.target.value))}><option value={7}>7 天</option><option value={30}>30 天</option><option value={90}>90 天</option></select>
+                {isAdmin && <button className="ghost small danger" onClick={() => clear('/usage', '用量统计', u.reload)}>清空用量统计</button>}
+              </div>
             </div>
             <Bars rows={u.data?.by_day || []} />
             <div className="legend small"><span className="dot in" /> 输入 <span className="dot out" /> 输出</div>
@@ -74,7 +83,7 @@ export default function Usage({ me }: { me: Me }) {
       )}
       {tab === 'requests' && (
         <div className="card">
-          <div className="row between"><h3>最近请求</h3><label className="small"><input type="checkbox" checked={onlyErr} onChange={e => setOnlyErr(e.target.checked)} /> 只看失败</label></div>
+          <div className="row between"><h3>最近请求</h3><div className="row gap-s"><label className="small"><input type="checkbox" checked={onlyErr} onChange={e => setOnlyErr(e.target.checked)} /> 只看失败</label>{isAdmin && <button className="ghost small danger" onClick={() => clear('/logs/requests', '请求日志', logs.reload)}>清空请求日志</button>}</div></div>
           <p className="muted small">只记录元数据，不保存提示词和回复内容。</p>
           {(logs.data || []).length === 0 ? <Empty>暂无请求</Empty> : (
             <div className="table-wrap"><table>
@@ -95,6 +104,7 @@ export default function Usage({ me }: { me: Me }) {
       )}
       {tab === 'audit' && (
         <div className="card">
+          <div className="row between"><h3>操作审计</h3><button className="ghost small danger" onClick={() => clear('/logs/audit', '审计日志', audit.reload)}>清空审计日志</button></div>
           <div className="table-wrap"><table>
             <thead><tr><th>时间</th><th>用户</th><th>IP</th><th>操作</th><th>对象</th><th>详情</th></tr></thead>
             <tbody>{(audit.data || []).map((a, i) => (

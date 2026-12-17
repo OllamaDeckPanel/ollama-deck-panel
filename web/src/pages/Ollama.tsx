@@ -3,6 +3,7 @@ import { get, post, put } from '../api'
 import { Badge, ErrorBox, Field, useLoad, useToast } from '../ui'
 import { Tasks } from './Models'
 
+export type _X = 1
 const ENV: { k: string; label: string; hint: string; ph?: string; options?: string[] }[] = [
   { k: 'OLLAMA_KEEP_ALIVE', label: '模型常驻时长', hint: '空闲多久后从内存卸载，如 5m、1h、-1（永不卸载）', ph: '5m' },
   { k: 'OLLAMA_NUM_PARALLEL', label: '单模型并发数', hint: 'CPU 机器建议 1；每增加 1 会多占一份上下文内存', ph: '1' },
@@ -75,6 +76,8 @@ export default function OllamaPage() {
           }}>{s?.installed ? '升级 / 重装' : '安装 Ollama'}</button>
         </div>
       </div>
+      <Account />
+      <DiskModels />
       <div className="card">
         <h3>运行参数</h3>
         <p className="muted small">保存后写入 systemd 覆盖文件并重启 Ollama。OLLAMA_HOST 固定为 127.0.0.1:11434，不能修改。</p>
@@ -99,6 +102,99 @@ export default function OllamaPage() {
         <div className="row between"><h3>服务日志</h3><button className="ghost small" onClick={async () => { try { setLogs((await get('/ollama/logs')).logs) } catch (e: any) { setLogs(e.message) } }}>加载最近 300 行</button></div>
         {logs && <pre className="log tall">{logs}</pre>}
       </div>
+    </div>
+  )
+}
+
+function Account() {
+  const toast = useToast()
+  const acc = useLoad(() => get('/ollama/account'), [])
+  const [waiting, setWaiting] = useState(false)
+  useEffect(() => {
+    if (!waiting) return
+    const t = setInterval(async () => {
+      const a = await get('/ollama/account').catch(() => null)
+      if (a?.signed_in) { acc.setData(a); setWaiting(false); toast('已登录 ollama.com') }
+    }, 3000)
+    return () => clearInterval(t)
+  }, [waiting])
+  const a = acc.data
+  return (
+    <div className="card" id="account">
+      <div className="row between"><h3>ollama.com 账号</h3><button className="ghost small" onClick={acc.reload}>刷新</button></div>
+      <p className="muted small">拉取或调用云端模型（名称带 <code>-cloud</code>）、私有模型时，Ollama 需要把这台服务器关联到你的 ollama.com 账号。普通开源模型不需要登录。</p>
+      {!a ? <p className="muted">{acc.error || '查询中…'}</p> : a.signed_in ? (
+        <div className="row gap-s">
+          <Badge kind="ok">已登录</Badge> <b>{a.user?.name}</b> <span className="muted small">{a.user?.email} {a.user?.plan && `· ${a.user.plan}`}</span>
+          <button className="ghost small danger" onClick={async () => { if (confirm('让这台服务器退出 ollama.com 账号？')) { await post('/ollama/signout'); acc.reload() } }}>退出登录</button>
+        </div>
+      ) : a.signin_url ? (
+        <div>
+          <p><Badge kind="warn">未登录</Badge></p>
+          {a.error && <div className="alert warn small">{a.error}</div>}
+          <ol className="small">
+            <li>点下面的按钮，在新页面登录 ollama.com 并点 Connect，把这台服务器关联到你的账号</li>
+            <li>回到这里，面板会自动检测登录结果</li>
+          </ol>
+          <a className="btn primary" href={a.signin_url} target="_blank" rel="noreferrer" onClick={() => setWaiting(true)}>登录 ollama.com</a>
+          {waiting && <span className="muted small"> 等待登录完成…</span>}
+        </div>
+      ) : <div className="alert warn small">{a.error}</div>}
+    </div>
+  )
+}
+
+function DiskModels() {
+  const toast = useToast()
+  const [scan, setScan] = useState<any>(null)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const run = async () => {
+    setBusy(true); setErr('')
+    try { setScan(await get('/ollama/disk-models')) } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
+  }
+  const svc = scan?.dirs?.find((d: any) => d.is_service)
+  const svcSet = new Set(svc?.models || [])
+  const others = (scan?.dirs || []).filter((d: any) => !d.is_service)
+  const strayProcs = (scan?.procs || []).filter((p: any) => p.user !== 'ollama')
+  return (
+    <div className="card">
+      <div className="row between"><h3>找回终端下载的模型</h3><button onClick={run} disabled={busy}>{busy ? '扫描中…' : '扫描服务器'}</button></div>
+      <p className="muted small">如果你在终端里自己运行过 <code>ollama serve</code>（或用其他方式启动过 Ollama），那时 <code>ollama pull</code> 的模型会存到你自己的 <code>~/.ollama/models</code>，而后台服务用的是 <code>{scan?.service_dir || '/usr/share/ollama/.ollama/models'}</code>，所以面板看不到、也调用不了。扫描后可以一键导入到服务目录（同一块磁盘上用硬链接，不占额外空间）。</p>
+      <ErrorBox error={err} />
+      {scan && (
+        <>
+          {strayProcs.length > 0 && (
+            <div className="alert warn small">
+              发现不是由系统服务启动的 Ollama 进程：{strayProcs.map((p: any) => `PID ${p.pid}（用户 ${p.user}，模型目录 ${p.models_dir || '未知'}）`).join('；')}。
+              它和后台服务抢同一个 11434 端口，终端命令可能连到的是它。建议在终端里 Ctrl+C 结束它（或 <code>sudo kill {strayProcs.map((p: any) => p.pid).join(' ')}</code>），然后在上方点“重启”。
+            </div>
+          )}
+          <table>
+            <thead><tr><th>目录</th><th>所有者</th><th>模型</th><th></th></tr></thead>
+            <tbody>
+              {svc && <tr><td><code>{svc.path}</code><div><Badge kind="ok">服务正在使用</Badge></div></td><td>{svc.owner}</td><td className="small">{svc.models.length} 个</td><td></td></tr>}
+              {others.map((d: any) => {
+                const missing = d.models.filter((m: string) => !svcSet.has(m))
+                return (
+                  <tr key={d.path}>
+                    <td><code>{d.path}</code></td><td>{d.owner}</td>
+                    <td className="small">
+                      {d.models.length} 个，其中 <b>{missing.length}</b> 个服务里没有
+                      <div className="model-chips">{missing.map((m: string) => <Badge key={m} kind="warn">{m}</Badge>)}</div>
+                    </td>
+                    <td>{missing.length > 0 && <button className="primary small" onClick={async () => {
+                      if (!confirm(`把 ${d.path} 里的 ${missing.length} 个模型导入到服务目录？原文件不会被删除。`)) return
+                      try { await post('/ollama/import-models', { path: d.path }); toast('开始导入，进度见页面顶部任务') } catch (e: any) { toast(e.message, 'err') }
+                    }}>导入</button>}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+          {others.length === 0 && <p className="muted small">没有发现其他位置的模型。</p>}
+        </>
+      )}
     </div>
   )
 }

@@ -240,4 +240,4 @@ func modelAllowed(allowed []string, model string) bool {
 type apiError struct{ msg string }
 
 func (e apiError) Error() string { return e.msg }
-func errf(s string) error         { return apiError{s} }
+func errf(s string) error        { return apiError{s} }
