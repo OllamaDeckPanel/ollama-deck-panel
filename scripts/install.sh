@@ -17,7 +17,7 @@ TUNNEL_PORT=8080
 SKIP_OLLAMA=0
 SKIP_CF=0
 PROXY=""
-VERSION="latest"
+ODK_VERSION="latest"
 REPO="${OLLAMADECK_REPO:-OllamaDeckPanel/ollama-deck-panel}"
 UNINSTALL=0
 PURGE=0
@@ -45,7 +45,7 @@ while [ $# -gt 0 ]; do
     --skip-ollama) SKIP_OLLAMA=1; shift ;;
     --skip-cloudflared) SKIP_CF=1; shift ;;
     --proxy) PROXY="$2"; shift 2 ;;
-    --version) VERSION="$2"; shift 2 ;;
+    --version) ODK_VERSION="$2"; shift 2 ;;
     --uninstall) UNINSTALL=1; shift ;;
     --purge) PURGE=1; shift ;;
     -h|--help) echo "用法: install.sh [--port N] [--bind ADDR] [--lan-port N|--no-lan] [--skip-ollama] [--skip-cloudflared] [--proxy URL] [--version vX.Y.Z] [--uninstall [--purge]]"; exit 0 ;;
@@ -115,14 +115,14 @@ if [ -n "$HERE" ] && [ -f "$HERE/ollamadeck-linux-$ARCH" ]; then
   echo "使用本地发布包: $SRC_DIR"
 else
   command -v curl >/dev/null || { apt-get update -q && apt-get install -y -q curl ca-certificates; }
-  if [ "$VERSION" = "latest" ]; then
+  if [ "$ODK_VERSION" = "latest" ]; then
     BASE="https://github.com/$REPO/releases/latest/download"
   else
-    BASE="https://github.com/$REPO/releases/download/$VERSION"
+    BASE="https://github.com/$REPO/releases/download/$ODK_VERSION"
   fi
   SRC_DIR="$(mktemp -d)"
   trap 'rm -rf "$SRC_DIR"' EXIT
-  echo "从 GitHub Releases 下载（$REPO，$VERSION）"
+  echo "从 GitHub Releases 下载（$REPO，$ODK_VERSION）"
   curl -fL --retry 3 --progress-bar -o "$SRC_DIR/ollamadeck-linux-$ARCH" "$BASE/ollamadeck-linux-$ARCH" || die "下载失败: $BASE/ollamadeck-linux-$ARCH"
   curl -fsSL --retry 3 -o "$SRC_DIR/SHA256SUMS" "$BASE/SHA256SUMS" || c_yellow "未能下载 SHA256SUMS，跳过校验"
 fi
