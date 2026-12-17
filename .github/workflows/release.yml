@@ -1,16 +1,21 @@
 name: release
+# Build once per published release (creating a release in the GitHub UI also creates the tag,
+# so listening to tag pushes as well would run two builds that overwrite each other's files).
 on:
-  push:
-    tags: ["v*"]
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to rebuild, e.g. v0.2.0"
+        required: true
 permissions:
   contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      TAG: ${{ github.event.release.tag_name || github.ref_name }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
