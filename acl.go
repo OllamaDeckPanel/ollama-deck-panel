@@ -64,11 +64,11 @@ var LANPresets = []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168
 
 // ACLCache caches IP rules in memory; invalidate() after any change.
 type ACLCache struct {
-	app    *App
-	mu     sync.RWMutex
-	loaded bool
-	global []IPRule
-	perKey map[int64][]IPRule
+	app     *App
+	mu      sync.RWMutex
+	loaded  bool
+	global  []IPRule
+	perKey  map[int64][]IPRule
 	keyless []netip.Prefix
 }
 

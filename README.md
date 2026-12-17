@@ -66,7 +66,9 @@ tar xzf ollamadeck-*-linux.tar.gz && cd ollamadeck-*/ && sudo ./install.sh
 | 外网访问 | Cloudflare Tunnel：粘贴 API Token 自动建隧道 + DNS；或手动粘贴隧道 Token；连通测试；解除绑定自动清理 |
 | 用量与日志 | Token 用量按天/密钥/模型统计；请求日志（不存内容）；管理操作审计 |
 | 用户 | 管理员与普通用户；普通用户只管理自己的密钥、看自己的用量 |
-| 试一试 | 面板内直接对话，显示 tokens/秒 |
+| 试一试 | 面板内流式对话，可随时停止；显示思考过程、首字延迟和 tokens/秒；离开页面对话不丢 |
+| ollama.com 账号 | 在面板里登录/退出 ollama.com（拉取云端模型、私有模型需要） |
+| 找回模型 | 扫描服务器上其他目录（如 `~/.ollama/models`）里用终端下载的模型，一键导入到 Ollama 服务 |
 
 ## 它做了什么
 
@@ -137,6 +139,21 @@ tar xzf ollamadeck-*-linux.tar.gz && cd ollamadeck-*/ && sudo ./install.sh
 ## 用量统计
 
 网关从 Ollama 的响应里读取 Token 数（原生接口的 `prompt_eval_count` / `eval_count`，OpenAI 接口的 `usage`；流式 OpenAI 请求会自动加上 `stream_options.include_usage`，并把多出来的统计块过滤掉，客户端无感）。按天、按密钥、按模型汇总；只统计、不做配额。请求日志只记录元数据，不保存提示词和回复内容。
+
+## 常见问题
+
+**终端里 `ollama pull` 的模型，面板看不到 / 调用不了？**
+多半是之前在终端里自己运行过 `ollama serve`，那时下载的模型存在你自己的 `~/.ollama/models`，而后台服务（systemd）用的是 `/usr/share/ollama/.ollama/models`。到「Ollama 服务 → 找回终端下载的模型」点“扫描服务器”，然后点“导入”即可（同一块磁盘上用硬链接，不占额外空间）。页面也会提示是否有非服务启动的 `ollama serve` 进程在占用端口。
+
+**拉取模型提示需要登录？**
+名称带 `-cloud` 的云端模型和私有模型需要把服务器关联到 ollama.com 账号。到「Ollama 服务 → ollama.com 账号」点“登录 ollama.com”，在打开的页面里确认 Connect 即可。
+
+**纯 CPU 回复很慢？**
+选 4B 以下的模型；推理模型（qwen3、deepseek-r1）在“试一试”里把“思考”设为关，速度会快很多；「Ollama 服务」里把“单模型并发数”和“同时加载模型数”设为 1。
+
+## 清空数据
+
+「用量与日志」页可以分别清空请求日志、Token 用量统计和操作审计日志；模型页的后台任务可以“清除已完成”。
 
 ## 常用命令
 

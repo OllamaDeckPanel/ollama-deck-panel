@@ -92,6 +92,9 @@ func (c *OllamaClient) stream(ctx context.Context, path string, body any, fn fun
 			continue
 		}
 		if e, ok := m["error"].(string); ok && e != "" {
+			if u, _ := m["signin_url"].(string); u != "" {
+				return &SigninError{Msg: e, URL: u}
+			}
 			return errors.New(e)
 		}
 		if err := fn(m); err != nil {
@@ -107,19 +110,42 @@ func (c *OllamaClient) stream(ctx context.Context, path string, body any, fn fun
 	return nil
 }
 
+// SigninError means Ollama needs the server to be connected to an ollama.com account.
+type SigninError struct {
+	Msg string
+	URL string
+}
+
+func (e *SigninError) Error() string {
+	return "需要登录 ollama.com 账号（" + e.Msg + "）。请到「Ollama 服务 → ollama.com 账号」完成登录后重试"
+}
+
+func isAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *SigninError
+	if errors.As(err, &se) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "unauthorized") || strings.Contains(s, "401") || strings.Contains(s, "sign in") || strings.Contains(s, "signin")
+}
+
 // ---------- background tasks ----------
 
 type Task struct {
-	ID        string   `json:"id"`
-	Type      string   `json:"type"`
-	Title     string   `json:"title"`
-	Status    string   `json:"status"` // running | success | failed | cancelled
-	Progress  float64  `json:"progress"` // 0..1, -1 = unknown
-	Message   string   `json:"message"`
-	Log       []string `json:"log"`
-	StartedAt int64    `json:"started_at"`
-	EndedAt   int64    `json:"ended_at,omitempty"`
-	cancel    context.CancelFunc
+	ID         string   `json:"id"`
+	Type       string   `json:"type"`
+	Title      string   `json:"title"`
+	Status     string   `json:"status"`   // running | success | failed | cancelled
+	Progress   float64  `json:"progress"` // 0..1, -1 = unknown
+	Message    string   `json:"message"`
+	Log        []string `json:"log"`
+	StartedAt  int64    `json:"started_at"`
+	EndedAt    int64    `json:"ended_at,omitempty"`
+	NeedSignin bool     `json:"need_signin,omitempty"`
+	cancel     context.CancelFunc
 }
 
 type TaskManager struct {
@@ -156,6 +182,12 @@ func (tm *TaskManager) start(typ, title string, fn func(ctx context.Context, t *
 		case err != nil:
 			t.Status = "failed"
 			t.Message = err.Error()
+			if isAuthError(err) {
+				t.NeedSignin = true
+				if _, ok := err.(*SigninError); !ok {
+					t.Message = err.Error() + "。这个模型可能需要登录 ollama.com 账号：到「Ollama 服务 → ollama.com 账号」登录后重试"
+				}
+			}
 		default:
 			t.Status = "success"
 			t.Progress = 1
@@ -187,6 +219,23 @@ func (tm *TaskManager) list() []Task {
 		}
 	}
 	return out
+}
+
+func (tm *TaskManager) clearFinished() int {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	n := 0
+	var keep []string
+	for _, id := range tm.order {
+		if t := tm.tasks[id]; t != nil && t.Status != "running" {
+			delete(tm.tasks, id)
+			n++
+			continue
+		}
+		keep = append(keep, id)
+	}
+	tm.order = keep
+	return n
 }
 
 func (tm *TaskManager) cancel(id string) bool {

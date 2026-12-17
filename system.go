@@ -31,7 +31,7 @@ type GPUInfo struct {
 }
 
 type DiskInfo struct {
-	Path    string `json:"path"`
+	Path    string  `json:"path"`
 	TotalGB float64 `json:"total_gb"`
 	FreeGB  float64 `json:"free_gb"`
 }
@@ -219,13 +219,13 @@ func detectGPU() GPUInfo {
 }
 
 type OllamaStatus struct {
-	Installed     bool   `json:"installed"`
-	BinPath       string `json:"bin_path"`
-	ServiceActive string `json:"service_active"`
-	Reachable     bool   `json:"reachable"`
-	Version       string `json:"version"`
+	Installed     bool     `json:"installed"`
+	BinPath       string   `json:"bin_path"`
+	ServiceActive string   `json:"service_active"`
+	Reachable     bool     `json:"reachable"`
+	Version       string   `json:"version"`
 	ExposedAddrs  []string `json:"exposed_addrs"` // non-loopback listeners on 11434
-	Error         string `json:"error,omitempty"`
+	Error         string   `json:"error,omitempty"`
 }
 
 func (a *App) ollamaStatus(ctx context.Context) OllamaStatus {
@@ -363,6 +363,21 @@ func runHelper(args []string) int {
 			err = errors.New("用法: ollama-service start|stop|restart")
 		} else {
 			err = run("systemctl", args[1], "ollama")
+		}
+	case "ollama-pubkey":
+		b, e := os.ReadFile("/usr/share/ollama/.ollama/id_ed25519.pub")
+		if e != nil {
+			err = errors.New("找不到 Ollama 服务的公钥（/usr/share/ollama/.ollama/id_ed25519.pub），请先启动一次 Ollama 服务")
+		} else {
+			fmt.Println(strings.TrimSpace(string(b)))
+		}
+	case "scan-models":
+		err = helperScanModels()
+	case "import-models":
+		if len(args) != 2 {
+			err = errors.New("用法: import-models <目录>")
+		} else {
+			err = helperImportModels(args[1])
 		}
 	case "ollama-logs":
 		err = run("journalctl", "-u", "ollama", "-n", "300", "--no-pager", "-o", "short-iso")

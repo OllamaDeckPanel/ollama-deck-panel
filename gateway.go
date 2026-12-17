@@ -63,16 +63,16 @@ func openAIError(w http.ResponseWriter, status int, typ, msg string) {
 }
 
 type reqLog struct {
-	ts         time.Time
-	key        *APIKey
-	ip, entry  string
-	method     string
-	path       string
-	model      string
-	status     int
-	promptTok  int64
-	complTok   int64
-	errMsg     string
+	ts        time.Time
+	key       *APIKey
+	ip, entry string
+	method    string
+	path      string
+	model     string
+	status    int
+	promptTok int64
+	complTok  int64
+	errMsg    string
 }
 
 func (a *App) writeReqLog(l *reqLog) {

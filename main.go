@@ -15,16 +15,16 @@ import (
 	"time"
 )
 
-var Version = "0.1.0"
+var Version = "0.2.0"
 
 type Config struct {
-	PanelAddr  string // panel web UI + management API
-	TunnelAddr string // gateway entry used by cloudflared (trusts CF-Connecting-IP)
-	LanAddr    string // gateway entry for direct LAN access ("" = disabled)
-	OllamaURL  string
-	DataDir    string
+	PanelAddr   string // panel web UI + management API
+	TunnelAddr  string // gateway entry used by cloudflared (trusts CF-Connecting-IP)
+	LanAddr     string // gateway entry for direct LAN access ("" = disabled)
+	OllamaURL   string
+	DataDir     string
 	Cloudflared string
-	SelfBin    string // path used for "sudo <bin> helper ..."
+	SelfBin     string // path used for "sudo <bin> helper ..."
 }
 
 func env(k, def string) string {

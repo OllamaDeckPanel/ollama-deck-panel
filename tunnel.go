@@ -236,7 +236,7 @@ func cfAPI(ctx context.Context, token, method, path string, body any, out any) e
 	}
 	defer resp.Body.Close()
 	var env struct {
-		Success bool            `json:"success"`
+		Success bool `json:"success"`
 		Errors  []struct {
 			Code    int    `json:"code"`
 			Message string `json:"message"`
@@ -282,12 +282,12 @@ func cfListZones(ctx context.Context, token string) ([]cfAccount, []cfZone, erro
 }
 
 type TunnelSetupInput struct {
-	APIToken      string `json:"api_token"`
-	AccountID     string `json:"account_id"`
-	ZoneID        string `json:"zone_id"`
-	Subdomain     string `json:"subdomain"`
-	PanelSub      string `json:"panel_subdomain"`
-	Force         bool   `json:"force"`
+	APIToken  string `json:"api_token"`
+	AccountID string `json:"account_id"`
+	ZoneID    string `json:"zone_id"`
+	Subdomain string `json:"subdomain"`
+	PanelSub  string `json:"panel_subdomain"`
+	Force     bool   `json:"force"`
 }
 
 var reSub = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)

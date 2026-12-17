@@ -26,7 +26,7 @@ export function Tasks({ types, onFinish }: { types?: string[]; onFinish?: () => 
   if (tasks.length === 0) return null
   return (
     <div className="card">
-      <h3>后台任务</h3>
+      <div className="row between"><h3>后台任务</h3>{tasks.some(t => t.status !== 'running') && <button className="ghost small" onClick={async () => { await post('/tasks/clear'); setTasks(tasks.filter(t => t.status === 'running')) }}>清除已完成</button>}</div>
       {tasks.map(t => (
         <div key={t.id} className="task">
           <div className="row between">
@@ -41,6 +41,7 @@ export function Tasks({ types, onFinish }: { types?: string[]; onFinish?: () => 
           </div>
           {t.status === 'running' && <Progress value={t.progress} />}
           <div className={'small ' + (t.status === 'failed' ? 'err-text' : 'muted')}>{t.message}</div>
+          {t.need_signin && <a className="btn primary small" href="#/ollama" onClick={() => setTimeout(() => document.getElementById('account')?.scrollIntoView(), 300)}>去登录 ollama.com</a>}
           {open === t.id && <pre className="log">{t.log.join('\n')}</pre>}
         </div>
       ))}
@@ -86,6 +87,7 @@ function Installed({ m, isAdmin }: { m: ReturnType<typeof useLoad<any>>; isAdmin
   return (
     <div className="card">
       <div className="row between"><h3>已安装模型（{m.data.models.length}）</h3><button className="ghost small" onClick={m.reload}>刷新</button></div>
+      {isAdmin && <p className="muted small">在终端用 <code>ollama pull</code> 下载的模型这里看不到？到 <a href="#/ollama">Ollama 服务 → 找回终端下载的模型</a> 扫描并导入。</p>}
       {m.data.models.length === 0 ? <Empty>还没有模型。{isAdmin && '到「拉取模型」选一个，纯 CPU 机器推荐 qwen3:1.7b 或 qwen2.5:1.5b。'}</Empty> : (
         <div className="table-wrap"><table>
           <thead><tr><th>名称</th><th>参数量</th><th>量化</th><th>大小</th><th>修改时间</th><th>状态</th>{isAdmin && <th></th>}</tr></thead>
@@ -163,7 +165,7 @@ function Pull({ installed }: { onStarted: () => void; installed: any[] }) {
           <input placeholder="例如 qwen3:4b、llama3.2:3b、hf.co/用户/仓库:Q4_K_M" value={name} onChange={e => setName(e.target.value)} style={{ flex: 1 }} />
           <button className="primary" disabled={!name.trim()} onClick={() => pull(name.trim())}>拉取</button>
         </div>
-        <p className="muted small">模型名可在 <a href="https://ollama.com/library" target="_blank" rel="noreferrer">ollama.com/library</a> 查找；也支持 Hugging Face 上的 GGUF 仓库（hf.co/…）。</p>
+        <p className="muted small">名称带 <code>-cloud</code> 的云端模型和私有模型需要先在 <a href="#/ollama">Ollama 服务</a> 页登录 ollama.com 账号。模型名可在 <a href="https://ollama.com/library" target="_blank" rel="noreferrer">ollama.com/library</a> 查找；也支持 Hugging Face 上的 GGUF 仓库（hf.co/…）。</p>
       </div>
       <div className="card">
         <div className="row between">

@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,11 +25,11 @@ import (
 var webFS embed.FS
 
 type User struct {
-	ID       int64  `json:"id"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
-	Disabled bool   `json:"disabled"`
-	Created  int64  `json:"created_at"`
+	ID        int64  `json:"id"`
+	Username  string `json:"username"`
+	Role      string `json:"role"`
+	Disabled  bool   `json:"disabled"`
+	Created   int64  `json:"created_at"`
 	LastLogin *int64 `json:"last_login_at"`
 }
 
@@ -126,6 +128,14 @@ func (a *App) panelHandler() http.Handler {
 	api("POST /panel/api/models/create", "admin", a.hModelCreate)
 	api("POST /panel/api/models/import-gguf", "admin", a.hImportGGUF)
 	api("GET /panel/api/catalog", "admin", a.hCatalog)
+	api("GET /panel/api/ollama/disk-models", "admin", a.hDiskModels)
+	api("POST /panel/api/ollama/import-models", "admin", a.hImportDiskModels)
+	api("GET /panel/api/ollama/account", "admin", a.hOllamaAccount)
+	api("POST /panel/api/ollama/signout", "admin", a.hOllamaSignout)
+	api("POST /panel/api/tasks/clear", "admin", a.hTasksClear)
+	api("DELETE /panel/api/logs/requests", "admin", a.hClearRequestLogs)
+	api("DELETE /panel/api/logs/audit", "admin", a.hClearAuditLogs)
+	api("DELETE /panel/api/usage", "admin", a.hClearUsage)
 	api("GET /panel/api/tasks", "admin", a.hTasks)
 	api("POST /panel/api/tasks/{id}/cancel", "admin", a.hTaskCancel)
 	api("GET /panel/api/users", "admin", a.hListUsers)
@@ -360,9 +370,9 @@ func (a *App) hChangePassword(w http.ResponseWriter, r *http.Request) {
 // ---------- overview / system ----------
 
 type Endpoints struct {
-	TunnelURL string   `json:"tunnel_url"`
-	LANURLs   []string `json:"lan_urls"`
-	LANEnabled bool    `json:"lan_enabled"`
+	TunnelURL  string   `json:"tunnel_url"`
+	LANURLs    []string `json:"lan_urls"`
+	LANEnabled bool     `json:"lan_enabled"`
 }
 
 func (a *App) endpoints() Endpoints {
@@ -840,22 +850,167 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Model    string           `json:"model"`
 		Messages []map[string]any `json:"messages"`
+		Think    *bool            `json:"think"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	body := map[string]any{"model": in.Model, "messages": in.Messages, "stream": true}
+	if in.Think != nil {
+		body["think"] = *in.Think
+	}
+	b, _ := json.Marshal(body)
+	req, _ := http.NewRequestWithContext(r.Context(), "POST", a.cfg.OllamaURL+"/api/chat", strings.NewReader(string(b)))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := longHTTP.Do(req)
+	if err != nil {
+		writeErr(w, 502, "无法连接 Ollama: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(resp.Body)
+		var e struct {
+			Error     string `json:"error"`
+			SigninURL string `json:"signin_url"`
+		}
+		json.Unmarshal(data, &e)
+		if e.Error == "" {
+			e.Error = resp.Status
+		}
+		if e.SigninURL != "" || isAuthError(errors.New(e.Error)) {
+			e.Error += "（需要登录 ollama.com 账号：到「Ollama 服务」页登录）"
+		}
+		writeErr(w, 502, e.Error)
+		return
+	}
+	// NDJSON passthrough with immediate flushing; padding header defeats proxy buffering
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(200)
+	fl, _ := w.(http.Flusher)
+	buf := make([]byte, 16*1024)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// ---------- models on disk / ollama.com account / clearing ----------
+
+func (a *App) hDiskModels(w http.ResponseWriter, r *http.Request) {
+	out, err := a.sudoHelperOutput(r.Context(), "", "scan-models")
+	if err != nil {
+		writeErr(w, 500, strings.TrimSpace(out)+" "+err.Error())
+		return
+	}
+	var sc DiskScan
+	if err := json.Unmarshal([]byte(out), &sc); err != nil {
+		writeErr(w, 500, "解析扫描结果失败: "+out)
+		return
+	}
+	writeJSON(w, 200, sc)
+}
+
+func (a *App) hImportDiskModels(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Path string }
+	if err := readJSON(r, &in); err != nil || in.Path == "" {
+		writeErr(w, 400, "缺少目录")
+		return
+	}
+	t := a.tasks.start("import", "导入 "+in.Path+" 中的模型", func(ctx context.Context, t *Task) error {
+		return a.sudoHelper(ctx, "", func(l string) {
+			a.tasks.update(t, func(t *Task) { t.Log = append(t.Log, l); t.Message = l })
+		}, "import-models", in.Path)
+	})
+	a.audit(currentUser(r), panelIP(r), "models_import_dir", in.Path, nil)
+	writeJSON(w, 202, t)
+}
+
+func (a *App) hOllamaAccount(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	var out map[string]any
-	start := time.Now()
-	err := a.ollama.doLong(ctx, "/api/chat", map[string]any{"model": in.Model, "messages": in.Messages, "stream": false}, &out)
+	req, _ := http.NewRequestWithContext(ctx, "POST", a.cfg.OllamaURL+"/api/me", nil)
+	resp, err := shortHTTP.Do(req)
+	if err != nil {
+		writeErr(w, 502, "无法连接 Ollama: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	var m map[string]any
+	json.Unmarshal(data, &m)
+	switch {
+	case resp.StatusCode == 200:
+		writeJSON(w, 200, map[string]any{"signed_in": true, "user": m})
+	case resp.StatusCode == 401:
+		writeJSON(w, 200, map[string]any{"signed_in": false, "signin_url": m["signin_url"]})
+	case resp.StatusCode == 404:
+		writeJSON(w, 200, map[string]any{"signed_in": false, "unsupported": true, "error": "当前 Ollama 版本不支持账号登录，请先升级 Ollama"})
+	default:
+		msg, _ := m["error"].(string)
+		if msg == "" {
+			msg = resp.Status
+		}
+		out := map[string]any{"signed_in": false, "error": "暂时无法查询 ollama.com 账号状态（服务器需要能访问 ollama.com）: " + msg}
+		// still offer the connect link, built the same way Ollama does
+		if pk, err := a.sudoHelperOutput(ctx, "", "ollama-pubkey"); err == nil && strings.HasPrefix(strings.TrimSpace(pk), "ssh-") {
+			h, _ := os.Hostname()
+			out["signin_url"] = "https://ollama.com/connect?name=" + url.PathEscape(h) + "&key=" + base64.RawURLEncoding.EncodeToString([]byte(strings.TrimSpace(pk)))
+		}
+		writeJSON(w, 200, out)
+	}
+}
+
+func (a *App) hOllamaSignout(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", a.cfg.OllamaURL+"/api/signout", nil)
+	resp, err := shortHTTP.Do(req)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
-	out["elapsed_ms"] = time.Since(start).Milliseconds()
-	writeJSON(w, 200, out)
+	resp.Body.Close()
+	a.audit(currentUser(r), panelIP(r), "ollama_signout", "", nil)
+	writeJSON(w, 200, map[string]any{"ok": resp.StatusCode < 300})
+}
+
+func (a *App) hTasksClear(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"ok": true, "cleared": a.tasks.clearFinished()})
+}
+
+func (a *App) hClearRequestLogs(w http.ResponseWriter, r *http.Request) {
+	res, _ := a.db.Exec(`DELETE FROM request_logs`)
+	n, _ := res.RowsAffected()
+	a.audit(currentUser(r), panelIP(r), "clear_request_logs", strconv.FormatInt(n, 10), nil)
+	writeJSON(w, 200, map[string]any{"ok": true, "deleted": n})
+}
+
+func (a *App) hClearAuditLogs(w http.ResponseWriter, r *http.Request) {
+	res, _ := a.db.Exec(`DELETE FROM audit_logs`)
+	n, _ := res.RowsAffected()
+	a.audit(currentUser(r), panelIP(r), "clear_audit_logs", strconv.FormatInt(n, 10), nil)
+	writeJSON(w, 200, map[string]any{"ok": true, "deleted": n})
+}
+
+func (a *App) hClearUsage(w http.ResponseWriter, r *http.Request) {
+	res, _ := a.db.Exec(`DELETE FROM usage_daily`)
+	n, _ := res.RowsAffected()
+	a.audit(currentUser(r), panelIP(r), "clear_usage", strconv.FormatInt(n, 10), nil)
+	writeJSON(w, 200, map[string]any{"ok": true, "deleted": n})
 }
 
 func (c *OllamaClient) doLong(ctx context.Context, path string, body any, out any) error {
