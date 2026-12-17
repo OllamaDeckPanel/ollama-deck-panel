@@ -1,0 +1,29 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build
+        run: VERSION="${GITHUB_REF_NAME}" ./scripts/build.sh
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          D="dist/ollamadeck-$V"
+          gh release create "$GITHUB_REF_NAME" --title "OllamaDeck $GITHUB_REF_NAME" --generate-notes \
+            "dist/ollamadeck-$V-linux.tar.gz" "$D/ollamadeck-linux-amd64" "$D/ollamadeck-linux-arm64" "$D/SHA256SUMS" "$D/install.sh"

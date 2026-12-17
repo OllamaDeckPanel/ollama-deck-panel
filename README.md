@@ -1,8 +1,72 @@
 # OllamaDeck
 
-在一台 Linux 服务器上用网页管理 Ollama：安装和升级 Ollama、拉取和自定义模型、发 API 密钥、按 IP 控制访问、统计 Token 用量，并通过 Cloudflare Tunnel 把 API 发布到自己的域名。**有没有 GPU 都能用**，没有显卡的机器会自动以纯 CPU 模式运行。
+**一个装在 Linux 服务器上的 Ollama 管理面板 + 带鉴权的 API 网关。**
 
-当前版本 v0.1.0（第一个可用版本），许可证 AGPL-3.0。
+点几下就能装好 Ollama、拉取和定制模型、给别人发 API 密钥、按 IP 控制谁能访问、统计 Token 用量，并通过 Cloudflare Tunnel 把 API 发布到你自己的域名（如 `https://ai.example.com/v1`），服务器不需要公网 IP，也不用开端口。
+
+**有没有 GPU 都能用**：没有显卡的服务器会自动以纯 CPU 模式运行，模型推荐列表会按本机内存标注“CPU 流畅 / 可用 / 较慢”。
+
+- 单个二进制 + SQLite，零外部依赖；前端打包在程序里
+- 兼容 OpenAI 接口，Open WebUI、LobeChat、Cherry Studio、各类 SDK 填地址和密钥即可用
+- Ollama 被锁定只监听本机，所有外部请求都要经过网关的 IP 规则和密钥校验
+- 许可证 AGPL-3.0
+
+## 快速安装
+
+Ubuntu 22.04+ / Debian 12+，amd64 或 arm64，需要 root：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/OllamaDeckPanel/ollama-deck-panel/main/scripts/install.sh | sudo bash
+```
+
+脚本会自动下载最新版本，安装 Ollama（官方脚本）和 cloudflared，注册 systemd 服务。结束时打印面板地址和**初始化码**，浏览器打开 `http://服务器IP:9090`，用初始化码创建管理员即可。
+
+带参数安装（例如面板只听本机、关闭局域网入口）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/OllamaDeckPanel/ollama-deck-panel/main/scripts/install.sh | sudo bash -s -- --bind 127.0.0.1 --no-lan
+```
+
+升级：重新执行同一条命令即可，数据和配置都会保留。指定版本：加 `--version v0.1.0`。
+
+卸载：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/OllamaDeckPanel/ollama-deck-panel/main/scripts/install.sh | sudo bash -s -- --uninstall
+```
+
+不方便直接联网下载时，可以在 [Releases](https://github.com/OllamaDeckPanel/ollama-deck-panel/releases) 下载 `ollamadeck-<版本>-linux.tar.gz`，传到服务器后：
+
+```bash
+tar xzf ollamadeck-*-linux.tar.gz && cd ollamadeck-*/ && sudo ./install.sh
+```
+
+安装参数：
+
+| 参数 | 作用 |
+|---|---|
+| `--port 9090` | 面板端口 |
+| `--bind 127.0.0.1` | 面板只听本机，通过 `ssh -L 9090:127.0.0.1:9090 用户@服务器` 访问（更安全） |
+| `--lan-port 8081` / `--no-lan` | 局域网 API 入口端口 / 关闭局域网入口 |
+| `--skip-ollama` | 不安装 Ollama（稍后在面板里点按钮装） |
+| `--skip-cloudflared` | 不安装 cloudflared |
+| `--proxy http://IP:端口` | 下载时走代理 |
+| `--version v0.1.0` | 安装指定版本（默认最新） |
+| `--uninstall [--purge]` | 卸载（`--purge` 同时删除数据；Ollama 和模型不动） |
+
+## 功能一览
+
+| 模块 | 功能 |
+|---|---|
+| Ollama | 一键安装/升级（可选版本）、启停、查看日志、可视化配置运行参数（常驻时长、并发、上下文、模型目录、代理等） |
+| 模型 | 已装列表、拉取（带进度）、推荐目录（按内存/CPU 标注）、详情、复制、删除、预加载/卸载 |
+| 自定义模型 | 表单或 Modelfile 创建派生模型；上传或从服务器路径导入 GGUF，可选重新量化 |
+| API 密钥 | 创建/吊销/过期时间；限制可用模型、每分钟请求数、并发；密钥级 IP 白名单；模型管理权限默认关闭 |
+| IP 访问控制 | 全局允许/拒绝规则（IPv4/IPv6/CIDR），公网与局域网入口分开设置；局域网免密钥；规则测试 |
+| 外网访问 | Cloudflare Tunnel：粘贴 API Token 自动建隧道 + DNS；或手动粘贴隧道 Token；连通测试；解除绑定自动清理 |
+| 用量与日志 | Token 用量按天/密钥/模型统计；请求日志（不存内容）；管理操作审计 |
+| 用户 | 管理员与普通用户；普通用户只管理自己的密钥、看自己的用量 |
+| 试一试 | 面板内直接对话，显示 tokens/秒 |
 
 ## 它做了什么
 
@@ -21,49 +85,6 @@
 - Ubuntu 22.04+ 或 Debian 12+，amd64 或 arm64，systemd
 - 内存：纯 CPU 跑 1.5B 模型至少 4 GB，跑 4B 建议 8 GB，跑 7–8B 建议 16 GB
 - 能访问 ollama.com、github.com（装 Ollama 和 cloudflared 用；网络不好可加 `--proxy`）
-
-## 安装
-
-### 从本仓库构建安装
-
-在装有 Git、Go 1.26+、Node 18+ 的 Linux 机器上执行（构建脚本依赖 GNU grep，不能直接在 macOS 上运行）。本仓库为私有仓库，克隆时需要有访问权限的 GitHub 账号。
-
-```bash
-git clone https://github.com/OllamaDeckPanel/ollama-deck-panel.git
-cd ollama-deck-panel
-./scripts/build.sh
-tar xzf dist/ollamadeck-0.1.0-linux.tar.gz -C dist
-sudo ./dist/ollamadeck-0.1.0/install.sh
-```
-
-更新到最新代码：在仓库目录执行 `git pull`，然后重复上面最后三条命令，数据和配置会保留。
-
-### 使用发布包安装
-
-把发布包传到服务器上，解压后运行安装脚本：
-
-```bash
-tar xzf ollamadeck-0.1.0-linux.tar.gz
-cd ollamadeck-0.1.0
-sudo ./install.sh
-```
-
-脚本会：安装依赖 → 安装面板程序 → 用 Ollama 官方脚本安装 Ollama（已安装则跳过）并锁定只听本机 → 安装 cloudflared → 注册 systemd 服务并启动。结束时会打印面板地址和**初始化码**，浏览器打开地址（链接里已带初始化码），创建管理员即可。
-
-常用参数：
-
-| 参数 | 作用 |
-|---|---|
-| `--port 9090` | 面板端口 |
-| `--bind 127.0.0.1` | 面板只听本机，通过 `ssh -L 9090:127.0.0.1:9090 用户@服务器` 访问（更安全） |
-| `--lan-port 8081` / `--no-lan` | 局域网 API 入口端口 / 关闭局域网入口 |
-| `--skip-ollama` | 不安装 Ollama（稍后在面板里点按钮装） |
-| `--skip-cloudflared` | 不安装 cloudflared |
-| `--proxy http://IP:端口` | 下载 Ollama / cloudflared 时走代理 |
-
-**升级面板**：解压新版本后再次运行 `sudo ./install.sh`，数据和配置都会保留。
-
-**卸载**：`sudo ./install.sh --uninstall`（保留数据），加 `--purge` 同时删除数据。Ollama 和模型不会被删除。
 
 ## 第一次使用（约 5 分钟）
 

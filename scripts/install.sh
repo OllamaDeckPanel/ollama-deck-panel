@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # OllamaDeck installer for Ubuntu 22.04+ / Debian 12+ (amd64 / arm64). Works on CPU-only machines.
-# Usage (run inside the extracted release folder):
+# One-liner (downloads the latest GitHub Release):
+#   curl -fsSL https://raw.githubusercontent.com/OllamaDeckPanel/ollama-deck-panel/main/scripts/install.sh | sudo bash
+#   curl -fsSL .../install.sh | sudo bash -s -- --port 9090 --no-lan
+# Or run inside an extracted release folder:
 #   sudo ./install.sh [--port 9090] [--bind 0.0.0.0] [--lan-port 8081 | --no-lan]
 #                     [--skip-ollama] [--skip-cloudflared] [--proxy http://host:port]
 #   sudo ./install.sh --uninstall [--purge]
@@ -14,6 +17,8 @@ TUNNEL_PORT=8080
 SKIP_OLLAMA=0
 SKIP_CF=0
 PROXY=""
+VERSION="latest"
+REPO="${OLLAMADECK_REPO:-OllamaDeckPanel/ollama-deck-panel}"
 UNINSTALL=0
 PURGE=0
 
@@ -40,9 +45,10 @@ while [ $# -gt 0 ]; do
     --skip-ollama) SKIP_OLLAMA=1; shift ;;
     --skip-cloudflared) SKIP_CF=1; shift ;;
     --proxy) PROXY="$2"; shift 2 ;;
+    --version) VERSION="$2"; shift 2 ;;
     --uninstall) UNINSTALL=1; shift ;;
     --purge) PURGE=1; shift ;;
-    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    -h|--help) echo "用法: install.sh [--port N] [--bind ADDR] [--lan-port N|--no-lan] [--skip-ollama] [--skip-cloudflared] [--proxy URL] [--version vX.Y.Z] [--uninstall [--purge]]"; exit 0 ;;
     *) die "未知参数: $1" ;;
   esac
 done
@@ -68,7 +74,10 @@ if [ "$UNINSTALL" -eq 1 ]; then
   exit 0
 fi
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
 
 step "检查系统"
 case "$(uname -m)" in
@@ -97,15 +106,30 @@ else
   echo "未检测到独立显卡：Ollama 将以纯 CPU 模式运行（完全支持）"
 fi
 
-BIN_SRC="$HERE/ollamadeck-linux-$ARCH"
-[ -f "$BIN_SRC" ] || die "找不到 $BIN_SRC，请在解压后的发布目录里运行本脚本"
-if [ -f "$HERE/SHA256SUMS" ] && command -v sha256sum >/dev/null; then
-  (cd "$HERE" && grep " ollamadeck-linux-$ARCH\$" SHA256SUMS | sha256sum -c --status) || die "二进制校验失败，文件可能损坏"
-  echo "二进制 SHA-256 校验通过"
-fi
-
 if [ -n "$PROXY" ]; then
   export http_proxy="$PROXY" https_proxy="$PROXY" HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY"
+fi
+
+if [ -n "$HERE" ] && [ -f "$HERE/ollamadeck-linux-$ARCH" ]; then
+  SRC_DIR="$HERE"
+  echo "使用本地发布包: $SRC_DIR"
+else
+  command -v curl >/dev/null || { apt-get update -q && apt-get install -y -q curl ca-certificates; }
+  if [ "$VERSION" = "latest" ]; then
+    BASE="https://github.com/$REPO/releases/latest/download"
+  else
+    BASE="https://github.com/$REPO/releases/download/$VERSION"
+  fi
+  SRC_DIR="$(mktemp -d)"
+  trap 'rm -rf "$SRC_DIR"' EXIT
+  echo "从 GitHub Releases 下载（$REPO，$VERSION）"
+  curl -fL --retry 3 --progress-bar -o "$SRC_DIR/ollamadeck-linux-$ARCH" "$BASE/ollamadeck-linux-$ARCH" || die "下载失败: $BASE/ollamadeck-linux-$ARCH"
+  curl -fsSL --retry 3 -o "$SRC_DIR/SHA256SUMS" "$BASE/SHA256SUMS" || c_yellow "未能下载 SHA256SUMS，跳过校验"
+fi
+BIN_SRC="$SRC_DIR/ollamadeck-linux-$ARCH"
+if [ -f "$SRC_DIR/SHA256SUMS" ] && command -v sha256sum >/dev/null; then
+  (cd "$SRC_DIR" && grep " ollamadeck-linux-$ARCH\$" SHA256SUMS | sha256sum -c --status) || die "二进制校验失败，文件可能损坏"
+  echo "二进制 SHA-256 校验通过"
 fi
 
 step "安装依赖"
