@@ -1,0 +1,885 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+//go:embed all:web/dist
+var webFS embed.FS
+
+type User struct {
+	ID       int64  `json:"id"`
+	Username string `json:"username"`
+	Role     string `json:"role"`
+	Disabled bool   `json:"disabled"`
+	Created  int64  `json:"created_at"`
+	LastLogin *int64 `json:"last_login_at"`
+}
+
+func (u *User) isAdmin() bool { return u != nil && u.Role == "admin" }
+
+type ctxKey int
+
+const userKey ctxKey = 1
+
+func currentUser(r *http.Request) *User {
+	u, _ := r.Context().Value(userKey).(*User)
+	return u
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func readJSON(r *http.Request, v any) error {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	if err := dec.Decode(v); err != nil {
+		return errors.New("请求格式错误")
+	}
+	return nil
+}
+
+func panelIP(r *http.Request) string {
+	remote, _ := parseIP(r.RemoteAddr)
+	if remote.IsLoopback() {
+		if h := r.Header.Get("CF-Connecting-IP"); h != "" {
+			if ip, ok := parseIP(h); ok {
+				return ip.String()
+			}
+		}
+	}
+	return remote.String()
+}
+
+func isHTTPS(r *http.Request) bool {
+	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" || r.Header.Get("CF-Visitor") != ""
+}
+
+type failInfo struct {
+	mu    sync.Mutex
+	count int
+	until time.Time
+}
+
+// ---------- router ----------
+
+func (a *App) panelHandler() http.Handler {
+	mux := http.NewServeMux()
+	api := func(pattern string, role string, h func(w http.ResponseWriter, r *http.Request)) {
+		mux.HandleFunc(pattern, a.withAuth(role, h))
+	}
+	// public
+	mux.HandleFunc("GET /panel/api/setup/status", a.hSetupStatus)
+	mux.HandleFunc("POST /panel/api/setup", a.csrf(a.hSetup))
+	mux.HandleFunc("POST /panel/api/auth/login", a.csrf(a.hLogin))
+	mux.HandleFunc("POST /panel/api/auth/logout", a.csrf(a.hLogout))
+	// any logged-in user
+	api("GET /panel/api/auth/me", "user", a.hMe)
+	api("POST /panel/api/auth/password", "user", a.hChangePassword)
+	api("GET /panel/api/overview", "user", a.hOverview)
+	api("GET /panel/api/models", "user", a.hModels)
+	api("GET /panel/api/keys", "user", a.hListKeys)
+	api("POST /panel/api/keys", "user", a.hCreateKey)
+	api("PUT /panel/api/keys/{id}", "user", a.hUpdateKey)
+	api("POST /panel/api/keys/{id}/revoke", "user", a.hRevokeKey)
+	api("DELETE /panel/api/keys/{id}", "user", a.hDeleteKey)
+	api("GET /panel/api/usage", "user", a.hUsage)
+	api("GET /panel/api/logs/requests", "user", a.hRequestLogs)
+	api("POST /panel/api/playground", "user", a.hPlayground)
+	// admin
+	api("GET /panel/api/system", "admin", a.hSystem)
+	api("GET /panel/api/ollama/status", "admin", a.hOllamaStatus)
+	api("POST /panel/api/ollama/install", "admin", a.hOllamaInstall)
+	api("POST /panel/api/ollama/service", "admin", a.hOllamaService)
+	api("GET /panel/api/ollama/config", "admin", a.hOllamaConfig)
+	api("PUT /panel/api/ollama/config", "admin", a.hOllamaConfigSave)
+	api("GET /panel/api/ollama/logs", "admin", a.hOllamaLogs)
+	api("GET /panel/api/ollama/latest", "admin", a.hOllamaLatest)
+	api("POST /panel/api/models/show", "admin", a.hModelShow)
+	api("POST /panel/api/models/pull", "admin", a.hModelPull)
+	api("POST /panel/api/models/delete", "admin", a.hModelDelete)
+	api("POST /panel/api/models/copy", "admin", a.hModelCopy)
+	api("POST /panel/api/models/unload", "admin", a.hModelUnload)
+	api("POST /panel/api/models/load", "admin", a.hModelLoad)
+	api("POST /panel/api/models/create", "admin", a.hModelCreate)
+	api("POST /panel/api/models/import-gguf", "admin", a.hImportGGUF)
+	api("GET /panel/api/catalog", "admin", a.hCatalog)
+	api("GET /panel/api/tasks", "admin", a.hTasks)
+	api("POST /panel/api/tasks/{id}/cancel", "admin", a.hTaskCancel)
+	api("GET /panel/api/users", "admin", a.hListUsers)
+	api("POST /panel/api/users", "admin", a.hCreateUser)
+	api("PUT /panel/api/users/{id}", "admin", a.hUpdateUser)
+	api("DELETE /panel/api/users/{id}", "admin", a.hDeleteUser)
+	api("GET /panel/api/ip-rules", "admin", a.hListRules)
+	api("POST /panel/api/ip-rules", "admin", a.hCreateRule)
+	api("DELETE /panel/api/ip-rules/{id}", "admin", a.hDeleteRule)
+	api("POST /panel/api/ip-rules/test", "admin", a.hTestRule)
+	api("GET /panel/api/settings", "admin", a.hGetSettings)
+	api("PUT /panel/api/settings", "admin", a.hSaveSettings)
+	api("GET /panel/api/logs/audit", "admin", a.hAuditLogs)
+	api("GET /panel/api/tunnel", "admin", a.hTunnelStatus)
+	api("POST /panel/api/tunnel/cf/zones", "admin", a.hTunnelZones)
+	api("POST /panel/api/tunnel/cf/setup", "admin", a.hTunnelSetup)
+	api("POST /panel/api/tunnel/manual", "admin", a.hTunnelManual)
+	api("POST /panel/api/tunnel/restart", "admin", a.hTunnelRestart)
+	api("POST /panel/api/tunnel/test", "admin", a.hTunnelTest)
+	api("DELETE /panel/api/tunnel", "admin", a.hTunnelRemove)
+
+	mux.HandleFunc("/panel/api/", func(w http.ResponseWriter, r *http.Request) { writeErr(w, 404, "接口不存在") })
+
+	// static SPA
+	sub, _ := fs.Sub(webFS, "web/dist")
+	files := http.FileServer(http.FS(sub))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/")
+		if p != "" {
+			if _, err := fs.Stat(sub, p); err == nil {
+				if strings.HasPrefix(p, "assets/") {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
+				files.ServeHTTP(w, r)
+				return
+			}
+		}
+		b, err := fs.ReadFile(sub, "index.html")
+		if err != nil {
+			http.Error(w, "前端未打包", 500)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Write(b)
+	})
+	return securityHeaders(mux)
+}
+
+func securityHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		h.ServeHTTP(w, r)
+	})
+}
+
+// csrf: state-changing requests must carry a custom header (blocked cross-site without CORS).
+func (a *App) csrf(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" && r.Header.Get("X-OllamaDeck") != "1" {
+			writeErr(w, 403, "缺少 CSRF 头")
+			return
+		}
+		h(w, r)
+	}
+}
+
+const sessionCookie = "odk_session"
+
+func (a *App) sessionUser(r *http.Request) *User {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		return nil
+	}
+	var u User
+	var ll *int64
+	err = a.db.QueryRow(`SELECT u.id,u.username,u.role,u.disabled,u.created_at,u.last_login_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`,
+		sha256hex(c.Value), time.Now().Unix()).Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.Created, &ll)
+	if err != nil || u.Disabled {
+		return nil
+	}
+	u.LastLogin = ll
+	return &u
+}
+
+func (a *App) withAuth(role string, h http.HandlerFunc) http.HandlerFunc {
+	return a.csrf(func(w http.ResponseWriter, r *http.Request) {
+		u := a.sessionUser(r)
+		if u == nil {
+			writeErr(w, 401, "未登录")
+			return
+		}
+		if role == "admin" && !u.isAdmin() {
+			writeErr(w, 403, "需要管理员权限")
+			return
+		}
+		h(w, r.WithContext(context.WithValue(r.Context(), userKey, u)))
+	})
+}
+
+func (a *App) newSession(w http.ResponseWriter, r *http.Request, uid int64) {
+	tok := randString(48)
+	exp := time.Now().Add(7 * 24 * time.Hour)
+	a.db.Exec(`INSERT INTO sessions(token_hash,user_id,ip,expires_at) VALUES(?,?,?,?)`, sha256hex(tok), uid, panelIP(r), exp.Unix())
+	a.db.Exec(`UPDATE users SET last_login_at=? WHERE id=?`, time.Now().Unix(), uid)
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: tok, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: isHTTPS(r), Expires: exp})
+}
+
+// ---------- auth handlers ----------
+
+func (a *App) hSetupStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"needs_setup": a.userCount() == 0, "version": Version})
+}
+
+func (a *App) hSetup(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Code, Username, Password string }
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if a.userCount() > 0 {
+		writeErr(w, 400, "已经初始化过了")
+		return
+	}
+	if !a.checkSetupCode(in.Code) {
+		a.recordLoginFail(panelIP(r))
+		writeErr(w, 403, "初始化码错误（在服务器上运行 sudo ollamadeck setup-code 查看）")
+		return
+	}
+	in.Username = strings.TrimSpace(in.Username)
+	if in.Username == "" || len(in.Password) < 8 {
+		writeErr(w, 400, "用户名不能为空，密码至少 8 位")
+		return
+	}
+	res, err := a.db.Exec(`INSERT INTO users(username,password_hash,role,created_at) VALUES(?,?,'admin',?)`, in.Username, hashPassword(in.Password), time.Now().Unix())
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	id, _ := res.LastInsertId()
+	os.Remove(a.setupCodePath())
+	a.newSession(w, r, id)
+	a.audit(&User{ID: id, Username: in.Username}, panelIP(r), "setup", in.Username, nil)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (a *App) loginBlocked(ip string) bool {
+	v, ok := a.loginFail.Load(ip)
+	if !ok {
+		return false
+	}
+	f := v.(*failInfo)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return time.Now().Before(f.until)
+}
+
+func (a *App) recordLoginFail(ip string) {
+	v, _ := a.loginFail.LoadOrStore(ip, &failInfo{})
+	f := v.(*failInfo)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.count++
+	if f.count >= 5 {
+		f.until = time.Now().Add(time.Duration(f.count-4) * 2 * time.Minute)
+	}
+}
+
+func (a *App) hLogin(w http.ResponseWriter, r *http.Request) {
+	ip := panelIP(r)
+	if a.loginBlocked(ip) {
+		writeErr(w, 429, "失败次数过多，请稍后再试")
+		return
+	}
+	var in struct{ Username, Password string }
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	var id int64
+	var hash string
+	var disabled bool
+	err := a.db.QueryRow(`SELECT id,password_hash,disabled FROM users WHERE username=?`, strings.TrimSpace(in.Username)).Scan(&id, &hash, &disabled)
+	if err != nil || disabled || !checkPassword(hash, in.Password) {
+		a.recordLoginFail(ip)
+		a.audit(nil, ip, "login_failed", in.Username, nil)
+		writeErr(w, 401, "用户名或密码错误")
+		return
+	}
+	a.loginFail.Delete(ip)
+	a.newSession(w, r, id)
+	a.audit(&User{ID: id, Username: in.Username}, ip, "login", in.Username, nil)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (a *App) hLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		a.db.Exec(`DELETE FROM sessions WHERE token_hash=?`, sha256hex(c.Value))
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (a *App) hMe(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, currentUser(r))
+}
+
+func (a *App) hChangePassword(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var in struct{ Old, New string }
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	var hash string
+	a.db.QueryRow(`SELECT password_hash FROM users WHERE id=?`, u.ID).Scan(&hash)
+	if !checkPassword(hash, in.Old) {
+		writeErr(w, 400, "原密码错误")
+		return
+	}
+	if err := a.setPassword(u.Username, in.New); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	a.newSession(w, r, u.ID)
+	a.audit(u, panelIP(r), "change_password", u.Username, nil)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// ---------- overview / system ----------
+
+type Endpoints struct {
+	TunnelURL string   `json:"tunnel_url"`
+	LANURLs   []string `json:"lan_urls"`
+	LANEnabled bool    `json:"lan_enabled"`
+}
+
+func (a *App) endpoints() Endpoints {
+	e := Endpoints{LANURLs: []string{}}
+	if c, ok := a.tunnel.config(); ok && c.Hostname != "" {
+		e.TunnelURL = "https://" + c.Hostname
+	}
+	if a.cfg.LanAddr != "" {
+		e.LANEnabled = true
+		port := a.cfg.LanAddr[strings.LastIndex(a.cfg.LanAddr, ":")+1:]
+		host := a.cfg.LanAddr[:strings.LastIndex(a.cfg.LanAddr, ":")]
+		if host == "0.0.0.0" || host == "" {
+			for _, ip := range lanIPs() {
+				e.LANURLs = append(e.LANURLs, "http://"+ip+":"+port)
+			}
+		} else {
+			e.LANURLs = append(e.LANURLs, "http://"+a.cfg.LanAddr)
+		}
+	}
+	return e
+}
+
+func (a *App) hOverview(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	out := map[string]any{"endpoints": a.endpoints(), "version": Version}
+	if u.isAdmin() {
+		out["system"] = a.systemInfo()
+		out["ollama"] = a.ollamaStatus(r.Context())
+		var ps json.RawMessage
+		if raw, err := a.ollama.raw(r.Context(), "GET", "/api/ps", nil); err == nil {
+			ps = raw
+		}
+		out["running"] = ps
+		ts := a.tunnel.status(r.Context())
+		ts.Logs = nil
+		out["tunnel"] = ts
+	}
+	var today struct{ Req, P, C int64 }
+	q := `SELECT COALESCE(SUM(requests),0),COALESCE(SUM(prompt_tokens),0),COALESCE(SUM(completion_tokens),0) FROM usage_daily WHERE date=?`
+	args := []any{time.Now().Format("2006-01-02")}
+	if !u.isAdmin() {
+		q += ` AND api_key_id IN (SELECT id FROM api_keys WHERE user_id=?)`
+		args = append(args, u.ID)
+	}
+	a.db.QueryRow(q, args...).Scan(&today.Req, &today.P, &today.C)
+	out["today"] = map[string]int64{"requests": today.Req, "prompt_tokens": today.P, "completion_tokens": today.C}
+	writeJSON(w, 200, out)
+}
+
+func (a *App) hSystem(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, a.systemInfo())
+}
+
+// ---------- Ollama ----------
+
+func (a *App) hOllamaStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, a.ollamaStatus(r.Context()))
+}
+
+func (a *App) hOllamaLatest(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/repos/ollama/ollama/releases?per_page=10", nil)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := shortHTTP.Do(req)
+	if err != nil {
+		writeErr(w, 502, "获取版本列表失败: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	var rels []struct {
+		Tag        string `json:"tag_name"`
+		Prerelease bool   `json:"prerelease"`
+		Published  string `json:"published_at"`
+	}
+	json.NewDecoder(resp.Body).Decode(&rels)
+	type V struct {
+		Version   string `json:"version"`
+		Pre       bool   `json:"prerelease"`
+		Published string `json:"published_at"`
+	}
+	out := []V{}
+	for _, rl := range rels {
+		out = append(out, V{strings.TrimPrefix(rl.Tag, "v"), rl.Prerelease, rl.Published})
+	}
+	writeJSON(w, 200, out)
+}
+
+func (a *App) hOllamaInstall(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Version string }
+	readJSON(r, &in)
+	args := []string{"install-ollama"}
+	if v := strings.TrimPrefix(strings.TrimSpace(in.Version), "v"); v != "" {
+		if !reVersion.MatchString(v) {
+			writeErr(w, 400, "版本号格式错误，例如 0.13.5")
+			return
+		}
+		args = append(args, "--version", v)
+	}
+	if p := a.getSetting("http_proxy"); p != "" {
+		args = append(args, "--proxy", p)
+	}
+	title := "安装/升级 Ollama"
+	if in.Version != "" {
+		title += " " + in.Version
+	}
+	t := a.tasks.start("install", title, func(ctx context.Context, t *Task) error {
+		return a.sudoHelper(ctx, "", func(l string) {
+			a.tasks.update(t, func(t *Task) { t.Log = append(t.Log, l); t.Message = l })
+		}, args...)
+	})
+	a.audit(currentUser(r), panelIP(r), "ollama_install", in.Version, nil)
+	writeJSON(w, 202, t)
+}
+
+func (a *App) hOllamaService(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Action string }
+	readJSON(r, &in)
+	if in.Action != "start" && in.Action != "stop" && in.Action != "restart" {
+		writeErr(w, 400, "未知操作")
+		return
+	}
+	out, err := a.sudoHelperOutput(r.Context(), "", "ollama-service", in.Action)
+	a.audit(currentUser(r), panelIP(r), "ollama_"+in.Action, "", nil)
+	if err != nil {
+		writeErr(w, 500, err.Error()+"\n"+out)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (a *App) hOllamaConfig(w http.ResponseWriter, r *http.Request) {
+	env := map[string]string{}
+	a.getSettingJSON("ollama_env", &env)
+	keys := []string{}
+	for k := range allowedOllamaEnv {
+		keys = append(keys, k)
+	}
+	writeJSON(w, 200, map[string]any{"env": env, "allowed": keys})
+}
+
+func (a *App) hOllamaConfigSave(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Env map[string]string `json:"env"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	clean := map[string]string{}
+	for k, v := range in.Env {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		if !allowedOllamaEnv[k] {
+			writeErr(w, 400, "不允许设置: "+k)
+			return
+		}
+		if !reEnvVal.MatchString(v) {
+			writeErr(w, 400, k+" 的值包含非法字符")
+			return
+		}
+		clean[k] = v
+	}
+	b, _ := json.Marshal(clean)
+	out, err := a.sudoHelperOutput(r.Context(), string(b), "ollama-env")
+	if err != nil {
+		writeErr(w, 500, strings.TrimSpace(out)+" "+err.Error())
+		return
+	}
+	a.setSettingJSON("ollama_env", clean)
+	a.audit(currentUser(r), panelIP(r), "ollama_config", "", clean)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (a *App) hOllamaLogs(w http.ResponseWriter, r *http.Request) {
+	out, err := a.sudoHelperOutput(r.Context(), "", "ollama-logs")
+	if err != nil && out == "" {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]string{"logs": out})
+}
+
+// ---------- models ----------
+
+func (a *App) hModels(w http.ResponseWriter, r *http.Request) {
+	var tags struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := a.ollama.do(r.Context(), "GET", "/api/tags", nil, &tags); err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	if tags.Models == nil {
+		tags.Models = []map[string]any{}
+	}
+	var ps struct {
+		Models []map[string]any `json:"models"`
+	}
+	a.ollama.do(r.Context(), "GET", "/api/ps", nil, &ps)
+	if ps.Models == nil {
+		ps.Models = []map[string]any{}
+	}
+	writeJSON(w, 200, map[string]any{"models": tags.Models, "running": ps.Models})
+}
+
+type nameIn struct {
+	Name string `json:"name"`
+}
+
+func (a *App) hModelShow(w http.ResponseWriter, r *http.Request) {
+	var in nameIn
+	readJSON(r, &in)
+	raw, err := a.ollama.raw(r.Context(), "POST", "/api/show", map[string]any{"model": in.Name})
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(raw)
+}
+
+func validModelName(s string) bool {
+	s = strings.TrimSpace(s)
+	return s != "" && len(s) < 300 && !strings.ContainsAny(s, " \t\n\"'\\")
+}
+
+func (a *App) hModelPull(w http.ResponseWriter, r *http.Request) {
+	var in nameIn
+	readJSON(r, &in)
+	if !validModelName(in.Name) {
+		writeErr(w, 400, "模型名不合法")
+		return
+	}
+	t := a.startPull(strings.TrimSpace(in.Name))
+	a.audit(currentUser(r), panelIP(r), "model_pull", in.Name, nil)
+	writeJSON(w, 202, t)
+}
+
+func (a *App) hModelDelete(w http.ResponseWriter, r *http.Request) {
+	var in nameIn
+	readJSON(r, &in)
+	if err := a.ollama.do(r.Context(), "DELETE", "/api/delete", map[string]any{"model": in.Name}, nil); err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	a.audit(currentUser(r), panelIP(r), "model_delete", in.Name, nil)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (a *App) hModelCopy(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Source, Destination string }
+	readJSON(r, &in)
+	if !validModelName(in.Destination) {
+		writeErr(w, 400, "新模型名不合法")
+		return
+	}
+	if err := a.ollama.do(r.Context(), "POST", "/api/copy", map[string]any{"source": in.Source, "destination": in.Destination}, nil); err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	a.audit(currentUser(r), panelIP(r), "model_copy", in.Source+" -> "+in.Destination, nil)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (a *App) hModelUnload(w http.ResponseWriter, r *http.Request) {
+	var in nameIn
+	readJSON(r, &in)
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	if err := a.ollama.do(ctx, "POST", "/api/generate", map[string]any{"model": in.Name, "keep_alive": 0}, nil); err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (a *App) hModelLoad(w http.ResponseWriter, r *http.Request) {
+	var in nameIn
+	readJSON(r, &in)
+	t := a.tasks.start("load", "加载模型 "+in.Name, func(ctx context.Context, t *Task) error {
+		return a.ollama.stream(ctx, "/api/generate", map[string]any{"model": in.Name, "stream": false}, func(map[string]any) error { return nil })
+	})
+	writeJSON(w, 202, t)
+}
+
+func (a *App) hModelCreate(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Name       string         `json:"name"`
+		Modelfile  string         `json:"modelfile"`
+		From       string         `json:"from"`
+		System     string         `json:"system"`
+		Template   string         `json:"template"`
+		Parameters map[string]any `json:"parameters"`
+		Quantize   string         `json:"quantize"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if !validModelName(in.Name) {
+		writeErr(w, 400, "模型名不合法")
+		return
+	}
+	var req map[string]any
+	if strings.TrimSpace(in.Modelfile) != "" {
+		m, err := parseModelfile(in.Modelfile)
+		if err != nil {
+			writeErr(w, 400, "Modelfile 解析失败: "+err.Error())
+			return
+		}
+		req = m
+	} else {
+		if in.From == "" {
+			writeErr(w, 400, "请选择基础模型")
+			return
+		}
+		req = map[string]any{"from": in.From}
+		if in.System != "" {
+			req["system"] = in.System
+		}
+		if in.Template != "" {
+			req["template"] = in.Template
+		}
+		if len(in.Parameters) > 0 {
+			req["parameters"] = in.Parameters
+		}
+	}
+	if in.Quantize != "" {
+		req["quantize"] = in.Quantize
+	}
+	t := a.startCreate(strings.TrimSpace(in.Name), req)
+	a.audit(currentUser(r), panelIP(r), "model_create", in.Name, req)
+	writeJSON(w, 202, t)
+}
+
+// hImportGGUF: body is the raw GGUF file (?name=xxx&filename=yyy), or JSON {name, path} for a file already on the server.
+func (a *App) hImportGGUF(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	var path string
+	cleanup := false
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		var in struct{ Name, Path string }
+		if err := readJSON(r, &in); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		name, path = in.Name, filepath.Clean(in.Path)
+		if !filepath.IsAbs(path) {
+			writeErr(w, 400, "请填写服务器上的绝对路径")
+			return
+		}
+		if _, err := os.Stat(path); err != nil {
+			writeErr(w, 400, "文件不存在或无权读取（面板以 ollamadeck 用户运行）: "+err.Error())
+			return
+		}
+	} else {
+		dir := filepath.Join(a.cfg.DataDir, "uploads")
+		os.MkdirAll(dir, 0o750)
+		f, err := os.CreateTemp(dir, "upload-*.gguf")
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		path = f.Name()
+		cleanup = true
+		_, err = io.Copy(f, r.Body)
+		f.Close()
+		if err != nil {
+			os.Remove(path)
+			writeErr(w, 400, "上传中断: "+err.Error())
+			return
+		}
+	}
+	if !validModelName(name) {
+		if cleanup {
+			os.Remove(path)
+		}
+		writeErr(w, 400, "模型名不合法")
+		return
+	}
+	quant := r.URL.Query().Get("quantize")
+	system := r.URL.Query().Get("system")
+	t := a.tasks.start("import", "导入 GGUF → "+name, func(ctx context.Context, t *Task) error {
+		if cleanup {
+			defer os.Remove(path)
+		}
+		a.tasks.update(t, func(t *Task) { t.Message = "计算 SHA-256" })
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			f.Close()
+			return err
+		}
+		digest := "sha256:" + hex.EncodeToString(h.Sum(nil))
+		f.Seek(0, 0)
+		st, _ := f.Stat()
+		a.tasks.update(t, func(t *Task) { t.Message = "上传到 Ollama"; t.Log = append(t.Log, digest) })
+		pr := &progressReader{r: f, total: st.Size(), on: func(p float64) { a.tasks.update(t, func(t *Task) { t.Progress = p }) }}
+		req, _ := http.NewRequestWithContext(ctx, "POST", a.cfg.OllamaURL+"/api/blobs/"+digest, pr)
+		req.ContentLength = st.Size()
+		resp, err := longHTTP.Do(req)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			return errors.New("上传 blob 失败: " + resp.Status)
+		}
+		fname := filepath.Base(r.URL.Query().Get("filename"))
+		if fname == "" || fname == "." || !strings.HasSuffix(fname, ".gguf") {
+			fname = "model.gguf"
+		}
+		creq := map[string]any{"model": name, "files": map[string]string{fname: digest}, "stream": true}
+		if quant != "" {
+			creq["quantize"] = quant
+		}
+		if system != "" {
+			creq["system"] = system
+		}
+		a.tasks.update(t, func(t *Task) { t.Progress = -1; t.Message = "创建模型" })
+		return a.ollama.stream(ctx, "/api/create", creq, func(m map[string]any) error {
+			s, _ := m["status"].(string)
+			a.tasks.update(t, func(t *Task) { t.Message = s; t.Log = append(t.Log, s) })
+			return nil
+		})
+	})
+	a.audit(currentUser(r), panelIP(r), "model_import", name, nil)
+	writeJSON(w, 202, t)
+}
+
+type progressReader struct {
+	r     io.Reader
+	n     int64
+	total int64
+	on    func(float64)
+	last  time.Time
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	p.n += int64(n)
+	if p.total > 0 && time.Since(p.last) > 300*time.Millisecond {
+		p.last = time.Now()
+		p.on(float64(p.n) / float64(p.total))
+	}
+	return n, err
+}
+
+func (a *App) hCatalog(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, catalog)
+}
+
+func (a *App) hTasks(w http.ResponseWriter, r *http.Request) {
+	l := a.tasks.list()
+	if l == nil {
+		l = []Task{}
+	}
+	writeJSON(w, 200, l)
+}
+
+func (a *App) hTaskCancel(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]bool{"ok": a.tasks.cancel(r.PathValue("id"))})
+}
+
+// ---------- playground (test chat through Ollama directly, non-streaming) ----------
+
+func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Model    string           `json:"model"`
+		Messages []map[string]any `json:"messages"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	var out map[string]any
+	start := time.Now()
+	err := a.ollama.doLong(ctx, "/api/chat", map[string]any{"model": in.Model, "messages": in.Messages, "stream": false}, &out)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	out["elapsed_ms"] = time.Since(start).Milliseconds()
+	writeJSON(w, 200, out)
+}
+
+func (c *OllamaClient) doLong(ctx context.Context, path string, body any, out any) error {
+	b, _ := json.Marshal(body)
+	req, _ := http.NewRequestWithContext(ctx, "POST", c.base+path, strings.NewReader(string(b)))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := longHTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		var e struct{ Error string }
+		json.Unmarshal(data, &e)
+		if e.Error != "" {
+			return errors.New(e.Error)
+		}
+		return errors.New(resp.Status)
+	}
+	return json.Unmarshal(data, out)
+}
+
+func pathID(r *http.Request) int64 {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	return id
+}

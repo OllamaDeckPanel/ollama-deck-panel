@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# OllamaDeck installer for Ubuntu 22.04+ / Debian 12+ (amd64 / arm64). Works on CPU-only machines.
+# Usage (run inside the extracted release folder):
+#   sudo ./install.sh [--port 9090] [--bind 0.0.0.0] [--lan-port 8081 | --no-lan]
+#                     [--skip-ollama] [--skip-cloudflared] [--proxy http://host:port]
+#   sudo ./install.sh --uninstall [--purge]
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -euo pipefail
+
+PORT=9090
+BIND=0.0.0.0
+LAN_PORT=8081
+TUNNEL_PORT=8080
+SKIP_OLLAMA=0
+SKIP_CF=0
+PROXY=""
+UNINSTALL=0
+PURGE=0
+
+BIN=/usr/local/bin/ollamadeck
+DATA=/var/lib/ollamadeck
+ETC=/etc/ollamadeck
+UNIT=/etc/systemd/system/ollamadeck.service
+SUDOERS=/etc/sudoers.d/ollamadeck
+CF_BIN=/usr/local/bin/cloudflared
+
+c_green() { printf '\033[32m%s\033[0m\n' "$*"; }
+c_yellow() { printf '\033[33m%s\033[0m\n' "$*"; }
+c_red() { printf '\033[31m%s\033[0m\n' "$*" >&2; }
+step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+die() { c_red "错误: $*"; exit 1; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --port) PORT="$2"; shift 2 ;;
+    --bind) BIND="$2"; shift 2 ;;
+    --lan-port) LAN_PORT="$2"; shift 2 ;;
+    --no-lan) LAN_PORT=""; shift ;;
+    --tunnel-port) TUNNEL_PORT="$2"; shift 2 ;;
+    --skip-ollama) SKIP_OLLAMA=1; shift ;;
+    --skip-cloudflared) SKIP_CF=1; shift ;;
+    --proxy) PROXY="$2"; shift 2 ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --purge) PURGE=1; shift ;;
+    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    *) die "未知参数: $1" ;;
+  esac
+done
+
+[ "$(id -u)" -eq 0 ] || die "请用 root 运行：sudo $0 $*"
+[ -d /run/systemd/system ] || die "需要 systemd"
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  step "卸载 OllamaDeck"
+  systemctl disable --now ollamadeck 2>/dev/null || true
+  rm -f "$UNIT" "$SUDOERS" "$BIN"
+  systemctl daemon-reload
+  if [ "$PURGE" -eq 1 ]; then
+    rm -rf "$DATA" "$ETC"
+    userdel ollamadeck 2>/dev/null || true
+    c_yellow "已删除数据目录 $DATA 和配置 $ETC"
+  else
+    c_yellow "保留了数据目录 $DATA（用户、密钥、日志）。彻底删除请加 --purge"
+  fi
+  c_green "OllamaDeck 已卸载。Ollama、模型和 cloudflared 未动。"
+  echo "如需同时卸载 Ollama：sudo systemctl disable --now ollama && sudo rm -f /usr/local/bin/ollama /etc/systemd/system/ollama.service && sudo rm -rf /usr/local/lib/ollama /etc/systemd/system/ollama.service.d"
+  echo "模型文件默认在 /usr/share/ollama/.ollama/models"
+  exit 0
+fi
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+step "检查系统"
+case "$(uname -m)" in
+  x86_64|amd64) ARCH=amd64 ;;
+  aarch64|arm64) ARCH=arm64 ;;
+  *) die "不支持的架构: $(uname -m)（只支持 amd64 / arm64）" ;;
+esac
+. /etc/os-release 2>/dev/null || true
+echo "系统: ${PRETTY_NAME:-unknown} · 架构: $ARCH"
+case "${ID:-}" in
+  ubuntu|debian) ;;
+  *) c_yellow "提示：首批只在 Ubuntu 22.04+ / Debian 12+ 上测试过，其他发行版可能需要手动处理依赖。" ;;
+esac
+if grep -qE '^flags.* avx2( |$)' /proc/cpuinfo 2>/dev/null; then :; elif [ "$ARCH" = amd64 ]; then
+  c_yellow "提示：CPU 不支持 AVX2，纯 CPU 推理会比较慢，建议使用 1.5B 及以下的小模型。"
+fi
+HAS_GPU=0
+for d in /sys/bus/pci/devices/*; do
+  [ -f "$d/class" ] || continue
+  case "$(cat "$d/class")" in 0x03*) ;; *) continue ;; esac
+  case "$(cat "$d/vendor" 2>/dev/null)" in 0x10de|0x1002) HAS_GPU=1 ;; esac
+done
+if [ "$HAS_GPU" -eq 1 ]; then
+  echo "检测到 NVIDIA/AMD 显卡（能否用上 GPU 取决于驱动，安装后在面板里查看）"
+else
+  echo "未检测到独立显卡：Ollama 将以纯 CPU 模式运行（完全支持）"
+fi
+
+BIN_SRC="$HERE/ollamadeck-linux-$ARCH"
+[ -f "$BIN_SRC" ] || die "找不到 $BIN_SRC，请在解压后的发布目录里运行本脚本"
+if [ -f "$HERE/SHA256SUMS" ] && command -v sha256sum >/dev/null; then
+  (cd "$HERE" && grep " ollamadeck-linux-$ARCH\$" SHA256SUMS | sha256sum -c --status) || die "二进制校验失败，文件可能损坏"
+  echo "二进制 SHA-256 校验通过"
+fi
+
+if [ -n "$PROXY" ]; then
+  export http_proxy="$PROXY" https_proxy="$PROXY" HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY"
+fi
+
+step "安装依赖"
+if command -v apt-get >/dev/null; then
+  NEED=""
+  for pair in curl:curl sudo:sudo zstd:zstd lspci:pciutils; do
+    command -v "${pair%%:*}" >/dev/null || NEED="$NEED ${pair##*:}"
+  done
+  [ -f /etc/ssl/certs/ca-certificates.crt ] || NEED="$NEED ca-certificates"
+  if [ -n "$NEED" ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -q
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q $NEED
+  else
+    echo "依赖已齐全"
+  fi
+else
+  for b in curl sudo; do command -v $b >/dev/null || die "缺少 $b，请先手动安装"; done
+fi
+
+step "安装 OllamaDeck 程序"
+WAS_RUNNING=0
+systemctl is-active --quiet ollamadeck 2>/dev/null && WAS_RUNNING=1
+install -m 0755 "$BIN_SRC" "$BIN"
+echo "$("$BIN" version) → $BIN"
+
+id ollamadeck >/dev/null 2>&1 || useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin ollamadeck
+# allow reading Ollama journal logs and GGUF files owned by group ollama if present
+getent group systemd-journal >/dev/null && usermod -aG systemd-journal ollamadeck || true
+mkdir -p "$DATA" "$ETC"
+chown -R ollamadeck:ollamadeck "$DATA"
+chmod 750 "$DATA"
+
+if [ ! -f "$ETC/ollamadeck.env" ]; then
+  cat > "$ETC/ollamadeck.env" <<EOF
+# OllamaDeck 配置。修改后执行: sudo systemctl restart ollamadeck
+# 面板（Web 管理界面）
+OLLAMADECK_PANEL_ADDR=$BIND:$PORT
+# 公网网关入口，仅供本机 cloudflared 使用，请保持 127.0.0.1
+OLLAMADECK_TUNNEL_ADDR=127.0.0.1:$TUNNEL_PORT
+# 局域网网关入口（留空关闭）
+OLLAMADECK_LAN_ADDR=${LAN_PORT:+0.0.0.0:$LAN_PORT}
+OLLAMADECK_OLLAMA_URL=http://127.0.0.1:11434
+OLLAMADECK_DATA=$DATA
+OLLAMADECK_BIN=$BIN
+OLLAMADECK_CLOUDFLARED=$CF_BIN
+EOF
+  echo "已写入 $ETC/ollamadeck.env"
+else
+  echo "保留已有配置 $ETC/ollamadeck.env"
+fi
+chmod 644 "$ETC/ollamadeck.env"
+
+cat > "$SUDOERS" <<EOF
+# OllamaDeck: the panel may run only its own fixed-action helper as root
+ollamadeck ALL=(root) NOPASSWD: $BIN helper *
+EOF
+chmod 440 "$SUDOERS"
+visudo -cf "$SUDOERS" >/dev/null || { rm -f "$SUDOERS"; die "sudoers 校验失败"; }
+
+if [ "$SKIP_OLLAMA" -eq 0 ]; then
+  step "安装 Ollama"
+  if command -v ollama >/dev/null 2>&1; then
+    echo "已安装: $(ollama --version 2>/dev/null | tail -1)"
+    if [ ! -f /etc/systemd/system/ollama.service.d/ollamadeck.conf ]; then
+      echo "写入 systemd 覆盖配置，让 Ollama 只监听 127.0.0.1"
+      echo '{}' | "$BIN" helper ollama-env
+    fi
+  else
+    ARGS=(install-ollama)
+    [ -n "$PROXY" ] && ARGS+=(--proxy "$PROXY")
+    "$BIN" helper "${ARGS[@]}" || c_yellow "Ollama 安装失败，可稍后在面板「Ollama 服务」页重试。"
+  fi
+else
+  echo "跳过 Ollama 安装（--skip-ollama）"
+fi
+
+if [ "$SKIP_CF" -eq 0 ]; then
+  step "安装 cloudflared"
+  if [ -x "$CF_BIN" ] || command -v cloudflared >/dev/null 2>&1; then
+    echo "已安装: $( ("$CF_BIN" --version 2>/dev/null || cloudflared --version) | head -1)"
+  else
+    URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$ARCH"
+    if curl -fL --retry 3 --progress-bar -o "$CF_BIN.tmp" "$URL"; then
+      chmod 755 "$CF_BIN.tmp" && mv "$CF_BIN.tmp" "$CF_BIN"
+      echo "已安装: $("$CF_BIN" --version | head -1)"
+    else
+      rm -f "$CF_BIN.tmp"
+      c_yellow "cloudflared 下载失败（不影响局域网使用）。需要外网访问时可手动下载到 $CF_BIN 后重启面板。"
+    fi
+  fi
+fi
+
+step "配置 systemd 服务"
+cat > "$UNIT" <<EOF
+[Unit]
+Description=OllamaDeck - Ollama management panel and API gateway
+After=network-online.target ollama.service
+Wants=network-online.target
+
+[Service]
+User=ollamadeck
+Group=ollamadeck
+EnvironmentFile=$ETC/ollamadeck.env
+ExecStart=$BIN serve
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable ollamadeck >/dev/null 2>&1
+if [ "$WAS_RUNNING" -eq 1 ]; then systemctl restart ollamadeck; else systemctl start ollamadeck; fi
+
+for _ in $(seq 1 20); do
+  systemctl is-active --quiet ollamadeck && break
+  sleep 0.5
+done
+systemctl is-active --quiet ollamadeck || { journalctl -u ollamadeck -n 30 --no-pager; die "OllamaDeck 启动失败，见上方日志"; }
+sleep 1
+
+IPS=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.' | head -3 || true)
+[ -n "$IPS" ] || IPS="服务器IP"
+CODE=""
+[ -f "$DATA/setup-code" ] && CODE=$(tr -d '\n' < "$DATA/setup-code")
+
+echo
+c_green "======================================================"
+c_green " OllamaDeck 安装完成"
+c_green "======================================================"
+if [ "$BIND" = "127.0.0.1" ]; then
+  echo " 面板只监听本机。在你的电脑上执行："
+  echo "   ssh -L $PORT:127.0.0.1:$PORT 用户@服务器"
+  echo " 然后打开 http://127.0.0.1:$PORT${CODE:+/?code=$CODE}"
+else
+  for ip in $IPS; do
+    echo " 面板地址:  http://$ip:$PORT${CODE:+/?code=$CODE}"
+  done
+fi
+if [ -n "$CODE" ]; then
+  echo " 初始化码:  $CODE   （首次打开面板时创建管理员用）"
+else
+  echo " 已完成过初始化，直接用管理员账号登录。"
+fi
+[ -n "$LAN_PORT" ] && echo " 局域网 API: http://<服务器IP>:$LAN_PORT/v1  （需要 API 密钥）"
+echo
+if command -v ufw >/dev/null 2>&1 && grep -q "Status: active" <<<"$(ufw status 2>/dev/null)"; then
+  c_yellow " 检测到 ufw 防火墙已启用。如需从局域网访问："
+  echo "   sudo ufw allow from 192.168.0.0/16 to any port $PORT proto tcp"
+  [ -n "$LAN_PORT" ] && echo "   sudo ufw allow from 192.168.0.0/16 to any port $LAN_PORT proto tcp"
+fi
+c_yellow " 安全建议：面板端口 $PORT 不要直接暴露到公网；对外提供 API 请用面板里的 Cloudflare Tunnel。"

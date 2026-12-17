@@ -1,0 +1,9 @@
+web/node_modules/
+web/dist/
+dist/
+data/
+web/tsconfig.tsbuildinfo
+.env
+.env.*
+*.tar.gz
+.DS_Store

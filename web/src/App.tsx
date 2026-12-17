@@ -1,0 +1,191 @@
+import React, { useEffect, useState } from 'react'
+import { get, post, ApiError } from './api'
+import { Field, ErrorBox, useToast } from './ui'
+import Overview from './pages/Overview'
+import Models from './pages/Models'
+import Keys from './pages/Keys'
+import Access from './pages/Access'
+import Tunnel from './pages/Tunnel'
+import Usage from './pages/Usage'
+import OllamaPage from './pages/Ollama'
+import Users from './pages/Users'
+import Settings from './pages/Settings'
+import Playground from './pages/Playground'
+
+export type Me = { id: number; username: string; role: 'admin' | 'user' }
+
+const NAV: { id: string; label: string; admin?: boolean; icon: string }[] = [
+  { id: 'overview', label: '概览', icon: '◎' },
+  { id: 'models', label: '模型', icon: '◆' },
+  { id: 'playground', label: '试一试', icon: '✎' },
+  { id: 'keys', label: 'API 密钥', icon: '⚿' },
+  { id: 'access', label: 'IP 访问控制', admin: true, icon: '⛨' },
+  { id: 'tunnel', label: '外网访问', admin: true, icon: '☁' },
+  { id: 'usage', label: '用量与日志', icon: '▤' },
+  { id: 'ollama', label: 'Ollama 服务', admin: true, icon: '⚙' },
+  { id: 'users', label: '用户', admin: true, icon: '☺' },
+  { id: 'settings', label: '设置', admin: true, icon: '≡' },
+]
+
+function useHash(): [string, (s: string) => void] {
+  const read = () => (location.hash.replace(/^#\/?/, '') || 'overview').split('?')[0]
+  const [h, setH] = useState(read())
+  useEffect(() => {
+    const on = () => setH(read())
+    window.addEventListener('hashchange', on)
+    return () => window.removeEventListener('hashchange', on)
+  }, [])
+  return [h, (s: string) => { location.hash = '#/' + s }]
+}
+
+export default function App() {
+  const [me, setMe] = useState<Me | null>(null)
+  const [state, setState] = useState<'loading' | 'setup' | 'login' | 'ready'>('loading')
+  const [version, setVersion] = useState('')
+  const [page, go] = useHash()
+  const [navOpen, setNavOpen] = useState(false)
+
+  const check = async () => {
+    try {
+      const s = await get('/setup/status')
+      setVersion(s.version)
+      if (s.needs_setup) { setState('setup'); return }
+      const u = await get<Me>('/auth/me')
+      setMe(u)
+      setState('ready')
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) setState('login')
+      else setState('login')
+    }
+  }
+  useEffect(() => {
+    check()
+    const on = () => { setMe(null); setState('login') }
+    window.addEventListener('odk-unauthorized', on)
+    return () => window.removeEventListener('odk-unauthorized', on)
+  }, [])
+
+  if (state === 'loading') return <div className="center-screen">加载中…</div>
+  if (state === 'setup') return <SetupScreen onDone={check} />
+  if (state === 'login' || !me) return <LoginScreen onDone={check} version={version} />
+
+  const isAdmin = me.role === 'admin'
+  const nav = NAV.filter(n => !n.admin || isAdmin)
+  const current = nav.find(n => n.id === page) ? page : 'overview'
+  const pages: Record<string, React.ReactNode> = {
+    overview: <Overview me={me} go={go} />,
+    models: <Models me={me} />,
+    playground: <Playground />,
+    keys: <Keys me={me} />,
+    access: <Access />,
+    tunnel: <Tunnel />,
+    usage: <Usage me={me} />,
+    ollama: <OllamaPage />,
+    users: <Users me={me} />,
+    settings: <Settings />,
+  }
+  return (
+    <div className="layout">
+      <aside className={'sidebar' + (navOpen ? ' open' : '')}>
+        <div className="brand"><span className="logo">OD</span> OllamaDeck</div>
+        <nav>
+          {nav.map(n => (
+            <a key={n.id} className={current === n.id ? 'active' : ''} href={'#/' + n.id} onClick={() => setNavOpen(false)}>
+              <span className="nav-icon">{n.icon}</span>{n.label}
+            </a>
+          ))}
+        </nav>
+        <div className="sidebar-foot">
+          <div>{me.username} · {isAdmin ? '管理员' : '用户'}</div>
+          <div className="row gap-s">
+            <PasswordButton />
+            <button className="ghost small" onClick={async () => { await post('/auth/logout'); setMe(null); setState('login') }}>退出</button>
+          </div>
+          <div className="muted small">v{version}</div>
+        </div>
+      </aside>
+      <main>
+        <button className="menu-btn ghost" onClick={() => setNavOpen(!navOpen)}>☰</button>
+        {pages[current]}
+      </main>
+    </div>
+  )
+}
+
+function PasswordButton() {
+  const [open, setOpen] = useState(false)
+  const [o, setO] = useState(''); const [n, setN] = useState(''); const [err, setErr] = useState('')
+  const toast = useToast()
+  if (!open) return <button className="ghost small" onClick={() => setOpen(true)}>改密码</button>
+  return (
+    <div className="modal-bg">
+      <div className="modal">
+        <div className="modal-head"><h3>修改密码</h3><button className="ghost" onClick={() => setOpen(false)}>✕</button></div>
+        <div className="modal-body">
+          <Field label="原密码"><input type="password" value={o} onChange={e => setO(e.target.value)} /></Field>
+          <Field label="新密码（至少 8 位）"><input type="password" value={n} onChange={e => setN(e.target.value)} /></Field>
+          <ErrorBox error={err} />
+          <button className="primary" onClick={async () => {
+            try { await post('/auth/password', { old: o, new: n }); toast('密码已修改'); setOpen(false) } catch (e: any) { setErr(e.message) }
+          }}>保存</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function SetupScreen({ onDone }: { onDone: () => void }) {
+  const params = new URLSearchParams(location.search)
+  const [code, setCode] = useState(params.get('code') || '')
+  const [u, setU] = useState('admin')
+  const [p, setP] = useState('')
+  const [p2, setP2] = useState('')
+  const [err, setErr] = useState('')
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (p !== p2) { setErr('两次密码不一致'); return }
+    try {
+      await post('/setup', { code, username: u, password: p })
+      history.replaceState(null, '', '/')
+      onDone()
+    } catch (e: any) { setErr(e.message) }
+  }
+  return (
+    <div className="center-screen">
+      <form className="card auth-card" onSubmit={submit}>
+        <h2><span className="logo">OD</span> 初始化 OllamaDeck</h2>
+        <p className="muted">创建第一个管理员账号。初始化码在安装完成时打印在终端里，也可以在服务器上运行 <code>sudo ollamadeck setup-code</code> 查看。</p>
+        <Field label="初始化码"><input value={code} onChange={e => setCode(e.target.value)} required /></Field>
+        <Field label="管理员用户名"><input value={u} onChange={e => setU(e.target.value)} required /></Field>
+        <Field label="密码（至少 8 位）"><input type="password" value={p} onChange={e => setP(e.target.value)} required minLength={8} /></Field>
+        <Field label="确认密码"><input type="password" value={p2} onChange={e => setP2(e.target.value)} required /></Field>
+        <ErrorBox error={err} />
+        <button className="primary block" type="submit">创建管理员</button>
+      </form>
+    </div>
+  )
+}
+
+function LoginScreen({ onDone, version }: { onDone: () => void; version: string }) {
+  const [u, setU] = useState('')
+  const [p, setP] = useState('')
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    try { await post('/auth/login', { username: u, password: p }); onDone() } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
+  }
+  return (
+    <div className="center-screen">
+      <form className="card auth-card" onSubmit={submit}>
+        <h2><span className="logo">OD</span> 登录 OllamaDeck</h2>
+        <Field label="用户名"><input value={u} onChange={e => setU(e.target.value)} autoFocus required /></Field>
+        <Field label="密码"><input type="password" value={p} onChange={e => setP(e.target.value)} required /></Field>
+        <ErrorBox error={err} />
+        <button className="primary block" type="submit" disabled={busy}>{busy ? '登录中…' : '登录'}</button>
+        <p className="muted small center">v{version} · 忘记密码：服务器上运行 <code>sudo ollamadeck reset-password 用户名 新密码</code></p>
+      </form>
+    </div>
+  )
+}
