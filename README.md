@@ -1,0 +1,159 @@
+# OllamaDeck
+
+在一台 Linux 服务器上用网页管理 Ollama：安装和升级 Ollama、拉取和自定义模型、发 API 密钥、按 IP 控制访问、统计 Token 用量，并通过 Cloudflare Tunnel 把 API 发布到自己的域名。**有没有 GPU 都能用**，没有显卡的机器会自动以纯 CPU 模式运行。
+
+当前版本 v0.1.0（第一个可用版本），许可证 AGPL-3.0。
+
+## 它做了什么
+
+```
+客户端 ──https──► Cloudflare ──► cloudflared ──► 网关公网入口 127.0.0.1:8080 ─┐
+局域网客户端 ─────────────────────────────────► 网关局域网入口 0.0.0.0:8081 ──┼─► Ollama 127.0.0.1:11434
+浏览器 ───────────────────────────────────────► 管理面板 0.0.0.0:9090         ─┘
+```
+
+- Ollama 被锁定只监听 127.0.0.1，外部永远碰不到 11434。
+- 所有 API 请求都经过网关：全局 IP 规则 → API 密钥 → 密钥级 IP 白名单 → 接口权限 → 模型权限 → 限流 → 转发（流式透传）→ 记录用量。
+- 兼容 OpenAI 接口（`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/v1/models`）和 Ollama 原生接口（`/api/chat`、`/api/generate`、`/api/embed` 等）。
+
+## 系统要求
+
+- Ubuntu 22.04+ 或 Debian 12+，amd64 或 arm64，systemd
+- 内存：纯 CPU 跑 1.5B 模型至少 4 GB，跑 4B 建议 8 GB，跑 7–8B 建议 16 GB
+- 能访问 ollama.com、github.com（装 Ollama 和 cloudflared 用；网络不好可加 `--proxy`）
+
+## 安装
+
+### 从本仓库构建安装
+
+在装有 Git、Go 1.26+、Node 18+ 的 Linux 机器上执行（构建脚本依赖 GNU grep，不能直接在 macOS 上运行）。本仓库为私有仓库，克隆时需要有访问权限的 GitHub 账号。
+
+```bash
+git clone https://github.com/OllamaDeckPanel/ollama-deck-panel.git
+cd ollama-deck-panel
+./scripts/build.sh
+tar xzf dist/ollamadeck-0.1.0-linux.tar.gz -C dist
+sudo ./dist/ollamadeck-0.1.0/install.sh
+```
+
+更新到最新代码：在仓库目录执行 `git pull`，然后重复上面最后三条命令，数据和配置会保留。
+
+### 使用发布包安装
+
+把发布包传到服务器上，解压后运行安装脚本：
+
+```bash
+tar xzf ollamadeck-0.1.0-linux.tar.gz
+cd ollamadeck-0.1.0
+sudo ./install.sh
+```
+
+脚本会：安装依赖 → 安装面板程序 → 用 Ollama 官方脚本安装 Ollama（已安装则跳过）并锁定只听本机 → 安装 cloudflared → 注册 systemd 服务并启动。结束时会打印面板地址和**初始化码**，浏览器打开地址（链接里已带初始化码），创建管理员即可。
+
+常用参数：
+
+| 参数 | 作用 |
+|---|---|
+| `--port 9090` | 面板端口 |
+| `--bind 127.0.0.1` | 面板只听本机，通过 `ssh -L 9090:127.0.0.1:9090 用户@服务器` 访问（更安全） |
+| `--lan-port 8081` / `--no-lan` | 局域网 API 入口端口 / 关闭局域网入口 |
+| `--skip-ollama` | 不安装 Ollama（稍后在面板里点按钮装） |
+| `--skip-cloudflared` | 不安装 cloudflared |
+| `--proxy http://IP:端口` | 下载 Ollama / cloudflared 时走代理 |
+
+**升级面板**：解压新版本后再次运行 `sudo ./install.sh`，数据和配置都会保留。
+
+**卸载**：`sudo ./install.sh --uninstall`（保留数据），加 `--purge` 同时删除数据。Ollama 和模型不会被删除。
+
+## 第一次使用（约 5 分钟）
+
+1. **登录面板**，概览页有“快速开始”清单。
+2. **模型 → 拉取模型**：推荐列表会按本机内存和是否有 GPU 标注“CPU 流畅 / 可用 / 较慢”。没有显卡的机器建议先拉 `qwen3:1.7b` 或 `qwen2.5:1.5b`。
+3. **试一试**：直接对话，看看速度（会显示 tokens/秒）。
+4. **API 密钥 → 创建密钥**：密钥只显示一次，复制保存。可以限制模型、每分钟请求数、并发、过期时间和 IP 白名单。
+5. 局域网内测试：
+
+   ```bash
+   curl http://服务器IP:8081/v1/chat/completions \
+     -H "Authorization: Bearer odk_xxx" -H "Content-Type: application/json" \
+     -d '{"model":"qwen3:1.7b","stream":true,"messages":[{"role":"user","content":"你好"}]}'
+   ```
+
+6. **外网访问**（可选）：见下一节。
+
+## 绑定 Cloudflare 域名
+
+前提：域名已经托管在 Cloudflare。
+
+**自动配置（推荐）**：在 Cloudflare 创建一个 API Token，权限为 `Account · Cloudflare Tunnel · Edit` 和 `Zone · DNS · Edit`（Zone 范围可只选这个域名）。在面板「外网访问」粘贴 Token → 选域名 → 填子域名（如 `ai`）→ 创建。面板会自动建隧道、写入口规则和 DNS、启动 cloudflared。完成后点“测试公网连通”，看到 401 提示即表示整条链路已通（未带密钥被网关拒绝，说明请求确实到了网关）。
+
+**手动模式**：自己在 Cloudflare Zero Trust 里建隧道，Public Hostname 的服务填 `http://127.0.0.1:8080`，把隧道 Token 粘贴到面板即可。
+
+解除绑定时，自动模式会把 Cloudflare 上的隧道和 DNS 记录一起删掉。
+
+> **纯 CPU 机器注意**：Cloudflare 对约 100 秒内没有任何数据返回的请求会断开（524 错误）。CPU 推理较慢，请让客户端使用流式输出（`"stream": true`），流式时第一个字一出来连接就保持活跃。
+
+## IP 访问控制
+
+- **全局规则**（「IP 访问控制」页）：允许/拒绝某个 IP 或 CIDR，可只作用于公网入口或局域网入口。拒绝优先；某入口只要有一条“允许”，该入口就进入白名单模式。
+- **密钥级白名单**（编辑密钥时设置）：比如“这个密钥只能从公司出口 IP 使用”。
+- **局域网免密钥**：列出的内网地址从局域网入口访问可以不带密钥（只能对话和向量），方便内网的 Open WebUI 直连。公网入口永远需要密钥。
+- 公网请求的真实 IP 取自 Cloudflare 的 `CF-Connecting-IP`。
+- 页面上有“规则测试”，输入 IP 和密钥即可看到会不会被放行。
+- 规则配错导致自己无法调用：`sudo ollamadeck reset-acl` 清空全局规则。
+
+## 权限说明
+
+| 密钥权限 | 允许的接口 |
+|---|---|
+| 对话/补全（默认） | `/v1/chat/completions` `/v1/completions` `/api/chat` `/api/generate` |
+| 向量（默认） | `/v1/embeddings` `/api/embed` `/api/embeddings` |
+| 任何有效密钥 | `/v1/models` `/api/tags` `/api/show` `/api/version` `/api/ps`（列表按密钥可用模型过滤） |
+| 模型管理（默认关，仅管理员可授予） | `/api/pull` `/api/create` `/api/delete` `/api/copy` `/api/push` `/api/blobs/*` |
+
+面板用户分两种：**管理员**管理一切；**普通用户**只能看模型、管理自己的密钥、看自己的用量。
+
+## 用量统计
+
+网关从 Ollama 的响应里读取 Token 数（原生接口的 `prompt_eval_count` / `eval_count`，OpenAI 接口的 `usage`；流式 OpenAI 请求会自动加上 `stream_options.include_usage`，并把多出来的统计块过滤掉，客户端无感）。按天、按密钥、按模型汇总；只统计、不做配额。请求日志只记录元数据，不保存提示词和回复内容。
+
+## 常用命令
+
+```bash
+sudo systemctl status ollamadeck        # 面板状态
+sudo journalctl -u ollamadeck -f        # 面板日志
+sudo journalctl -u ollama -f            # Ollama 日志
+sudo ollamadeck setup-code              # 查看初始化码
+sudo ollamadeck reset-password admin 新密码
+sudo ollamadeck reset-acl               # 清空全局 IP 规则
+```
+
+配置文件：`/etc/ollamadeck/ollamadeck.env`（监听地址等，改完 `sudo systemctl restart ollamadeck`）
+数据目录：`/var/lib/ollamadeck`（SQLite 数据库 + 主密钥，备份复制整个目录）
+Ollama 覆盖配置：`/etc/systemd/system/ollama.service.d/ollamadeck.conf`（由面板生成）
+
+## 安全设计要点
+
+- 面板进程以普通用户 `ollamadeck` 运行；需要 root 的操作（装 Ollama、改 Ollama 环境变量、重启服务、读日志）通过 `sudo ollamadeck helper <固定动作>` 完成，sudoers 只放行这一个程序，参数严格校验。
+- 密码 argon2id；API 密钥只存 SHA-256 哈希；Cloudflare Token 用本机主密钥 AES-256-GCM 加密。
+- 会话 Cookie 为 HttpOnly + SameSite=Strict，写操作需要自定义请求头防 CSRF；登录失败 5 次后按 IP 临时封禁。
+- 首次初始化需要安装时生成的一次性初始化码，防止被人抢先注册管理员。
+- 面板会检查 11434 是否意外监听在非本机地址并告警。
+- **面板端口不要直接暴露到公网。** 如需外网管理，可在绑定域名时填“面板子域名”，并在 Cloudflare Zero Trust 里给它加 Access 登录保护。
+
+## 已知限制（v0.1）
+
+- 只支持单机；Docker 部署、多版本 Ollama 并存、面板自升级、2FA、按 Token 配额都还没有。
+- 不帮你安装显卡驱动，只检测和提示。
+- GGUF 浏览器上传不支持断点续传；经 Cloudflare 访问面板时单次上传上限 100 MB，大文件请在局域网上传或用“服务器路径”导入。分卷 GGUF 需先合并。
+- 面板“安装 Ollama”使用官方在线脚本；国内镜像尚未内置，可在「设置」里配置代理。
+
+## 从源码构建
+
+需要 Go 1.26+（旧版 Go 会自动下载新工具链）和 Node 18+：
+
+```bash
+./scripts/build.sh      # 产物：dist/ollamadeck-<版本>-linux.tar.gz（含 amd64 和 arm64）
+```
+
+开发时：`cd web && npm run dev`（Vite 会把 `/panel/api` 代理到 127.0.0.1:9090），后端 `OLLAMADECK_DATA=./data go run . serve`。
