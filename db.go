@@ -324,6 +324,34 @@ CREATE TABLE IF NOT EXISTS telegram_links(
   alerts {{INT}} NOT NULL DEFAULT 0,
   enabled {{INT}} NOT NULL DEFAULT 1,
   created_at {{INT}} NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage_user_daily(
+  date TEXT NOT NULL,
+  user_id {{INT}} NOT NULL,
+  source TEXT NOT NULL,
+  model TEXT NOT NULL,
+  requests {{INT}} NOT NULL DEFAULT 0,
+  prompt_tokens {{INT}} NOT NULL DEFAULT 0,
+  completion_tokens {{INT}} NOT NULL DEFAULT 0,
+  PRIMARY KEY(date, user_id, source, model)
+);
+CREATE TABLE IF NOT EXISTS model_marks(
+  id {{ID}},
+  device_id {{INT}} NOT NULL,
+  model TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  auto {{INT}} NOT NULL DEFAULT 0,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at {{INT}} NOT NULL,
+  UNIQUE(device_id, model)
+);
+CREATE TABLE IF NOT EXISTS model_library(
+  id {{ID}},
+  name TEXT NOT NULL UNIQUE,
+  note TEXT NOT NULL DEFAULT '',
+  tags TEXT NOT NULL DEFAULT '',
+  created_at {{INT}} NOT NULL
 )
 `
 
@@ -352,6 +380,11 @@ var migrations = []struct{ table, col, def string }{
 	{"devices", "edge_log_id", "{{INT}} NOT NULL DEFAULT 0"},
 	{"devices", "vast_id", "{{INT}} NOT NULL DEFAULT 0"},
 	{"devices", "vast_dph", "{{REAL}} NOT NULL DEFAULT 0"},
+	// v0.6
+	{"request_logs", "user_id", "{{INT}}"},
+	{"telegram_links", "chat_type", "TEXT NOT NULL DEFAULT 'private'"},
+	{"telegram_links", "reply_mode", "TEXT NOT NULL DEFAULT 'mention'"},
+	{"telegram_links", "allow_all", "{{INT}} NOT NULL DEFAULT 1"},
 }
 
 func (d *DB) fill(s string) string {
@@ -385,7 +418,8 @@ func (d *DB) migrate() error {
 // copyAll copies every table from src (SQLite) into an empty dst (PostgreSQL).
 func copyAll(src, dst *DB) (map[string]int, error) {
 	tables := []string{"users", "settings", "device_groups", "devices", "api_keys", "sessions", "ip_rules", "request_logs",
-		"usage_daily", "audit_logs", "model_meta", "model_stats", "bench_results", "conversations", "memories", "vast_rentals", "security_events", "telegram_links"}
+		"usage_daily", "audit_logs", "model_meta", "model_stats", "bench_results", "conversations", "memories", "vast_rentals", "security_events", "telegram_links",
+		"usage_user_daily", "model_marks", "model_library"}
 	var n int
 	if err := dst.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err == nil && n > 0 {
 		return nil, fmt.Errorf("目标 PostgreSQL 里已经有 %d 个用户，为避免覆盖已停止迁移", n)
@@ -430,7 +464,7 @@ func copyAll(src, dst *DB) (map[string]int, error) {
 		}
 		rows.Close()
 		// move the sequence past copied ids
-		if t != "settings" && t != "sessions" && t != "usage_daily" && t != "model_meta" && t != "model_stats" {
+		if t != "settings" && t != "sessions" && t != "usage_daily" && t != "usage_user_daily" && t != "model_meta" && t != "model_stats" {
 			tx.Exec("SELECT setval(pg_get_serial_sequence('" + t + "','id'), COALESCE((SELECT MAX(id) FROM " + t + "),0)+1, false)")
 		}
 	}

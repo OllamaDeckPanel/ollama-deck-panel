@@ -51,7 +51,7 @@ export default function Tunnel() {
             {fix && <div className="muted">规则生效通常不到 1 分钟，然后再点「测试公网连通」。</div>}
           </div>}
           {s.config.mode === 'manual' && <p className="muted small">手动模式下，请在 Cloudflare 后台把隧道的 Public Hostname 指向 <code>http://{s.gateway_addr}</code>；如果也想用域名打开面板，再加一条 Public Hostname 指向 <code>http://{s.panel_addr}</code>。</p>}
-          {s.config.mode === 'api' && <PanelHost s={s} reload={st.reload} />}
+          <PanelHost s={s} reload={st.reload} />
           <h4>cloudflared 日志</h4>
           <pre className="log">{s.logs.join('\n') || '（暂无）'}</pre>
         </div>
@@ -112,26 +112,58 @@ function Quick({ s, reload }: { s: any; reload: () => void }) {
 
 function PanelHost({ s, reload }: { s: any; reload: () => void }) {
   const toast = useToast()
-  const zone = (s.config.hostname || '').split('.').slice(1).join('.')
-  const [sub, setSub] = useState((s.config.panel_hostname || '').split('.')[0] || 'panel')
+  const api = s.config.mode === 'api'
+  const zones = useLoad(() => (api ? get('/tunnel/saved-zones') : Promise.resolve({ zones: [] })), [api])
+  const curHost: string = s.config.panel_hostname || ''
+  const [zone, setZone] = useState<string>(s.config.panel_zone_id || s.config.zone_id || '')
+  const zoneName = (zones.data?.zones || []).find((z: any) => z.id === zone)?.name || (s.config.hostname || '').split('.').slice(1).join('.')
+  const [sub, setSub] = useState(api ? (curHost.split('.')[0] || 'panel') : curHost)
   const [force, setForce] = useState(false)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  const [test, setTest] = useState<any>(null)
   const save = async (value: string) => {
     setErr(''); setBusy(true)
-    try { const r = await post('/tunnel/panel-host', { subdomain: value, force }); toast(r.panel_hostname ? '面板域名已绑定：' + r.panel_hostname : '已解除面板域名'); reload() } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
+    try { const r = await post('/tunnel/panel-host', { subdomain: value, zone_id: api ? zone : '', force }); toast(r.panel_hostname ? '面板域名已设置：' + r.panel_hostname : '已解除面板域名'); reload() } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
   }
+  const panelAddr = s.panel_local || s.panel_addr || '127.0.0.1:9090'
   return (
     <div style={{ marginTop: 12 }}>
-      <h4>面板域名</h4>
-      <p className="muted small">把面板也绑到自己的域名上（和 API 共用同一条隧道）。建议在 Cloudflare Zero Trust → Access 里给这个域名再加一层登录保护。</p>
-      <div className="row gap-s wrap">
-        <input value={sub} onChange={e => setSub(e.target.value)} style={{ width: 140 }} />
-        <span className="muted">.{zone || '你的域名'}</span>
-        <button className="primary" disabled={busy || !sub} onClick={() => save(sub)}>{busy ? '处理中…' : s.config.panel_hostname ? '更换' : '绑定面板域名'}</button>
-        {s.config.panel_hostname && <button className="ghost danger" disabled={busy} onClick={() => confirm('删除面板域名的 DNS 记录和入口规则？') && save('')}>解除</button>}
-      </div>
-      <label className="small"><input type="checkbox" checked={force} onChange={e => setForce(e.target.checked)} /> 如果同名 DNS 记录已存在，删除后覆盖</label>
+      <h4>面板域名（把管理面板也映射到外网）</h4>
+      <p className="muted small">API 走网关端口（{s.gateway_addr}），面板是另一个端口（{panelAddr}）。在这里给面板单独绑一个域名，和 API 共用同一条隧道，不用在服务器上开任何端口。面板暴露到公网后，建议在 Cloudflare Zero Trust → Access 给这个域名加一层登录保护，并给管理员账号设置强密码。</p>
+      {api ? (
+        <>
+          <div className="row gap-s wrap">
+            <input value={sub} onChange={e => setSub(e.target.value)} style={{ width: 140 }} />
+            <span className="muted">.</span>
+            {(zones.data?.zones || []).length > 1
+              ? <select style={{ width: 'auto' }} value={zone} onChange={e => setZone(e.target.value)}>{zones.data.zones.map((z: any) => <option key={z.id} value={z.id}>{z.name}</option>)}</select>
+              : <span className="muted">{zoneName || '你的域名'}</span>}
+            <button className="primary" disabled={busy || !sub} onClick={() => save(sub)}>{busy ? '处理中…' : curHost ? '更换' : '绑定面板域名'}</button>
+            {curHost && <button className="ghost danger" disabled={busy} onClick={() => confirm('删除面板域名的 DNS 记录和入口规则？') && save('')}>解除</button>}
+          </div>
+          <div className="row gap-s small" style={{ marginTop: 4 }}>常用：{['panel', 'admin', 'console', 'ollama', 'deck'].map(x => <button key={x} className="ghost small" onClick={() => setSub(x)}>{x}</button>)}</div>
+          <label className="small"><input type="checkbox" checked={force} onChange={e => setForce(e.target.checked)} /> 如果同名 DNS 记录已存在，删除后覆盖</label>
+        </>
+      ) : (
+        <>
+          <ol className="small">
+            <li>打开 Cloudflare 后台 → Zero Trust → 网络 → 隧道（Tunnels），点你这条隧道 → <b>公共主机名（Public Hostname）</b> → 添加。</li>
+            <li>子域填 <code>panel</code>（或 admin、console 等），域选你的域名；服务类型 <b>HTTP</b>，URL 填 <code>{panelAddr}</code> <Copy text={panelAddr} />。</li>
+            <li>保存后把完整域名填到下面，点「保存并测试」。</li>
+          </ol>
+          <div className="row gap-s wrap">
+            <input value={sub} onChange={e => setSub(e.target.value)} style={{ width: 260 }} placeholder="panel.example.com" />
+            <button className="primary" disabled={busy || !sub.trim()} onClick={async () => { await save(sub.trim()); setTest(await post('/tunnel/test-panel')) }}>保存并测试</button>
+            {curHost && <button className="ghost danger" disabled={busy} onClick={() => save('')}>清除</button>}
+          </div>
+        </>
+      )}
+      {curHost && <div className="row gap-s" style={{ marginTop: 8 }}>
+        <a href={'https://' + curHost} target="_blank" rel="noreferrer"><code>https://{curHost}</code></a> <Copy text={'https://' + curHost} />
+        <button className="small" onClick={async () => setTest(await post('/tunnel/test-panel'))}>测试面板域名</button>
+      </div>}
+      {test && <div className={'alert small ' + (test.ok ? 'info' : 'err')} style={{ marginTop: 8 }}>{test.message}</div>}
       <ErrorBox error={err} />
     </div>
   )

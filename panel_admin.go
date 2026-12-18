@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -189,7 +190,7 @@ func (a *App) hUsage(w http.ResponseWriter, r *http.Request) {
 	filter := ""
 	args := []any{since}
 	if !u.isAdmin() {
-		filter = ` AND d.api_key_id IN (SELECT id FROM api_keys WHERE user_id=?)`
+		filter = ` AND t.uid=?`
 		args = append(args, u.ID)
 	}
 	type row struct {
@@ -201,9 +202,10 @@ func (a *App) hUsage(w http.ResponseWriter, r *http.Request) {
 	query := func(group string) []row {
 		out := []row{}
 		rows, err := a.db.Query(`SELECT `+group+` AS label, SUM(requests), SUM(prompt_tokens), SUM(completion_tokens)
-			FROM usage_daily d LEFT JOIN api_keys k ON k.id=d.api_key_id WHERE d.date>=?`+filter+` GROUP BY label ORDER BY `+
-			map[bool]string{true: "label", false: "SUM(prompt_tokens)+SUM(completion_tokens) DESC"}[group == "d.date"], args...)
+			FROM `+usageUnion+` WHERE t.date>=?`+filter+` GROUP BY `+group+` ORDER BY `+
+			map[bool]string{true: "label", false: "SUM(prompt_tokens)+SUM(completion_tokens) DESC"}[group == "t.date"], args...)
 		if err != nil {
+			log.Printf("usage: %v", err)
 			return out
 		}
 		defer rows.Close()
@@ -218,11 +220,16 @@ func (a *App) hUsage(w http.ResponseWriter, r *http.Request) {
 		}
 		return out
 	}
-	writeJSON(w, 200, map[string]any{
-		"by_day":   query("d.date"),
-		"by_key":   query("CASE WHEN d.api_key_id=0 THEN '(局域网免 Key)' ELSE COALESCE(k.name || ' (' || k.prefix || ')', '(已删除的 Key #' || d.api_key_id || ')') END"),
-		"by_model": query("CASE WHEN d.model='' THEN '(未知)' ELSE d.model END"),
-	})
+	res := map[string]any{
+		"by_day":    query("t.date"),
+		"by_key":    query("t.klabel"),
+		"by_model":  query("CASE WHEN t.model='' THEN '(未知)' ELSE t.model END"),
+		"by_source": query("t.src"),
+	}
+	if u.isAdmin() {
+		res["by_user"] = query("COALESCE((SELECT username FROM users WHERE id=t.uid), '(无用户)')")
+	}
+	writeJSON(w, 200, res)
 }
 
 func (a *App) hRequestLogs(w http.ResponseWriter, r *http.Request) {
@@ -235,8 +242,8 @@ func (a *App) hRequestLogs(w http.ResponseWriter, r *http.Request) {
 	var args []any
 	var conds []string
 	if !u.isAdmin() {
-		conds = append(conds, `api_key_id IN (SELECT id FROM api_keys WHERE user_id=?)`)
-		args = append(args, u.ID)
+		conds = append(conds, `(api_key_id IN (SELECT id FROM api_keys WHERE user_id=?) OR user_id=?)`)
+		args = append(args, u.ID, u.ID)
 	}
 	if s := r.URL.Query().Get("status"); s == "error" {
 		conds = append(conds, `status>=400`)
@@ -595,7 +602,7 @@ func (a *App) hSaveSettings(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) hTunnelStatus(w http.ResponseWriter, r *http.Request) {
 	st := a.tunnel.status(r.Context())
-	writeJSON(w, 200, map[string]any{"named": st, "quick": a.quick.status(), "panel_addr": a.cfg.PanelAddr,
+	writeJSON(w, 200, map[string]any{"named": st, "quick": a.quick.status(), "panel_addr": a.cfg.PanelAddr, "panel_local": localPanelAddr(a.cfg.PanelAddr),
 		"configured": st.Configured, "config": st.Config, "running": st.Running, "connected": st.Connected, "cf_status": st.CFStatus,
 		"logs": st.Logs, "error": st.Error, "cloudflared_installed": st.Cloudflared, "gateway_addr": st.GatewayPort})
 }
@@ -619,7 +626,8 @@ func (a *App) hQuickTunnel(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) hTunnelPanelHost(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Subdomain string `json:"subdomain"`
+		Subdomain string `json:"subdomain"` // API mode: sub-domain; manual mode: full hostname
+		ZoneID    string `json:"zone_id"`   // API mode: another domain of the same account (optional)
 		Force     bool   `json:"force"`
 	}
 	if err := readJSON(r, &in); err != nil {
@@ -628,13 +636,39 @@ func (a *App) hTunnelPanelHost(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
-	c, err := a.tunnel.setPanelHostname(ctx, in.Subdomain, in.Force)
+	c, err := a.tunnel.setPanelHostname(ctx, in.Subdomain, in.ZoneID, in.Force)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	a.audit(currentUser(r), panelIP(r), "tunnel_panel_host", c.PanelHostname, nil)
 	writeJSON(w, 200, map[string]any{"ok": true, "panel_hostname": c.PanelHostname})
+}
+
+func (a *App) hTunnelTestPanel(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, a.tunnel.testPanel(r.Context()))
+}
+
+// hTunnelSavedZones lists the domains visible to the saved API-mode token (for the panel hostname).
+func (a *App) hTunnelSavedZones(w http.ResponseWriter, r *http.Request) {
+	c, ok := a.tunnel.config()
+	if !ok || c.Mode != "api" {
+		writeJSON(w, 200, map[string]any{"zones": []any{}})
+		return
+	}
+	tok, err := a.decrypt(c.APITokenEnc)
+	if err != nil {
+		writeErr(w, 500, "读取 Token 失败")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	_, zones, err := cfListZones(ctx, tok)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"zones": zones, "zone_id": c.ZoneID})
 }
 
 func (a *App) hTunnelZones(w http.ResponseWriter, r *http.Request) {

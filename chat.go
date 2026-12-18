@@ -245,7 +245,8 @@ func (a *App) hEmbedTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var res struct {
-		Embeddings [][]float64 `json:"embeddings"`
+		Embeddings      [][]float64 `json:"embeddings"`
+		PromptEvalCount int64       `json:"prompt_eval_count"`
 	}
 	var lastErr error
 	var used *Device
@@ -266,9 +267,11 @@ func (a *App) hEmbedTest(w http.ResponseWriter, r *http.Request) {
 		if lastErr != nil {
 			msg = lastErr.Error()
 		}
+		a.recordUserUsage(userUsage{user: u, source: "web", model: in.Model, ip: panelIP(r), path: "/api/embed", status: 502, start: start, errMsg: msg})
 		writeErr(w, 502, msg)
 		return
 	}
+	a.recordUserUsage(userUsage{user: u, source: "web", model: in.Model, device: used.ID, ip: panelIP(r), path: "/api/embed", start: start, prompt: res.PromptEvalCount})
 	out := map[string]any{"device": used.Name, "ms": time.Since(start).Milliseconds(), "count": len(res.Embeddings)}
 	if len(res.Embeddings) > 0 {
 		out["dims"] = len(res.Embeddings[0])

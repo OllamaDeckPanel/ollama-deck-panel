@@ -131,6 +131,9 @@ func (a *App) hModelPullCLI(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if a.pullBlocked(w, r, dev, name) {
+		return
+	}
 	if strings.ContainsAny(name, "$`;|&<>'\\ ") {
 		writeErr(w, 400, "模型名不合法")
 		return

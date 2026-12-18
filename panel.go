@@ -149,6 +149,7 @@ func (a *App) panelHandler() http.Handler {
 	api("POST /panel/api/devices/{id}/action", "admin", a.hDeviceAction)
 	api("POST /panel/api/devices/{id}/edge", "admin", a.hDeviceEdge)
 	a.sysRoutes(api)
+	a.libRoutes(api)
 	a.tgRoutes(api)
 	api("POST /panel/api/models/upload-chunk", "admin", a.hUploadChunk)
 	api("GET /panel/api/endpoints", "user", a.hEndpoints)
@@ -225,6 +226,8 @@ func (a *App) panelHandler() http.Handler {
 	api("POST /panel/api/tunnel/restart", "admin", a.hTunnelRestart)
 	api("POST /panel/api/tunnel/quick", "admin", a.hQuickTunnel)
 	api("POST /panel/api/tunnel/panel-host", "admin", a.hTunnelPanelHost)
+	api("POST /panel/api/tunnel/test-panel", "admin", a.hTunnelTestPanel)
+	api("GET /panel/api/tunnel/saved-zones", "admin", a.hTunnelSavedZones)
 	api("POST /panel/api/tunnel/test", "admin", a.hTunnelTest)
 	api("POST /panel/api/tunnel/cf-allow", "admin", a.hTunnelCFAllow)
 	api("DELETE /panel/api/tunnel", "admin", a.hTunnelRemove)
@@ -492,10 +495,10 @@ func (a *App) hOverview(w http.ResponseWriter, r *http.Request) {
 		out["tunnel"] = ts
 	}
 	var today struct{ Req, P, C int64 }
-	q := `SELECT COALESCE(SUM(requests),0),COALESCE(SUM(prompt_tokens),0),COALESCE(SUM(completion_tokens),0) FROM usage_daily WHERE date=?`
+	q := `SELECT COALESCE(SUM(requests),0),COALESCE(SUM(prompt_tokens),0),COALESCE(SUM(completion_tokens),0) FROM ` + usageUnion + ` WHERE t.date=?`
 	args := []any{time.Now().Format("2006-01-02")}
 	if !u.isAdmin() {
-		q += ` AND api_key_id IN (SELECT id FROM api_keys WHERE user_id=?)`
+		q += ` AND t.uid=?`
 		args = append(args, u.ID)
 	}
 	a.db.QueryRow(q, args...).Scan(&today.Req, &today.P, &today.C)
@@ -793,6 +796,9 @@ func (a *App) hModelPull(w http.ResponseWriter, r *http.Request) {
 	name, err := normalizePullName(in.Name)
 	if err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	if a.pullBlocked(w, r, dev, name) {
 		return
 	}
 	t := a.startPull(c, dev, name)
@@ -1141,6 +1147,7 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		Think    *bool            `json:"think"`
 		Device   int64            `json:"device"`
 	}
+	start := time.Now()
 	// images (and video frames) arrive base64-encoded, so allow a large body here
 	if err := readJSONLimit(r, &in, 64<<20); err != nil {
 		writeErr(w, 400, "请求格式错误或图片太大（单次最多约 48 MB）")
@@ -1220,6 +1227,16 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-OllamaDeck-Device", url.QueryEscape(used.Name))
 	defer resp.Body.Close()
+	var nu ndjsonUsage
+	status := resp.StatusCode
+	defer func() {
+		nu.flush()
+		if r.Context().Err() != nil && nu.errMsg == "" {
+			nu.errMsg = "用户中断"
+		}
+		a.recordUserUsage(userUsage{user: u, source: "web", model: in.Model, device: used.ID, ip: panelIP(r), path: "/api/chat",
+			status: status, start: start, prompt: nu.prompt, complete: nu.compl, errMsg: nu.errMsg})
+	}()
 	if resp.StatusCode >= 300 {
 		data, _ := io.ReadAll(resp.Body)
 		var e struct {
@@ -1236,6 +1253,7 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(e.Error, "image input is not supported") {
 			e.Error = "这个模型不支持图片输入，请换一个视觉模型（例如 qwen2.5vl、gemma3、llava）。原始错误: " + e.Error
 		}
+		nu.errMsg = e.Error
 		writeErr(w, 502, e.Error)
 		return
 	}
@@ -1249,6 +1267,7 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 	for {
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
+			nu.feed(buf[:n])
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return
 			}
@@ -1362,6 +1381,7 @@ func (a *App) hClearAuditLogs(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) hClearUsage(w http.ResponseWriter, r *http.Request) {
 	res, _ := a.db.Exec(`DELETE FROM usage_daily`)
+	a.db.Exec(`DELETE FROM usage_user_daily`)
 	n, _ := res.RowsAffected()
 	a.audit(currentUser(r), panelIP(r), "clear_usage", strconv.FormatInt(n, 10), nil)
 	writeJSON(w, 200, map[string]any{"ok": true, "deleted": n})

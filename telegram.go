@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -105,7 +106,10 @@ func (a *App) tgCall(ctx context.Context, token, method string, body any, out an
 	return nil
 }
 
-func (a *App) tgSend(chatID int64, text string) {
+func (a *App) tgSend(chatID int64, text string) { a.tgSendReply(chatID, 0, text) }
+
+// tgSendReply sends text (split into ≤3900-rune parts), the first part as a reply to replyTo when set.
+func (a *App) tgSendReply(chatID, replyTo int64, text string) {
 	token := a.tgToken()
 	if token == "" {
 		return
@@ -121,7 +125,12 @@ func (a *App) tgSend(chatID int64, text string) {
 		}
 		text = text[len(part):]
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if err := a.tgCall(ctx, token, "sendMessage", map[string]any{"chat_id": chatID, "text": part, "disable_web_page_preview": true}, nil, 30*time.Second); err != nil {
+		body := map[string]any{"chat_id": chatID, "text": part, "disable_web_page_preview": true}
+		if replyTo != 0 {
+			body["reply_parameters"] = map[string]any{"message_id": replyTo, "allow_sending_without_reply": true}
+			replyTo = 0
+		}
+		if err := a.tgCall(ctx, token, "sendMessage", body, nil, 30*time.Second); err != nil {
 			log.Printf("telegram send: %v", err)
 		}
 		cancel()
@@ -155,19 +164,29 @@ func (a *App) alert(text string) {
 
 // ---------- bot loop ----------
 
+type tgUser struct {
+	ID        int64  `json:"id"`
+	IsBot     bool   `json:"is_bot"`
+	Username  string `json:"username"`
+	FirstName string `json:"first_name"`
+	LastName  string `json:"last_name"`
+}
+
 type tgUpdate struct {
 	UpdateID int64 `json:"update_id"`
 	Message  *struct {
-		Text string `json:"text"`
-		Chat struct {
-			ID   int64  `json:"id"`
-			Type string `json:"type"`
+		MessageID       int64  `json:"message_id"`
+		Text            string `json:"text"`
+		MigrateToChatID int64  `json:"migrate_to_chat_id"`
+		Chat            struct {
+			ID    int64  `json:"id"`
+			Type  string `json:"type"` // private | group | supergroup | channel
+			Title string `json:"title"`
 		} `json:"chat"`
-		From struct {
-			Username  string `json:"username"`
-			FirstName string `json:"first_name"`
-			LastName  string `json:"last_name"`
-		} `json:"from"`
+		From           tgUser `json:"from"`
+		ReplyToMessage *struct {
+			From tgUser `json:"from"`
+		} `json:"reply_to_message"`
 	} `json:"message"`
 }
 
@@ -220,6 +239,10 @@ func (a *App) tgLoop(ctx context.Context) {
 			if u.UpdateID >= offset {
 				offset = u.UpdateID + 1
 			}
+			if u.Message != nil && u.Message.MigrateToChatID != 0 { // group upgraded to supergroup: new chat id
+				a.db.Exec(`UPDATE telegram_links SET chat_id=?, chat_type='supergroup' WHERE chat_id=?`, u.Message.MigrateToChatID, u.Message.Chat.ID)
+				continue
+			}
 			if u.Message != nil && u.Message.Text != "" {
 				go a.tgHandle(u)
 			}
@@ -239,13 +262,18 @@ type tgLink struct {
 	Alerts   bool   `json:"alerts"`
 	Enabled  bool   `json:"enabled"`
 	Created  int64  `json:"created_at"`
+	ChatType string `json:"chat_type"`  // private | group | supergroup
+	Reply    string `json:"reply_mode"` // groups: mention (only @bot / replies to the bot) | all
+	AllowAll bool   `json:"allow_all"`  // groups: every member may use it (false = only the owner's own Telegram accounts)
 }
 
-const tgLinkCols = `id,user_id,chat_id,tg_username,tg_name,label,prompt,model,alerts,enabled,created_at`
+func (l *tgLink) isGroup() bool { return l.ChatType == "group" || l.ChatType == "supergroup" }
+
+const tgLinkCols = `id,user_id,chat_id,tg_username,tg_name,label,prompt,model,alerts,enabled,created_at,chat_type,reply_mode,allow_all`
 
 func scanTgLink(row interface{ Scan(...any) error }) (*tgLink, error) {
 	var l tgLink
-	err := row.Scan(&l.ID, &l.UserID, &l.ChatID, &l.Username, &l.Name, &l.Label, &l.Prompt, &l.Model, &l.Alerts, &l.Enabled, &l.Created)
+	err := row.Scan(&l.ID, &l.UserID, &l.ChatID, &l.Username, &l.Name, &l.Label, &l.Prompt, &l.Model, &l.Alerts, &l.Enabled, &l.Created, &l.ChatType, &l.Reply, &l.AllowAll)
 	return &l, err
 }
 
@@ -266,15 +294,45 @@ const tgHelp = `可用命令：
 /prompt 文字 设置这个账号的附加提示词（/prompt 清空）
 /whoami 查看绑定信息
 /status 设备状态（管理员）
-直接发文字就是和模型对话。`
+直接发文字就是和模型对话。在群里：@机器人 或回复机器人的消息来提问（群设置为“所有消息”时直接发即可）。`
 
 func (a *App) tgHandle(u tgUpdate) {
 	m := u.Message
 	chat := m.Chat.ID
+	isGroup := m.Chat.Type == "group" || m.Chat.Type == "supergroup"
+	if m.Chat.Type == "channel" || m.From.IsBot {
+		return
+	}
+	bot := strings.ToLower(a.tgSettings().BotName)
 	text := strings.TrimSpace(m.Text)
 	cmd, arg, _ := strings.Cut(text, " ")
-	cmd = strings.ToLower(strings.Split(cmd, "@")[0])
+	cmdTarget := ""
+	if strings.HasPrefix(cmd, "/") {
+		if i := strings.Index(cmd, "@"); i > 0 {
+			cmdTarget = strings.ToLower(cmd[i+1:])
+			cmd = cmd[:i]
+		}
+	} else {
+		cmd = ""
+	}
+	cmd = strings.ToLower(cmd)
 	arg = strings.TrimSpace(arg)
+	if cmdTarget != "" && bot != "" && cmdTarget != bot {
+		return // a command for another bot in the same group
+	}
+	// in groups: is this message for us?
+	mentioned := bot != "" && strings.Contains(strings.ToLower(text), "@"+bot)
+	repliedToBot := m.ReplyToMessage != nil && m.ReplyToMessage.From.IsBot && (bot == "" || strings.EqualFold(m.ReplyToMessage.From.Username, bot))
+	if mentioned {
+		text = strings.TrimSpace(regexp.MustCompile(`(?i)@`+regexp.QuoteMeta(bot)).ReplaceAllString(text, ""))
+	}
+	reply := func(s string) {
+		if isGroup {
+			a.tgSendReply(chat, m.MessageID, s)
+		} else {
+			a.tgSend(chat, s)
+		}
+	}
 	link, err := scanTgLink(a.db.QueryRow(`SELECT `+tgLinkCols+` FROM telegram_links WHERE chat_id=?`, chat))
 	if err != nil {
 		link = nil
@@ -282,9 +340,11 @@ func (a *App) tgHandle(u tgUpdate) {
 	if cmd == "/start" || cmd == "/bind" {
 		if arg == "" {
 			if link != nil {
-				a.tgSend(chat, "已绑定。\n"+tgHelp)
+				reply("已绑定。\n" + tgHelp)
+			} else if isGroup {
+				reply("在 OllamaDeck 面板的「Telegram」页点“绑定”生成绑定码，然后在群里发送 /bind@" + a.tgSettings().BotName + " 绑定码")
 			} else {
-				a.tgSend(chat, "请先在 OllamaDeck 面板的「Telegram」页点“绑定新账号”，然后把显示的 /bind 绑定码 发给我。")
+				reply("请先在 OllamaDeck 面板的「Telegram」页点“绑定新账号”，然后把显示的 /bind 绑定码 发给我。")
 			}
 			return
 		}
@@ -295,45 +355,77 @@ func (a *App) tgHandle(u tgUpdate) {
 		}
 		tg.mu.Unlock()
 		if !ok || time.Now().After(c.exp) {
-			a.tgSend(chat, "绑定码无效或已过期（10 分钟有效），请在面板重新生成。")
+			reply("绑定码无效或已过期（10 分钟有效），请在面板重新生成。")
 			return
 		}
 		name := strings.TrimSpace(m.From.FirstName + " " + m.From.LastName)
+		uname := m.From.Username
+		ctype := "private"
+		if isGroup {
+			name, uname, ctype = m.Chat.Title, "", m.Chat.Type
+		}
 		if link != nil {
-			a.db.Exec(`UPDATE telegram_links SET user_id=?, tg_username=?, tg_name=? WHERE id=?`, c.user, m.From.Username, name, link.ID)
+			a.db.Exec(`UPDATE telegram_links SET user_id=?, tg_username=?, tg_name=?, chat_type=? WHERE id=?`, c.user, uname, name, ctype, link.ID)
 		} else {
-			a.db.Insert(`INSERT INTO telegram_links(user_id,chat_id,tg_username,tg_name,created_at) VALUES(?,?,?,?,?)`, c.user, chat, m.From.Username, name, time.Now().Unix())
+			label := ""
+			if isGroup {
+				label = m.Chat.Title
+			}
+			a.db.Insert(`INSERT INTO telegram_links(user_id,chat_id,tg_username,tg_name,label,chat_type,reply_mode,allow_all,created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+				c.user, chat, uname, name, label, ctype, "mention", 1, time.Now().Unix())
 		}
 		uu := a.userByID(c.user)
-		uname := ""
+		owner := ""
 		if uu != nil {
-			uname = uu.Username
+			owner = uu.Username
 		}
-		a.tgSend(chat, "✅ 已绑定到 OllamaDeck 用户 "+uname+"。\n"+tgHelp)
+		if isGroup {
+			reply("✅ 这个群已绑定到 OllamaDeck 用户 " + owner + "，用量计入该用户。群成员 @" + a.tgSettings().BotName + " 或回复我的消息即可提问。\n" + tgHelp)
+		} else {
+			reply("✅ 已绑定到 OllamaDeck 用户 " + owner + "。\n" + tgHelp)
+		}
 		return
 	}
+	if isGroup && cmd == "" && !mentioned && !repliedToBot && (link == nil || link.Reply != "all") {
+		return // ordinary group chatter, not for us
+	}
+	if isGroup && cmd != "" && cmdTarget == "" && link == nil {
+		return // bare command in an unbound group: probably for another bot
+	}
 	if link == nil {
-		a.tgSend(chat, "这个 Telegram 账号还没有绑定。请在 OllamaDeck 面板的「Telegram」页生成绑定码，然后发送 /bind 绑定码。")
+		reply("这个 Telegram 账号还没有绑定。请在 OllamaDeck 面板的「Telegram」页生成绑定码，然后发送 /bind 绑定码。")
 		return
 	}
 	if !link.Enabled {
-		a.tgSend(chat, "这个账号的对话功能已被停用（可在面板「Telegram」页开启）。")
+		if !isGroup || cmd != "" || mentioned {
+			reply("这里的对话功能已被停用（可在面板「Telegram」页开启）。")
+		}
 		return
 	}
 	user := a.userByID(link.UserID)
 	if user == nil || user.Disabled {
-		a.tgSend(chat, "绑定的面板用户不存在或已被禁用。")
+		reply("绑定的面板用户不存在或已被禁用。")
+		return
+	}
+	// in groups, settings and admin commands are only for the owner's own Telegram accounts
+	isOwner := !isGroup || a.tgIsOwnerAccount(link.UserID, m.From.ID)
+	if isGroup && !link.AllowAll && !isOwner {
+		reply("这个群只允许绑定者本人使用。")
+		return
+	}
+	if isGroup && !isOwner && (cmd == "/model" || cmd == "/prompt" || cmd == "/status") {
+		reply("只有绑定这个群的用户（在面板绑定过的 Telegram 账号）可以修改设置。")
 		return
 	}
 	switch cmd {
 	case "/help":
-		a.tgSend(chat, tgHelp)
+		reply(tgHelp)
 		return
 	case "/new", "/reset":
 		tg.mu.Lock()
 		delete(tg.history, chat)
 		tg.mu.Unlock()
-		a.tgSend(chat, "🆕 已开始新对话。")
+		reply("🆕 已开始新对话。")
 		return
 	case "/whoami":
 		model := link.Model
@@ -344,7 +436,7 @@ func (a *App) tgHandle(u tgUpdate) {
 		if p == "" {
 			p = "（无）"
 		}
-		a.tgSend(chat, fmt.Sprintf("面板用户：%s\n默认模型：%s\n附加提示词：%s", user.Username, model, p))
+		reply(fmt.Sprintf("面板用户：%s\n默认模型：%s\n附加提示词：%s", user.Username, model, p))
 		return
 	case "/models":
 		var b strings.Builder
@@ -364,32 +456,32 @@ func (a *App) tgHandle(u tgUpdate) {
 		if b.Len() == 0 {
 			b.WriteString("没有可用的对话模型")
 		}
-		a.tgSend(chat, b.String())
+		reply(b.String())
 		return
 	case "/model":
 		if arg == "" || strings.EqualFold(arg, "auto") {
 			arg = ""
 		} else if !modelAllowed(user.AllowedModels, arg) {
-			a.tgSend(chat, "你没有使用这个模型的权限。")
+			reply("你没有使用这个模型的权限。")
 			return
 		}
 		a.db.Exec(`UPDATE telegram_links SET model=? WHERE id=?`, arg, link.ID)
 		if arg == "" {
 			arg = "auto（自动选择）"
 		}
-		a.tgSend(chat, "默认模型已设为 "+arg)
+		reply("默认模型已设为 " + arg)
 		return
 	case "/prompt":
 		a.db.Exec(`UPDATE telegram_links SET prompt=? WHERE id=?`, arg, link.ID)
 		if arg == "" {
-			a.tgSend(chat, "已清空附加提示词。")
+			reply("已清空附加提示词。")
 		} else {
-			a.tgSend(chat, "已设置附加提示词。")
+			reply("已设置附加提示词。")
 		}
 		return
 	case "/status":
 		if user.Role != "admin" {
-			a.tgSend(chat, "只有管理员可以查看。")
+			reply("只有管理员可以查看。")
 			return
 		}
 		devs, _ := a.devices.list()
@@ -410,14 +502,25 @@ func (a *App) tgHandle(u tgUpdate) {
 		var open int
 		a.db.QueryRow(`SELECT COUNT(*) FROM security_events WHERE acked=0`).Scan(&open)
 		fmt.Fprintf(&b, "未处理的安全事件：%d", open)
-		a.tgSend(chat, b.String())
+		reply(b.String())
 		return
 	}
 	if strings.HasPrefix(cmd, "/") {
-		a.tgSend(chat, "未知命令。\n"+tgHelp)
+		reply("未知命令。\n" + tgHelp)
 		return
 	}
-	a.tgChat(link, user, text)
+	if text == "" {
+		reply("请在 @" + a.tgSettings().BotName + " 后面写上问题。")
+		return
+	}
+	sender := ""
+	if isGroup {
+		sender = strings.TrimSpace(m.From.FirstName + " " + m.From.LastName)
+		if sender == "" {
+			sender = m.From.Username
+		}
+	}
+	a.tgChat(link, user, text, m.MessageID, sender)
 }
 
 func entryCanChat(e *ModelEntry) bool {
@@ -433,23 +536,37 @@ func entryCanChat(e *ModelEntry) bool {
 }
 
 // tgChat answers one message with the user's chosen model, keeping a short per-chat history.
-func (a *App) tgChat(link *tgLink, user *User, text string) {
+func (a *App) tgChat(link *tgLink, user *User, text string, msgID int64, sender string) {
 	chat := link.ChatID
+	group := link.isGroup()
+	send := func(s string) {
+		if group {
+			a.tgSendReply(chat, msgID, s)
+		} else {
+			a.tgSend(chat, s)
+		}
+	}
 	model := link.Model
 	key := &APIKey{UserGroupOrder: a.userGroups(user), UserModelOrder: a.userModelOrder(user), UserAllowedModels: user.AllowedModels}
 	if model == "" {
 		model = a.pickAutoModel(key, true)
 	}
 	if model == "" {
-		a.tgSend(chat, "没有可用的对话模型。")
+		send("没有可用的对话模型。")
 		return
 	}
 	tg.mu.Lock()
 	hist := append([]map[string]any{}, tg.history[chat]...)
 	tg.mu.Unlock()
+	if sender != "" {
+		text = sender + "：" + text
+	}
 	hist = append(hist, map[string]any{"role": "user", "content": text})
 	msgs := append([]map[string]any{}, hist...)
-	if c := a.userContext(user); c != "" {
+	if group {
+		// never bring the owner's private profile / memories into a group
+		msgs = appendSystemPrompt(msgs, "这是一个 Telegram 群聊，每条用户消息前面是发言人的名字。回答要简洁，直接回应提问的人。")
+	} else if c := a.userContext(user); c != "" {
 		msgs = appendSystemPrompt(msgs, c)
 	}
 	if strings.TrimSpace(user.SystemPrompt) != "" {
@@ -460,7 +577,7 @@ func (a *App) tgChat(link *tgLink, user *User, text string) {
 	}
 	devs, _ := a.route(model, key.UserGroupOrder)
 	if len(devs) == 0 {
-		a.tgSend(chat, "没有在线设备上有模型 "+model)
+		send("没有在线设备上有模型 " + model)
 		return
 	}
 	// "typing…" until the answer arrives
@@ -483,11 +600,13 @@ func (a *App) tgChat(link *tgLink, user *User, text string) {
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
-		EvalCount    int64 `json:"eval_count"`
-		EvalDuration int64 `json:"eval_duration"`
+		EvalCount       int64 `json:"eval_count"`
+		EvalDuration    int64 `json:"eval_duration"`
+		PromptEvalCount int64 `json:"prompt_eval_count"`
 	}
 	var lastErr error
 	var used *Device
+	start := time.Now()
 	for _, d := range devs {
 		c, err := a.devices.client(d.ID)
 		if err != nil {
@@ -506,9 +625,11 @@ func (a *App) tgChat(link *tgLink, user *User, text string) {
 		}
 	}
 	if used == nil {
-		a.tgSend(chat, "❌ 调用失败: "+fmt.Sprint(lastErr))
+		send("❌ 调用失败: " + fmt.Sprint(lastErr))
+		a.recordUserUsage(userUsage{user: user, source: "telegram", model: model, ip: "telegram", path: "/api/chat", status: 502, start: start, errMsg: fmt.Sprint(lastErr)})
 		return
 	}
+	a.recordUserUsage(userUsage{user: user, source: "telegram", model: model, device: used.ID, ip: "telegram", path: "/api/chat", start: start, prompt: res.PromptEvalCount, complete: res.EvalCount})
 	answer := strings.TrimSpace(res.Message.Content)
 	if answer == "" {
 		answer = "（模型没有返回内容）"
@@ -524,9 +645,7 @@ func (a *App) tgChat(link *tgLink, user *User, text string) {
 	if res.EvalDuration > 0 {
 		foot += fmt.Sprintf(" · %.1f tok/s", float64(res.EvalCount)/(float64(res.EvalDuration)/1e9))
 	}
-	a.tgSend(chat, answer+foot)
-	a.db.Exec(`INSERT INTO request_logs(ts,key_name,client_ip,entry,method,path,model,status,latency_ms,prompt_tokens,completion_tokens,error,device_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		time.Now().Unix(), "telegram:"+user.Username, "telegram", "telegram", "POST", "/api/chat", model, 200, 0, 0, res.EvalCount, "", used.ID)
+	send(answer + foot)
 }
 
 // ---------- HTTP ----------
@@ -636,21 +755,29 @@ func (a *App) hTgUpdateLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Label   string `json:"label"`
-		Prompt  string `json:"prompt"`
-		Model   string `json:"model"`
-		Alerts  bool   `json:"alerts"`
-		Enabled bool   `json:"enabled"`
+		Label    string `json:"label"`
+		Prompt   string `json:"prompt"`
+		Model    string `json:"model"`
+		Alerts   bool   `json:"alerts"`
+		Enabled  bool   `json:"enabled"`
+		Reply    string `json:"reply_mode"`
+		AllowAll *bool  `json:"allow_all"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(w, 400, "参数错误")
 		return
 	}
+	if in.Reply != "all" {
+		in.Reply = "mention"
+	}
+	if in.AllowAll == nil {
+		in.AllowAll = &l.AllowAll
+	}
 	if len(in.Prompt) > 8000 {
 		writeErr(w, 400, "提示词太长")
 		return
 	}
-	a.db.Exec(`UPDATE telegram_links SET label=?, prompt=?, model=?, alerts=?, enabled=? WHERE id=?`, strings.TrimSpace(in.Label), in.Prompt, strings.TrimSpace(in.Model), b2i(in.Alerts), b2i(in.Enabled), l.ID)
+	a.db.Exec(`UPDATE telegram_links SET label=?, prompt=?, model=?, alerts=?, enabled=?, reply_mode=?, allow_all=? WHERE id=?`, strings.TrimSpace(in.Label), in.Prompt, strings.TrimSpace(in.Model), b2i(in.Alerts && currentUser(r).isAdmin()), b2i(in.Enabled), in.Reply, b2i(*in.AllowAll), l.ID)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -692,4 +819,12 @@ func (a *App) tgRoutes(api func(string, string, func(http.ResponseWriter, *http.
 	api("POST /panel/api/telegram/links/{id}/test", "user", a.hTgTest)
 	api("GET /panel/api/guard", "admin", a.hGuardGet)
 	api("PUT /panel/api/guard", "admin", a.hGuardSave)
+}
+
+// tgIsOwnerAccount: the Telegram user is one of the panel user's own bound private chats
+// (a private chat's id equals the Telegram user id).
+func (a *App) tgIsOwnerAccount(userID, tgUserID int64) bool {
+	var n int
+	a.db.QueryRow(`SELECT COUNT(*) FROM telegram_links WHERE user_id=? AND chat_id=? AND chat_type='private'`, userID, tgUserID).Scan(&n)
+	return n > 0
 }

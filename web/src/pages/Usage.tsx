@@ -76,7 +76,9 @@ export default function Usage({ me }: { me: Me }) {
             <div className="legend small"><span className="dot in" /> 输入 <span className="dot out" /> 输出</div>
           </div>
           <div className="grid2">
-            <Table title="按密钥" rows={u.data?.by_key || []} />
+            <Table title="按来源" rows={u.data?.by_source || []} />
+            {isAdmin && <Table title="按用户（API + 网页对话 + Telegram）" rows={u.data?.by_user || []} />}
+            <Table title="按密钥 / 网页对话 / Telegram" rows={u.data?.by_key || []} />
             <Table title="按模型" rows={u.data?.by_model || []} />
           </div>
         </>
@@ -91,7 +93,7 @@ export default function Usage({ me }: { me: Me }) {
               <tbody>{(logs.data || []).map(l => (
                 <tr key={l.id}>
                   <td className="small">{fmtTime(l.ts)}</td><td className="small">{l.key || '-'}</td><td className="small">{l.ip}</td>
-                  <td className="small">{l.entry === 'tunnel' ? '公网' : '局域网'}</td>
+                  <td className="small">{({ tunnel: '公网', lan: '局域网', web: '网页对话', telegram: 'Telegram', edge: '直连' } as any)[l.entry] || l.entry}</td>
                   <td className="small"><code>{l.method} {l.path}</code></td><td className="small">{l.model}</td>
                   <td>{l.status < 400 ? <Badge kind="ok">{l.status}</Badge> : <Badge kind="err">{l.status}</Badge>}{l.error && <div className="err-text small">{l.error}</div>}</td>
                   <td className="num small">{(l.latency_ms / 1000).toFixed(1)}s</td>
