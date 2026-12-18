@@ -226,6 +226,7 @@ func (a *App) panelHandler() http.Handler {
 	api("POST /panel/api/tunnel/quick", "admin", a.hQuickTunnel)
 	api("POST /panel/api/tunnel/panel-host", "admin", a.hTunnelPanelHost)
 	api("POST /panel/api/tunnel/test", "admin", a.hTunnelTest)
+	api("POST /panel/api/tunnel/cf-allow", "admin", a.hTunnelCFAllow)
 	api("DELETE /panel/api/tunnel", "admin", a.hTunnelRemove)
 
 	mux.HandleFunc("/panel/api/", func(w http.ResponseWriter, r *http.Request) { writeErr(w, 404, "接口不存在") })

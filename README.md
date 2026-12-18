@@ -186,6 +186,16 @@ tar xzf ollamadeck-*-linux.tar.gz && cd ollamadeck-*/ && sudo ./install.sh
 
 > **纯 CPU 机器注意**：Cloudflare 对约 100 秒内没有任何数据返回的请求会断开（524 错误）。CPU 推理较慢，请让客户端使用流式输出（`"stream": true`），流式时第一个字一出来连接就保持活跃。
 
+### 测试返回 403 “Sorry, you have been blocked”
+
+这是 Cloudflare 自己的安全功能（Bot Fight Mode、WAF 规则、浏览器完整性检查、Under Attack 模式）把请求拦在了 Cloudflare 边缘，请求没有到达面板。API 调用方都是程序，正好是机器人防护拦截的对象，所以 API 子域名需要例外：
+
+1. 安全性 → 机器人：关闭 **Bot Fight Mode**（免费版不能按子域名例外，只能关闭）。
+2. 安全性 → WAF → 自定义规则：新建规则，条件“主机名 等于 你的 API 域名”，操作 **跳过**，勾选所有剩余自定义规则、速率限制、托管规则、Super Bot Fight Mode，以及浏览器完整性检查、安全级别、User Agent 阻止、区域锁定，并把它放到第一位。
+3. 关闭 “I'm Under Attack” 模式（如果开了）。
+
+用“API 自动创建”方式绑定的，可以在「外网访问」测试失败后点 **自动添加跳过规则**（Token 需要额外的 `Zone · WAF · Edit` 和 `Zone · Bot Management · Edit` 权限）。面板测试结果里会给出 Ray ID，可在 Cloudflare 后台 安全性 → 事件 里查到是哪条规则拦的。
+
 ## Cloudflare 100 秒限制
 
 经过 Cloudflare（隧道或代理）的请求，如果源站 100 秒内一个字节都没返回，Cloudflare 会断开并返回 524。在 CPU 机器上跑大模型、长文本时很容易超过。OllamaDeck 提供这几种办法，按推荐顺序：
