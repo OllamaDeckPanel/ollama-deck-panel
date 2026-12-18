@@ -412,6 +412,16 @@ func (a *App) hSaveBenchSettings(w http.ResponseWriter, r *http.Request) {
 	if in.MaxTokens <= 0 || in.MaxTokens > 4096 {
 		in.MaxTokens = 256
 	}
+	if in.TimeoutSec < 30 || in.TimeoutSec > 3600 {
+		in.TimeoutSec = 600
+	}
+	var ms []string
+	for _, m := range in.Models {
+		if m = strings.TrimSpace(m); m != "" {
+			ms = append(ms, m)
+		}
+	}
+	in.Models = ms
 	a.setSettingJSON("bench", in)
 	a.audit(currentUser(r), panelIP(r), "bench_settings", "", nil)
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -419,17 +429,21 @@ func (a *App) hSaveBenchSettings(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) hRunBench(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Model  string `json:"model"`
-		Device int64  `json:"device"`
+		Model  string   `json:"model"`
+		Models []string `json:"models"`
+		Device int64    `json:"device"`
 	}
 	readJSON(r, &in)
-	t, err := a.startBench(in.Model, in.Device)
+	if in.Model != "" {
+		in.Models = append(in.Models, in.Model)
+	}
+	t, err := a.startBench(in.Models, in.Device)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	a.setSetting("bench_last_run", strconv.FormatInt(time.Now().Unix(), 10))
-	a.audit(currentUser(r), panelIP(r), "bench_run", in.Model, nil)
+	a.audit(currentUser(r), panelIP(r), "bench_run", strings.Join(in.Models, ","), nil)
 	writeJSON(w, 202, t)
 }
 

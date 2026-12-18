@@ -60,6 +60,7 @@ type edgeCF struct {
 type edgeState struct {
 	mu       sync.Mutex
 	pushed   map[int64]string // device -> snapshot hash last pushed
+	binOK    map[int64]string // device -> arch, binary verified this run
 	pushedAt map[int64]time.Time
 }
 
@@ -157,7 +158,7 @@ func (a *App) edgeSnapshot(d *Device) (*edgeSnapshot, string, error) {
 	s := &edgeSnapshot{Version: Version, Tables: map[string][]map[string]any{
 		"users": keepUsers, "api_keys": keepKeys, "ip_rules": keepRules, "model_meta": meta,
 	}, Settings: map[string]string{}}
-	for _, k := range []string{"allow_key_without_ip", "tunnel_max_inflight", "cf_heartbeat"} {
+	for _, k := range []string{"allow_key_without_ip", "tunnel_max_inflight", "cf_heartbeat", "async_timeout_min"} {
 		s.Settings[k] = a.getSetting(k)
 	}
 	s.Tunnel.Mode = d.EdgeMode
@@ -394,39 +395,9 @@ func (a *App) edgeDeploy(ctx context.Context, d *Device, in EdgeInput, logf func
 	d, _ = a.devices.get(d.ID)
 
 	// 2. binary
-	var arch, have string
-	a.devices.exec(ctx, d.ID, "uname -m; "+edgeBin+" version 2>/dev/null || true", func(l string) {
-		if arch == "" {
-			arch = remoteArch(l)
-		} else if have == "" {
-			have = strings.TrimSpace(l)
-		}
-	})
-	if arch == "" {
-		return errors.New("无法识别远程机的 CPU 架构（只支持 x86_64 / arm64）")
-	}
-	if have != Version {
-		self, _ := os.Executable()
-		if arch == runtime.GOARCH && runtime.GOOS == "linux" && self != "" {
-			logf(">>> 上传 OllamaDeck " + Version + " 到远程机")
-			f, err := os.Open(self)
-			if err != nil {
-				return err
-			}
-			err = a.devices.upload(ctx, d.ID, edgeBin, f)
-			f.Close()
-			if err != nil {
-				return fmt.Errorf("上传失败: %w", err)
-			}
-		} else {
-			logf(">>> 从 GitHub Release 下载 OllamaDeck " + Version + " (" + arch + ")")
-			url := releaseBase + "/download/v" + Version + "/ollamadeck-linux-" + arch
-			if err := a.devices.exec(ctx, d.ID, "set -e; mkdir -p "+filepath.Dir(edgeBin)+"; curl -fL --retry 3 -o "+edgeBin+".new "+url+"; chmod 755 "+edgeBin+".new; mv -f "+edgeBin+".new "+edgeBin, logf); err != nil {
-				return fmt.Errorf("下载失败（这个版本的 Release 是否已发布？）: %w", err)
-			}
-		}
-	} else {
-		logf(">>> 远程机已是 " + Version)
+	arch, err := a.ensureRemoteBin(ctx, d, logf)
+	if err != nil {
+		return err
 	}
 
 	// 3. cloudflared + env + service
@@ -855,4 +826,54 @@ func (a *App) edgeWatch(ctx context.Context) {
 		case <-time.After(3 * time.Second):
 		}
 	}
+}
+
+// ensureRemoteBin makes sure the device has this exact version of the binary at edgeBin
+// (used by direct entries and by the file / process / security pages). Returns the arch.
+func (a *App) ensureRemoteBin(ctx context.Context, d *Device, logf func(string)) (string, error) {
+	a.edge.mu.Lock()
+	if v, ok := a.edge.binOK[d.ID]; ok {
+		a.edge.mu.Unlock()
+		return v, nil
+	}
+	a.edge.mu.Unlock()
+	var arch, have string
+	a.devices.exec(ctx, d.ID, "uname -m; "+edgeBin+" version 2>/dev/null || true", func(l string) {
+		if arch == "" {
+			arch = remoteArch(l)
+		} else if have == "" {
+			have = strings.TrimSpace(l)
+		}
+	})
+	if arch == "" {
+		return "", errors.New("无法识别远程机的 CPU 架构（只支持 x86_64 / arm64）")
+	}
+	if have != Version {
+		self, _ := os.Executable()
+		if arch == runtime.GOARCH && runtime.GOOS == "linux" && self != "" {
+			logf(">>> 上传 OllamaDeck " + Version + " 到远程机")
+			f, err := os.Open(self)
+			if err != nil {
+				return "", err
+			}
+			err = a.devices.upload(ctx, d.ID, edgeBin, f)
+			f.Close()
+			if err != nil {
+				return "", fmt.Errorf("上传失败: %w", err)
+			}
+		} else {
+			logf(">>> 从 GitHub Release 下载 OllamaDeck " + Version + " (" + arch + ")")
+			url := releaseBase + "/download/v" + Version + "/ollamadeck-linux-" + arch
+			if err := a.devices.exec(ctx, d.ID, "set -e; mkdir -p "+filepath.Dir(edgeBin)+"; curl -fL --retry 3 -o "+edgeBin+".new "+url+"; chmod 755 "+edgeBin+".new; mv -f "+edgeBin+".new "+edgeBin, logf); err != nil {
+				return "", fmt.Errorf("下载失败（这个版本的 Release 是否已发布？）: %w", err)
+			}
+		}
+	} else {
+		logf(">>> 远程机已是 " + Version)
+	}
+
+	a.edge.mu.Lock()
+	a.edge.binOK[d.ID] = arch
+	a.edge.mu.Unlock()
+	return arch, nil
 }

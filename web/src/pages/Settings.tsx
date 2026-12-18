@@ -26,12 +26,16 @@ export default function Settings() {
           <input type="number" min={0} value={s.tunnel_max_inflight ?? 0} onChange={e => setS({ ...s, tunnel_max_inflight: Number(e.target.value) })} />
         </Field>
         <label className="small"><input type="checkbox" checked={s.cf_heartbeat !== false} onChange={e => setS({ ...s, cf_heartbeat: e.target.checked })} /> Cloudflare 超时保护：非流式请求 25 秒还没结果时先返回 200 并定时发送空白心跳，避免 100 秒无响应被 Cloudflare 断开（524）。代价是之后出错时 HTTP 状态码仍为 200，错误信息在返回的 JSON 里</label>
+        <Field label="异步任务最长运行时间（分钟）" hint="POST /async/… 提交的任务超过这个时间会被取消。异步接口不受 Cloudflare 100 秒限制，见「API 密钥 → 接入说明」">
+          <input type="number" min={1} max={1440} value={s.async_timeout_min ?? 30} onChange={e => setS({ ...s, async_timeout_min: Number(e.target.value) })} />
+        </Field>
         <Field label="请求日志保留天数" hint="Token 用量统计按天汇总，不受此影响">
           <input type="number" min={1} value={s.log_retention_days} onChange={e => setS({ ...s, log_retention_days: Number(e.target.value) })} />
         </Field>
         <ErrorBox error={err} />
         <button className="primary" onClick={async () => { setErr(''); try { await put('/settings', s); toast('已保存') } catch (e: any) { setErr(e.message) } }}>保存</button>
       </div>
+      <TelegramBot />
       <div className="card">
         <h3>监听地址</h3>
         <p className="muted small">在服务器的 <code>/etc/ollamadeck/ollamadeck.env</code> 中修改，然后 <code>sudo systemctl restart ollamadeck</code>。</p>
@@ -52,6 +56,37 @@ sudo ollamadeck reset-totp 用户名               # 手机丢失时解除谷歌
 sudo systemctl status ollamadeck              # 查看面板状态
 sudo journalctl -u ollamadeck -f              # 查看面板日志`}</pre>
       </div>
+    </div>
+  )
+}
+
+function TelegramBot() {
+  const toast = useToast()
+  const d = useLoad(() => get('/telegram/settings'), [], 15000)
+  const [token, setToken] = useState('')
+  const [busy, setBusy] = useState(false)
+  if (!d.data) return <div className="card"><h3>Telegram 机器人</h3><ErrorBox error={d.error} /></div>
+  const s = d.data.settings
+  const save = async (enabled: boolean, tk?: string) => {
+    setBusy(true)
+    try {
+      const r = await put('/telegram/settings', tk !== undefined ? { enabled, token: tk } : { enabled })
+      toast(r.bot_name ? '已保存，机器人 @' + r.bot_name : '已保存'); setToken(''); d.reload()
+    } catch (e: any) { toast(e.message, 'err') } finally { setBusy(false) }
+  }
+  return (
+    <div className="card">
+      <h3>Telegram 机器人</h3>
+      <p className="muted small">一个机器人同时用于：① 管理员接收安全/离线预警，② 用户在 Telegram 里直接和模型对话。在 Telegram 里找 <b>@BotFather</b> 发送 <code>/newbot</code> 创建机器人，把它给的 Token 填到这里。用户在「Telegram」页面生成绑定码完成绑定。服务器访问不了 api.telegram.org 时，会使用上面的 HTTP 代理。</p>
+      <div className="small">状态：{s.has_token ? <>机器人 <b>@{s.bot_name}</b>，{s.enabled ? (d.data.running ? '运行中' : '启动中…') : '已停用'}</> : '未配置'}{d.data.error && <span className="err-text"> · {d.data.error}</span>}</div>
+      <div className="row gap-s" style={{ marginTop: 8 }}>
+        <input type="password" style={{ flex: 1 }} placeholder={s.has_token ? '已保存（填写新 Token 可替换）' : '123456789:AA…'} value={token} onChange={e => setToken(e.target.value)} />
+        <button className="primary" disabled={busy || !token.trim()} onClick={() => save(true, token.trim())}>保存 Token 并启用</button>
+      </div>
+      {s.has_token && <div className="row gap-s" style={{ marginTop: 8 }}>
+        <label className="small"><input type="checkbox" checked={s.enabled} disabled={busy} onChange={e => save(e.target.checked)} /> 启用机器人</label>
+        <button className="ghost small danger" disabled={busy} onClick={() => confirm('删除机器人 Token？已绑定的账号会保留，但收不到消息。') && save(false, '')}>删除 Token</button>
+      </div>}
     </div>
   )
 }

@@ -260,6 +260,23 @@ function Endpoints({ data }: { data: any }) {
         </div>
       ))}
       <p className="muted small">同一个密钥在所有入口都能用（受你的设备组限制）。经 Cloudflare 的请求：100 秒内无返回会被断开（网关已自动发送心跳）、单个请求体最大 100 MB。</p>
+      <details>
+        <summary className="small">长任务（CPU 上的大模型、长文本）：用异步接口，不受 Cloudflare 100 秒限制</summary>
+        <p className="small">在任意推理/向量接口前面加 <code>/async</code>，立即返回任务 ID，再用同一个密钥取结果（<code>wait</code> 最多等 90 秒，没完成就再请求一次）。结果保留 1 小时。</p>
+        <pre className="log">{`BASE=${list[0]?.url || 'https://你的域名'}
+# 1. 提交（立即返回 202）
+curl -s $BASE/async/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen2.5:7b","messages":[{"role":"user","content":"写一篇 2000 字的文章"}]}'
+# => {"id":"job_xxx","status":"queued","poll_url":"/async/jobs/job_xxx"}
+
+# 2. 取结果（status: queued / running / done / error / canceled）
+curl -s "$BASE/async/jobs/job_xxx?wait=60" -H "Authorization: Bearer $KEY"
+
+# 取消：curl -X DELETE $BASE/async/jobs/job_xxx -H "Authorization: Bearer $KEY"
+# 我的任务列表：curl $BASE/async/jobs -H "Authorization: Bearer $KEY"`}</pre>
+        <p className="muted small">其它办法：用流式输出（stream: true，边生成边返回，不会超时）；或走「直连入口」/ 局域网地址，不经过 Cloudflare。</p>
+      </details>
     </div>
   )
 }

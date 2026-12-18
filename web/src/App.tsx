@@ -14,6 +14,10 @@ import Playground from './pages/Playground'
 import Monitor from './pages/Monitor'
 import Devices from './pages/Devices'
 import Rank from './pages/Rank'
+import Files from './pages/Files'
+import Procs from './pages/Procs'
+import Security from './pages/Security'
+import Telegram from './pages/Telegram'
 
 export type Me = { id: number; username: string; role: 'admin' | 'user'; system_prompt?: string; allowed_models?: string[]; totp_enabled?: boolean }
 
@@ -21,9 +25,13 @@ const NAV: { id: string; label: string; admin?: boolean; icon: string }[] = [
   { id: 'overview', label: '概览', icon: '◎' },
   { id: 'monitor', label: '资源监控', admin: true, icon: '▦' },
   { id: 'devices', label: '设备', admin: true, icon: '▣' },
+  { id: 'procs', label: '进程与网络', admin: true, icon: '≋' },
+  { id: 'files', label: '文件管理', admin: true, icon: '▭' },
+  { id: 'security', label: '安全中心', admin: true, icon: '⛉' },
   { id: 'models', label: '模型', icon: '◆' },
   { id: 'rank', label: '模型排行', icon: '↯' },
   { id: 'chat', label: '对话', icon: '✎' },
+  { id: 'telegram', label: 'Telegram', icon: '✈' },
   { id: 'keys', label: 'API 密钥', icon: '⚿' },
   { id: 'access', label: 'IP 访问控制', admin: true, icon: '⛨' },
   { id: 'tunnel', label: '外网访问', admin: true, icon: '☁' },
@@ -84,6 +92,10 @@ export default function App() {
     models: <Models me={me} />,
     chat: <Playground me={me} />,
     devices: <Devices />,
+    procs: <Procs />,
+    files: <Files />,
+    security: <Security />,
+    telegram: <Telegram me={me} />,
     rank: <Rank me={me} />,
     monitor: <Monitor />,
     keys: <Keys me={me} />,

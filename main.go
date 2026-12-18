@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-var Version = "0.4.0"
+var Version = "0.5.0"
 
 type Config struct {
 	PanelAddr   string // panel web UI + management API
@@ -245,6 +245,8 @@ func serve(cfg *Config) {
 		go app.benchLoop(ctx)
 		go app.edgeLoop(ctx)
 		go app.vastLoop(ctx)
+		go app.guardLoop(ctx)
+		app.tgRestart()
 	}
 	if cfg.ManageOllama {
 		app.ollamaProc.startIfInstalled()

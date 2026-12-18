@@ -396,6 +396,8 @@ func runHelper(args []string) int {
 		} else {
 			err = helperImportModels(args[1])
 		}
+	case "sysop":
+		err = runSysop(args[1:])
 	case "ollama-logs":
 		err = run("journalctl", "-u", "ollama", "-n", "300", "--no-pager", "-o", "short-iso")
 	default:

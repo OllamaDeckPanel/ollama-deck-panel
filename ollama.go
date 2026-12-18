@@ -283,7 +283,8 @@ func (tm *TaskManager) cancel(id string) bool {
 func (a *App) startPull(c *OllamaClient, dev *Device, name string) *Task {
 	return a.tasks.start("pull", "拉取模型 "+name+" → "+dev.Name, func(ctx context.Context, t *Task) error {
 		lastStatus := ""
-		return c.stream(ctx, "/api/pull", map[string]any{"model": name, "stream": true}, func(m map[string]any) error {
+		a.tasks.update(t, func(t *Task) { t.Log = append(t.Log, "名称："+name) })
+		return explainPullError(name, c.stream(ctx, "/api/pull", map[string]any{"model": name, "stream": true}, func(m map[string]any) error {
 			status, _ := m["status"].(string)
 			total, _ := m["total"].(float64)
 			completed, _ := m["completed"].(float64)
@@ -299,7 +300,7 @@ func (a *App) startPull(c *OllamaClient, dev *Device, name string) *Task {
 			})
 			lastStatus = status
 			return nil
-		})
+		}))
 	})
 }
 
