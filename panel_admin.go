@@ -708,8 +708,7 @@ func (a *App) hTunnelRestart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) hTunnelTest(w http.ResponseWriter, r *http.Request) {
-	ok, msg := a.tunnel.test(r.Context())
-	writeJSON(w, 200, map[string]any{"ok": ok, "message": msg})
+	writeJSON(w, 200, a.tunnel.test(r.Context()))
 }
 
 func (a *App) hTunnelRemove(w http.ResponseWriter, r *http.Request) {

@@ -6,6 +6,8 @@ export default function Tunnel() {
   const toast = useToast()
   const st = useLoad(() => get('/tunnel'), [], 5000)
   const [mode, setMode] = useState<'api' | 'manual'>('api')
+  const [test, setTest] = useState<any>(null)
+  const [fix, setFix] = useState<string[] | null>(null)
   if (!st.data) return <div><h1>外网访问</h1><ErrorBox error={st.error} /></div>
   const s = st.data
   return (
@@ -33,13 +35,21 @@ export default function Tunnel() {
           </tbody></table>
           {s.error && <div className="alert err">{s.error}</div>}
           <div className="row gap-s">
-            <button onClick={async () => { const r = await post('/tunnel/test'); toast(r.message, r.ok ? 'ok' : 'err') }}>测试公网连通</button>
+            <button onClick={async () => { const r = await post('/tunnel/test'); setTest(r); toast(r.ok ? r.message : '公网测试失败，见下方说明', r.ok ? 'ok' : 'err') }}>测试公网连通</button>
             <button className="ghost" onClick={async () => { await post('/tunnel/restart'); toast('已重启 cloudflared'); st.reload() }}>重启 cloudflared</button>
             <button className="ghost danger" onClick={async () => {
               if (!confirm(s.config.mode === 'api' ? '解除绑定会停止 cloudflared，并删除 Cloudflare 上的隧道和 DNS 记录。继续？' : '解除绑定会停止 cloudflared。继续？')) return
               const r = await del('/tunnel'); r.warnings?.forEach((w: string) => toast(w, 'err')); toast('已解除绑定'); st.reload()
             }}>解除绑定</button>
           </div>
+          {test && !test.ok && <div className="alert err small" style={{ marginTop: 8 }}>
+            <div>{test.message}</div>
+            {test.cf_blocked && test.can_auto && <button className="small primary" style={{ marginTop: 8 }} onClick={async () => {
+              try { const r = await post('/tunnel/cf-allow'); setFix(r.steps) } catch (e: any) { setFix([e.message]) }
+            }}>自动添加跳过规则</button>}
+            {fix && <ul>{fix.map((x, i) => <li key={i}>{x}</li>)}</ul>}
+            {fix && <div className="muted">规则生效通常不到 1 分钟，然后再点「测试公网连通」。</div>}
+          </div>}
           {s.config.mode === 'manual' && <p className="muted small">手动模式下，请在 Cloudflare 后台把隧道的 Public Hostname 指向 <code>http://{s.gateway_addr}</code>；如果也想用域名打开面板，再加一条 Public Hostname 指向 <code>http://{s.panel_addr}</code>。</p>}
           {s.config.mode === 'api' && <PanelHost s={s} reload={st.reload} />}
           <h4>cloudflared 日志</h4>
@@ -156,7 +166,7 @@ function ApiWizard({ onDone }: { onDone: () => void }) {
       <h3>第 1 步：创建 Cloudflare API Token</h3>
       <ol className="small">
         <li>打开 <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noreferrer">dash.cloudflare.com/profile/api-tokens</a> → Create Token → Create Custom Token</li>
-        <li>权限添加两条：<code>Account · Cloudflare Tunnel · Edit</code> 和 <code>Zone · DNS · Edit</code>（可选再加 <code>Account · Account Settings · Read</code>）</li>
+        <li>权限添加两条：<code>Account · Cloudflare Tunnel · Edit</code> 和 <code>Zone · DNS · Edit</code>（可选再加 <code>Account · Account Settings · Read</code>；建议再加 <code>Zone · WAF · Edit</code> 和 <code>Zone · Bot Management · Edit</code>，这样 API 被 Cloudflare 安全功能拦截时面板可以自动添加跳过规则）</li>
         <li>Zone Resources 选 “Specific zone” 并选中你要用的域名（更安全）</li>
       </ol>
       <Field label="API Token"><input type="password" value={token} onChange={e => setToken(e.target.value)} placeholder="粘贴 Token" /></Field>

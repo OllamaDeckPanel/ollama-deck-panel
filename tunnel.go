@@ -216,7 +216,7 @@ func (tm *TunnelManager) status(ctx context.Context) TunnelStatus {
 
 // ---------- Cloudflare API ----------
 
-const cfBase = "https://api.cloudflare.com/client/v4"
+var cfBase = "https://api.cloudflare.com/client/v4"
 
 func cfAPI(ctx context.Context, token, method, path string, body any, out any) error {
 	var rd io.Reader
@@ -458,25 +458,49 @@ func (tm *TunnelManager) remove(ctx context.Context) []string {
 	return warns
 }
 
+// TunnelTest is the result of requesting the public hostname without a key.
+type TunnelTest struct {
+	OK        bool   `json:"ok"`
+	Message   string `json:"message"`
+	CFBlocked string `json:"cf_blocked,omitempty"` // blocked | challenge | bic
+	Ray       string `json:"ray,omitempty"`
+	CanAuto   bool   `json:"can_auto,omitempty"`
+}
+
 // test requests the public hostname without a key; our gateway must answer 401 with source=ollamadeck.
-func (tm *TunnelManager) test(ctx context.Context) (bool, string) {
+func (tm *TunnelManager) test(ctx context.Context) TunnelTest {
 	c, ok := tm.config()
 	if !ok || c.Hostname == "" {
-		return false, "没有配置域名"
+		return TunnelTest{Message: "没有配置域名"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+c.Hostname+"/v1/models", nil)
+	req.Header.Set("User-Agent", "OllamaDeck/"+Version+" (tunnel self-test)")
+	req.Header.Set("Accept", "application/json")
 	resp, err := shortHTTP.Do(req)
 	if err != nil {
-		return false, "请求失败: " + err.Error()
+		return TunnelTest{Message: "请求失败: " + err.Error()}
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode == 401 && bytes.Contains(b, []byte("ollamadeck")) {
-		return true, "公网地址可达，网关正常要求 API Key（未带 Key 返回 401）"
+		return TunnelTest{OK: true, Message: "公网地址可达，网关正常要求 API Key（未带 Key 返回 401）"}
 	}
-	return false, fmt.Sprintf("返回 %d：%s（DNS 刚创建时可能需要等 1–2 分钟）", resp.StatusCode, strings.TrimSpace(string(b)))
+	if kind, ray := cfBlock(resp, b); kind != "" {
+		canAuto := c.Mode == "api" && c.APITokenEnc != ""
+		return TunnelTest{Message: cfBlockAdvice(c.Hostname, kind, ray, canAuto), CFBlocked: kind, Ray: ray, CanAuto: canAuto}
+	}
+	hint := ""
+	switch {
+	case resp.StatusCode == 530 || bytes.Contains(b, []byte("1033")):
+		hint = "（Cloudflare 连不上隧道：cloudflared 没在运行或隧道 Token 不对，看下面的 cloudflared 日志）"
+	case resp.StatusCode == 502 || resp.StatusCode == 504:
+		hint = "（隧道通了，但 cloudflared 连不上网关，检查隧道的转发地址是不是 " + tm.app.cfg.TunnelAddr + "）"
+	case resp.StatusCode == 404 || resp.StatusCode == 522 || resp.StatusCode == 523:
+		hint = "（DNS 刚创建时可能需要等 1–2 分钟）"
+	}
+	return TunnelTest{Message: fmt.Sprintf("返回 %d：%s%s", resp.StatusCode, shortBody(b), hint)}
 }
 
 // setPanelHostname adds (sub != "") or removes (sub == "") the panel hostname on an
