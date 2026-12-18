@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-var Version = "0.5.0"
+var Version = "0.5.1"
 
 type Config struct {
 	PanelAddr   string // panel web UI + management API
