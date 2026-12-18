@@ -17,13 +17,45 @@ import (
 )
 
 type OllamaClient struct {
-	base string
+	base  string
+	tr    http.RoundTripper // nil = default transport; SSH tunnel for remote devices
+	label string
+}
+
+func (c *OllamaClient) short() *http.Client {
+	if c.tr == nil {
+		return shortHTTP
+	}
+	return &http.Client{Timeout: 60 * time.Second, Transport: c.tr}
+}
+
+func (c *OllamaClient) long() *http.Client {
+	if c.tr == nil {
+		return longHTTP
+	}
+	return &http.Client{Transport: c.tr}
+}
+
+func (c *OllamaClient) name() string {
+	if c.label != "" {
+		return c.label
+	}
+	return c.base
 }
 
 var shortHTTP = &http.Client{Timeout: 30 * time.Second}
 var longHTTP = &http.Client{} // streaming; cancelled via context
 
 func (c *OllamaClient) do(ctx context.Context, method, path string, body any, out any) error {
+	return c.doWith(c.short(), ctx, method, path, body, out)
+}
+
+// doLong is do without the 60 s timeout (non-streamed generation can take minutes on CPU).
+func (c *OllamaClient) doLong(ctx context.Context, method, path string, body any, out any) error {
+	return c.doWith(c.long(), ctx, method, path, body, out)
+}
+
+func (c *OllamaClient) doWith(hc *http.Client, ctx context.Context, method, path string, body any, out any) error {
 	var rd io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -34,9 +66,9 @@ func (c *OllamaClient) do(ctx context.Context, method, path string, body any, ou
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := shortHTTP.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
-		return fmt.Errorf("无法连接 Ollama（%s）: %w", c.base, err)
+		return fmt.Errorf("无法连接 Ollama（%s）: %w", c.name(), err)
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(resp.Body)
@@ -75,9 +107,9 @@ func (c *OllamaClient) stream(ctx context.Context, path string, body any, fn fun
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := longHTTP.Do(req)
+	resp, err := c.long().Do(req)
 	if err != nil {
-		return fmt.Errorf("无法连接 Ollama: %w", err)
+		return fmt.Errorf("无法连接 Ollama（%s）: %w", c.name(), err)
 	}
 	defer resp.Body.Close()
 	sc := bufio.NewScanner(resp.Body)
@@ -248,10 +280,10 @@ func (tm *TaskManager) cancel(id string) bool {
 	return false
 }
 
-func (a *App) startPull(name string) *Task {
-	return a.tasks.start("pull", "拉取模型 "+name, func(ctx context.Context, t *Task) error {
+func (a *App) startPull(c *OllamaClient, dev *Device, name string) *Task {
+	return a.tasks.start("pull", "拉取模型 "+name+" → "+dev.Name, func(ctx context.Context, t *Task) error {
 		lastStatus := ""
-		return a.ollama.stream(ctx, "/api/pull", map[string]any{"model": name, "stream": true}, func(m map[string]any) error {
+		return c.stream(ctx, "/api/pull", map[string]any{"model": name, "stream": true}, func(m map[string]any) error {
 			status, _ := m["status"].(string)
 			total, _ := m["total"].(float64)
 			completed, _ := m["completed"].(float64)
@@ -378,11 +410,11 @@ func parseModelfile(src string) (map[string]any, error) {
 	return out, nil
 }
 
-func (a *App) startCreate(name string, req map[string]any) *Task {
+func (a *App) startCreate(c *OllamaClient, dev *Device, name string, req map[string]any) *Task {
 	req["model"] = name
 	req["stream"] = true
-	return a.tasks.start("create", "创建模型 "+name, func(ctx context.Context, t *Task) error {
-		return a.ollama.stream(ctx, "/api/create", req, func(m map[string]any) error {
+	return a.tasks.start("create", "创建模型 "+name+" → "+dev.Name, func(ctx context.Context, t *Task) error {
+		return c.stream(ctx, "/api/create", req, func(m map[string]any) error {
 			status, _ := m["status"].(string)
 			a.tasks.update(t, func(t *Task) {
 				t.Message = status

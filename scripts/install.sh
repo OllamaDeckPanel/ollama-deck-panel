@@ -25,6 +25,9 @@ UNINSTALL=0
 PURGE=0
 QUICK=1
 FORCE_CONTAINER=0
+MANAGER=0
+DB_MODE=auto   # auto: PostgreSQL on systemd hosts, SQLite in containers
+DB_URL=""
 
 BIN=/usr/local/bin/ollamadeck
 DATA=/var/lib/ollamadeck
@@ -56,7 +59,10 @@ while [ $# -gt 0 ]; do
     --purge) PURGE=1; shift ;;
     --no-quick-tunnel) QUICK=0; shift ;;
     --container) FORCE_CONTAINER=1; shift ;;
-    -h|--help) echo "用法: install.sh [--port N] [--bind ADDR] [--lan-port N|--no-lan] [--skip-ollama] [--skip-cloudflared] [--proxy URL] [--version vX.Y.Z] [--no-quick-tunnel] [--container] [--uninstall [--purge]]"; exit 0 ;;
+    --manager) MANAGER=1; SKIP_OLLAMA=1; shift ;;
+    --sqlite) DB_MODE=sqlite; shift ;;
+    --postgres) DB_MODE=postgres; DB_URL="$2"; shift 2 ;;
+    -h|--help) echo "用法: install.sh [--manager] [--sqlite | --postgres URL] [--port N] [--bind ADDR] [--lan-port N|--no-lan] [--skip-ollama] [--skip-cloudflared] [--proxy URL] [--version vX.Y.Z] [--no-quick-tunnel] [--container] [--uninstall [--purge]]"; exit 0 ;;
     *) die "未知参数: $1" ;;
   esac
 done
@@ -231,7 +237,55 @@ set_env() { # set_env KEY VALUE: add or replace a line in the env file
 if [ "$MODE" = container ]; then set_env OLLAMADECK_MANAGE_OLLAMA 1; else set_env OLLAMADECK_MANAGE_OLLAMA 0; fi
 # open a temporary trycloudflare.com URL for the panel on first start (can be turned off in the panel)
 if [ "$QUICK" -eq 1 ]; then set_env OLLAMADECK_QUICK_TUNNEL 1; else set_env OLLAMADECK_QUICK_TUNNEL 0; fi
+# manager-only install (separate VPS): no local Ollama, models run on remote devices
+if [ "$MANAGER" -eq 1 ]; then set_env OLLAMADECK_LOCAL_OLLAMA 0; fi
 chmod 644 "$ETC/ollamadeck.env"
+
+# ---------- database: PostgreSQL by default on systemd hosts ----------
+if [ "$DB_MODE" = auto ]; then
+  if [ "$MODE" = systemd ]; then DB_MODE=postgres; else DB_MODE=sqlite; fi
+fi
+if [ "$DB_MODE" = postgres ] && ! grep -q "^OLLAMADECK_DATABASE_URL=postgres" "$ETC/ollamadeck.env"; then
+  step "配置 PostgreSQL 数据库"
+  if [ -z "$DB_URL" ]; then
+    if ! command -v psql >/dev/null 2>&1 || ! command -v pg_lsclusters >/dev/null 2>&1; then
+      command -v apt-get >/dev/null || die "自动安装 PostgreSQL 只支持 Debian/Ubuntu。请自备数据库并用 --postgres postgres://用户:密码@主机/库 指定，或用 --sqlite"
+      DEBIAN_FRONTEND=noninteractive apt-get update -q
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -q postgresql
+    fi
+    systemctl enable --now postgresql >/dev/null 2>&1 || true
+    for _ in $(seq 1 20); do su postgres -c "psql -tAc 'select 1'" >/dev/null 2>&1 && break; sleep 0.5; done
+    su postgres -c "psql -tAc 'select 1'" >/dev/null 2>&1 || die "PostgreSQL 没有启动，查看 journalctl -u postgresql"
+    PGPW=$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 28)
+    if su postgres -c "psql -tAc \"select 1 from pg_roles where rolname='ollamadeck'\"" | grep -q 1; then
+      su postgres -c "psql -qc \"ALTER ROLE ollamadeck WITH LOGIN PASSWORD '$PGPW'\""
+    else
+      su postgres -c "psql -qc \"CREATE ROLE ollamadeck WITH LOGIN PASSWORD '$PGPW'\""
+    fi
+    su postgres -c "psql -tAc \"select 1 from pg_database where datname='ollamadeck'\"" | grep -q 1 || su postgres -c "createdb -O ollamadeck ollamadeck"
+    DB_URL="postgres://ollamadeck:$PGPW@127.0.0.1:5432/ollamadeck?sslmode=disable"
+    echo "已创建数据库 ollamadeck（只监听本机）"
+  fi
+  # existing SQLite data (upgrade from v0.3 or earlier): copy it over once
+  if [ -f "$DATA/data.db" ]; then
+    echo "发现旧的 SQLite 数据，迁移到 PostgreSQL"
+    if [ "$MODE" = systemd ]; then systemctl stop ollamadeck 2>/dev/null || true; fi
+    if OLLAMADECK_DATA="$DATA" "$BIN" migrate-to-postgres "$DB_URL"; then
+      mv "$DATA/data.db" "$DATA/data.db.migrated-$(date +%Y%m%d%H%M%S)"
+      rm -f "$DATA/data.db-wal" "$DATA/data.db-shm"
+      [ "$MODE" = systemd ] && chown -R ollamadeck:ollamadeck "$DATA"
+    else
+      c_yellow "迁移没有完成（目标库已有数据时会停止以免覆盖）。继续使用 SQLite，可以之后手动运行: sudo ollamadeck migrate-to-postgres URL"
+      DB_URL=""
+    fi
+  fi
+  if [ -n "$DB_URL" ]; then
+    set_env OLLAMADECK_DATABASE_URL "$DB_URL"
+    chmod 640 "$ETC/ollamadeck.env"
+    [ "$MODE" = systemd ] && chgrp ollamadeck "$ETC/ollamadeck.env"
+    echo "数据库: PostgreSQL（连接串保存在 $ETC/ollamadeck.env）"
+  fi
+fi
 
 if [ "$MODE" = systemd ]; then
   cat > "$SUDOERS" <<EOF

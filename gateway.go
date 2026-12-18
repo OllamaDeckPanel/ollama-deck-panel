@@ -73,6 +73,7 @@ type reqLog struct {
 	promptTok int64
 	complTok  int64
 	errMsg    string
+	device    int64
 }
 
 func (a *App) writeReqLog(l *reqLog) {
@@ -85,15 +86,15 @@ func (a *App) writeReqLog(l *reqLog) {
 		keyName = "(局域网免 Key)"
 	}
 	lat := time.Since(l.ts).Milliseconds()
-	_, err := a.db.Exec(`INSERT INTO request_logs(ts,api_key_id,key_name,client_ip,entry,method,path,model,status,latency_ms,prompt_tokens,completion_tokens,error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		l.ts.Unix(), keyID, keyName, l.ip, l.entry, l.method, l.path, l.model, l.status, lat, l.promptTok, l.complTok, l.errMsg)
+	_, err := a.db.Exec(`INSERT INTO request_logs(ts,api_key_id,key_name,client_ip,entry,method,path,model,status,latency_ms,prompt_tokens,completion_tokens,error,device_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		l.ts.Unix(), keyID, keyName, l.ip, l.entry, l.method, l.path, l.model, l.status, lat, l.promptTok, l.complTok, l.errMsg, l.device)
 	if err != nil {
 		log.Printf("request log: %v", err)
 	}
 	if l.status < 400 && (l.key != nil || keyName != "") {
 		day := l.ts.Format("2006-01-02")
 		a.db.Exec(`INSERT INTO usage_daily(date,api_key_id,model,requests,prompt_tokens,completion_tokens) VALUES(?,?,?,1,?,?)
-			ON CONFLICT(date,api_key_id,model) DO UPDATE SET requests=requests+1, prompt_tokens=prompt_tokens+excluded.prompt_tokens, completion_tokens=completion_tokens+excluded.completion_tokens`,
+			ON CONFLICT(date,api_key_id,model) DO UPDATE SET requests=usage_daily.requests+1, prompt_tokens=usage_daily.prompt_tokens+excluded.prompt_tokens, completion_tokens=usage_daily.completion_tokens+excluded.completion_tokens`,
 			day, kid, l.model, l.promptTok, l.complTok)
 	}
 	if l.key != nil {
@@ -123,7 +124,6 @@ func extractKey(r *http.Request) string {
 }
 
 func (a *App) gatewayHandler(entry string) http.Handler {
-	target, _ := url.Parse(a.cfg.OllamaURL)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		l := &reqLog{ts: time.Now(), entry: entry, method: r.Method, path: r.URL.Path}
 		ip := clientIP(r, entry)
@@ -145,6 +145,15 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 			return
 		}
 		setCORS(w)
+
+		// Cloudflare quick tunnels refuse past 200 in-flight requests; answer 429 ourselves first
+		if entry == EntryTunnel {
+			if !a.tgate.acquire(a.tunnelLimit()) {
+				fail(429, "rate_limit_exceeded", "外网入口当前并发请求过多，请稍后重试（或改用自有 Cloudflare 隧道 / 直连入口）")
+				return
+			}
+			defer a.tgate.release()
+		}
 
 		// 1. global IP rules
 		if ok, why := a.acl.checkGlobal(ip, entry); !ok {
@@ -176,6 +185,10 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 				fail(401, "invalid_api_key", "API Key 已过期")
 				return
 			}
+			if a.getSetting("allow_key_without_ip") != "1" && !a.acl.keyAllowsEntry(k.ID, entry) {
+				fail(403, "permission_denied", "此 Key 没有设置 IP 白名单，已拒绝（只接受白名单内的请求）。请在面板编辑密钥添加允许的 IP")
+				return
+			}
 			if ok, why := a.acl.checkKey(k.ID, ip, entry); !ok {
 				fail(403, "permission_denied", "此 Key "+why)
 				return
@@ -193,6 +206,8 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 		}
 		// 4. model permission (read JSON body)
 		injectedUsage := false
+		hbk := hbNone
+		var bodyBytes []byte
 		if r.Body != nil && r.Method == http.MethodPost && !strings.HasPrefix(r.URL.Path, "/api/blobs/") {
 			body, err := io.ReadAll(io.LimitReader(r.Body, maxGatewayBody+1))
 			if err != nil {
@@ -204,12 +219,27 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 				return
 			}
 			var m map[string]any
+			forceRewrite := false
 			if len(body) > 0 && json.Unmarshal(body, &m) == nil {
 				model, _ := m["model"].(string)
 				if model == "" {
 					model, _ = m["name"].(string)
 				}
+				if strings.EqualFold(model, "auto") && scope != "models:write" {
+					model = a.pickAutoModel(key, scope == "inference")
+					if model == "" {
+						fail(404, "model_not_found", "model=auto：没有可用的模型")
+						return
+					}
+					if _, has := m["model"]; has || m["name"] == nil {
+						m["model"] = model
+					} else {
+						m["name"] = model
+					}
+					forceRewrite = true
+				}
 				l.model = model
+				hbk = heartbeatKind(r.URL.Path, m)
 				if key != nil && model != "" && !modelAllowed(key.AllowedModels, model) {
 					fail(403, "permission_denied", "此 Key 不允许使用模型 "+model)
 					return
@@ -218,7 +248,7 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 					fail(403, "permission_denied", "此 Key 所属用户不允许使用模型 "+model)
 					return
 				}
-				changed := false
+				changed := forceRewrite
 				if key != nil {
 					if p := key.presetPrompt(); p != "" && applyPresetPrompt(r.URL.Path, m, p) {
 						changed = true
@@ -238,7 +268,7 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 					body, _ = json.Marshal(m)
 				}
 			}
-			r.Body = io.NopCloser(bytes.NewReader(body))
+			bodyBytes = body
 			r.ContentLength = int64(len(body))
 			r.Header.Set("Content-Length", strconv.Itoa(len(body)))
 		} else if strings.HasPrefix(r.URL.Path, "/v1/models/") && key != nil {
@@ -261,42 +291,160 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 		}
 		defer release()
 
-		// 6. proxy
-		var usage usageCounter
-		proxy := &httputil.ReverseProxy{
-			Director: func(pr *http.Request) {
-				pr.URL.Scheme = target.Scheme
-				pr.URL.Host = target.Host
-				pr.Host = target.Host
-				pr.Header.Del("Authorization")
-				pr.Header.Del("X-Api-Key")
-				pr.Header.Del("Cookie")
-				for _, h := range []string{"CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP", "Origin", "Referer"} {
-					pr.Header.Del(h)
-				}
-			},
-			FlushInterval: -1,
-			ModifyResponse: func(resp *http.Response) error {
-				resp.Header.Del("Access-Control-Allow-Origin")
-				l.status = resp.StatusCode
-				if key != nil && (len(key.AllowedModels) > 0 || len(key.UserAllowedModels) > 0) && (r.URL.Path == "/v1/models" || r.URL.Path == "/api/tags") && resp.StatusCode == 200 {
-					return filterModelList(resp, key.AllowedModels, key.UserAllowedModels)
-				}
-				resp.Body = &usageReader{rc: resp.Body, u: &usage, dropUsageOnly: injectedUsage}
-				return nil
-			},
-			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-				l.status, l.errMsg = 502, "Ollama 不可用: "+err.Error()
-				openAIError(w, 502, "upstream_error", "Ollama 服务不可用，请在面板检查 Ollama 状态")
-			},
+		var groups []int64
+		if key != nil && !a.cfg.Edge { // an edge only has its own device
+			groups = key.UserGroupOrder
 		}
-		proxy.ServeHTTP(w, r)
+		// model lists are answered by the gateway itself: the union of all devices the caller may use
+		if r.Method == http.MethodGet && (r.URL.Path == "/v1/models" || r.URL.Path == "/api/tags") {
+			a.gatewayModelList(w, r.URL.Path, key, groups)
+			l.status = 200
+			go a.writeReqLog(l)
+			return
+		}
+
+		// 6. pick devices: those that have the model, in the user's group order, fastest first
+		cands, err := a.route(l.model, groups)
+		if err != nil || len(cands) == 0 {
+			msg := "没有在线的设备"
+			if l.model != "" {
+				msg = "没有在线设备上有模型 " + l.model + "（检查模型名，或到面板「设备」页查看设备状态）"
+			}
+			if len(groups) > 0 {
+				msg += "；该密钥所属用户只使用自己选择的设备组"
+			}
+			fail(404, "model_not_found", msg)
+			return
+		}
+
+		// 7. proxy, failing over to the next device when one cannot be reached
+		var usage usageCounter
+		out := w
+		if entry == EntryTunnel && hbk != hbNone && a.getSetting("cf_heartbeat") != "0" {
+			hb := newHeartbeat(w, hbk, 25*time.Second, 20*time.Second)
+			defer hb.done()
+			out = hb
+		}
+		for i, dev := range cands {
+			c, err := a.devices.client(dev.ID)
+			if err != nil {
+				continue
+			}
+			target, _ := url.Parse(c.base)
+			if len(bodyBytes) > 0 || r.Method == http.MethodPost {
+				r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			}
+			unreachable := false
+			last := i == len(cands)-1
+			proxy := &httputil.ReverseProxy{
+				Transport: c.tr,
+				Director: func(pr *http.Request) {
+					pr.URL.Scheme = target.Scheme
+					pr.URL.Host = target.Host
+					pr.Host = target.Host
+					pr.Header.Del("Authorization")
+					pr.Header.Del("X-Api-Key")
+					pr.Header.Del("Cookie")
+					for _, h := range []string{"CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP", "Origin", "Referer"} {
+						pr.Header.Del(h)
+					}
+				},
+				FlushInterval: -1,
+				ModifyResponse: func(resp *http.Response) error {
+					resp.Header.Del("Access-Control-Allow-Origin")
+					resp.Header.Set("X-OllamaDeck-Device", strconv.FormatInt(dev.ID, 10))
+					l.status = resp.StatusCode
+					resp.Body = &usageReader{rc: resp.Body, u: &usage, dropUsageOnly: injectedUsage}
+					return nil
+				},
+				ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+					if !last && r.Context().Err() == nil {
+						unreachable = true // nothing written yet: try the next device
+						return
+					}
+					l.status, l.errMsg = 502, "设备 "+dev.Name+" 不可用: "+err.Error()
+					openAIError(w, 502, "upstream_error", "模型所在设备暂时不可用，请稍后重试")
+				},
+			}
+			l.device = dev.ID
+			inf := a.devices.inflightPtr(dev.ID)
+			atomic.AddInt64(inf, 1)
+			proxy.ServeHTTP(out, r)
+			atomic.AddInt64(inf, -1)
+			if !unreachable {
+				break
+			}
+			log.Printf("gateway: device %s unreachable, trying next", dev.Name)
+		}
 		l.promptTok, l.complTok = atomic.LoadInt64(&usage.prompt), atomic.LoadInt64(&usage.completion)
 		if l.status == 0 {
 			l.status = 200
 		}
 		go a.writeReqLog(l)
 	})
+}
+
+// gatewayModelList answers /v1/models and /api/tags from the device caches, filtered by the key.
+func (a *App) gatewayModelList(w http.ResponseWriter, path string, key *APIKey, groups []int64) {
+	entries := a.allModels(groups)
+	var keep []*ModelEntry
+	for _, e := range entries {
+		if key != nil && (!modelAllowed(key.AllowedModels, e.Name) || !modelAllowed(key.UserAllowedModels, e.Name)) {
+			continue
+		}
+		keep = append(keep, e)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if path == "/api/tags" {
+		models := []map[string]any{}
+		for _, e := range keep {
+			models = append(models, e.Raw)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"models": models})
+		return
+	}
+	data := []map[string]any{{"id": "auto", "object": "model", "created": 0, "owned_by": "ollamadeck"}}
+	for _, e := range keep {
+		data = append(data, map[string]any{"id": e.Name, "object": "model", "created": 0, "owned_by": "ollamadeck"})
+	}
+	json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
+}
+
+// pickAutoModel resolves the virtual model "auto": the user's own order first, then the best score.
+func (a *App) pickAutoModel(key *APIKey, needChat bool) string {
+	var groups []int64
+	var order []string
+	if key != nil {
+		groups, order = key.UserGroupOrder, key.UserModelOrder
+	}
+	entries := a.allModels(groups)
+	ok := func(e *ModelEntry) bool {
+		if key != nil && (!modelAllowed(key.AllowedModels, e.Name) || !modelAllowed(key.UserAllowedModels, e.Name)) {
+			return false
+		}
+		if needChat {
+			for _, c := range e.Capabilities {
+				if c == "completion" {
+					return true
+				}
+			}
+			return len(e.Capabilities) == 0 && !strings.Contains(strings.ToLower(e.Name), "embed")
+		}
+		return true
+	}
+	for _, m := range order {
+		for _, e := range entries {
+			if normModel(e.Name) == normModel(m) && ok(e) {
+				return e.Name
+			}
+		}
+	}
+	for _, e := range entries {
+		if ok(e) {
+			return e.Name
+		}
+	}
+	return ""
 }
 
 func setCORS(w http.ResponseWriter) {

@@ -22,7 +22,7 @@ export default function Users({ me }: { me: Me }) {
             <tr key={x.id}>
               <td><b>{x.username}</b>{x.id === me.id && <span className="muted small">（你）</span>}</td>
               <td>{x.role === 'admin' ? <Badge kind="info">管理员</Badge> : <Badge>用户</Badge>}</td>
-              <td>{x.disabled ? <Badge kind="err">已禁用</Badge> : <Badge kind="ok">正常</Badge>}</td>
+              <td>{x.disabled ? <Badge kind="err">已禁用</Badge> : <Badge kind="ok">正常</Badge>} {x.totp_enabled ? <Badge kind="info">已绑验证器</Badge> : <Badge kind="muted">未绑验证器</Badge>}</td>
               <td className="small">{x.allowed_models?.length ? x.allowed_models.join(', ') : <span className="muted">全部</span>}</td>
               <td className="small" style={{ maxWidth: 240 }}>{x.system_prompt ? <span title={x.system_prompt}>{x.system_prompt.length > 40 ? x.system_prompt.slice(0, 40) + '…' : x.system_prompt}</span> : <span className="muted">无</span>}</td>
               <td className="small">{fmtTime(x.last_login_at)}</td>
@@ -32,6 +32,7 @@ export default function Users({ me }: { me: Me }) {
                   <button className="ghost small" onClick={() => act(() => put('/users/' + x.id, { role: x.role === 'admin' ? 'user' : 'admin' }), '已修改')}>{x.role === 'admin' ? '设为用户' : '设为管理员'}</button>
                   <button className="ghost small" onClick={() => act(() => put('/users/' + x.id, { disabled: !x.disabled }), '已修改')}>{x.disabled ? '启用' : '禁用'}</button>
                   <button className="ghost small" onClick={() => { const np = prompt(`为 ${x.username} 设置新密码（至少 8 位）`); if (np) act(() => put('/users/' + x.id, { password: np }), '密码已重置') }}>重置密码</button>
+                  {x.totp_enabled && <button className="ghost small" onClick={() => confirm(`解除 ${x.username} 的谷歌验证器绑定？（手机丢失时用）对方下次管理密钥时需要重新绑定。`) && act(() => put('/users/' + x.id, { reset_totp: true }), '已解除绑定')}>重置验证器</button>}
                   <button className="ghost small danger" onClick={() => confirm(`删除用户 ${x.username}？其所有 API 密钥也会被删除。`) && act(() => del('/users/' + x.id), '已删除')}>删除</button>
                 </>}
               </td>
@@ -55,7 +56,7 @@ export default function Users({ me }: { me: Me }) {
 }
 
 function ModelPrompt({ sel, setSel, prompt, setPrompt }: { sel: string[]; setSel: (v: string[]) => void; prompt: string; setPrompt: (v: string) => void }) {
-  const models = useLoad(() => get('/models').catch(() => ({ models: [] })), [])
+  const models = useLoad(() => get('/models/all').catch(() => ({ models: [] })), [])
   const [all, setAll] = useState(sel.length === 0)
   const names: string[] = (models.data?.models || []).map((m: any) => m.name)
   for (const s of sel) if (!names.includes(s)) names.push(s)

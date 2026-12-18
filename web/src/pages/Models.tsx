@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { get, post, api, fmtBytes, fmtTime } from '../api'
+import { get, post, api, fmtBytes, fmtTime, setCurrentDevice, getCurrentDevice } from '../api'
 import { Badge, Empty, ErrorBox, Field, Modal, Progress, useLoad, useToast } from '../ui'
 import type { Me } from '../App'
 
@@ -52,10 +52,33 @@ export function Tasks({ types, onFinish }: { types?: string[]; onFinish?: () => 
 export default function Models({ me }: { me: Me }) {
   const isAdmin = me.role === 'admin'
   const [tab, setTab] = useState('installed')
-  const m = useLoad(() => get('/models'), [])
+  const devs = useLoad(() => (isAdmin ? get('/devices') : Promise.resolve(null)), [])
+  const [dev, setDev] = useState<number>(() => { const v = Number(localStorage.getItem('odk_model_device') || 0); localStorage.removeItem('odk_model_device'); return v || getCurrentDevice() })
+  useEffect(() => {
+    if (!isAdmin || !devs.data) return
+    const ok = devs.data.devices.find((d: any) => d.id === dev)
+    const id = ok ? dev : devs.data.local_id
+    setCurrentDevice(id); setDev(id)
+  }, [devs.data])
+  useEffect(() => () => setCurrentDevice(0), [])
+  const ready = !isAdmin || (devs.data && getCurrentDevice() === dev && dev > 0)
+  const m = useLoad(() => (ready ? get(isAdmin ? '/models' : '/models/all') : new Promise(() => { })), [ready, dev])
+  const cur = devs.data?.devices.find((d: any) => d.id === dev)
   return (
     <div>
-      <h1>模型</h1>
+      <div className="row between wrap">
+        <h1>模型</h1>
+        {isAdmin && devs.data && (
+          <div className="row gap-s">
+            <span className="muted small">管理设备</span>
+            <select value={dev} onChange={e => { const id = Number(e.target.value); setCurrentDevice(id); setDev(id) }}>
+              {devs.data.devices.map((d: any) => <option key={d.id} value={d.id}>{d.name}{d.group_name ? ` · ${d.group_name}` : ''}{!d.enabled ? '（已停用）' : d.status?.online ? '' : '（离线）'}</option>)}
+            </select>
+            <a className="btn small ghost" href="#/devices">设备管理</a>
+          </div>
+        )}
+      </div>
+      {isAdmin && cur && !cur.status?.online && <div className="alert warn small">{cur.name} 当前不在线{cur.status?.error ? '：' + cur.status.error : ''}。到「设备」页检查连接或安装 Ollama。</div>}
       {isAdmin && (
         <div className="tabs">
           {[['installed', '已安装'], ['pull', '拉取模型'], ['create', '自定义模型'], ['import', '导入 GGUF']].map(([id, l]) => (
@@ -63,7 +86,7 @@ export default function Models({ me }: { me: Me }) {
           ))}
         </div>
       )}
-      {isAdmin && <Tasks types={['pull', 'create', 'import', 'load']} onFinish={m.reload} />}
+      {isAdmin && <Tasks types={['pull', 'create', 'import', 'load', 'bench']} onFinish={m.reload} />}
       {tab === 'installed' && <Installed m={m} isAdmin={isAdmin} />}
       {tab === 'pull' && <Pull onStarted={() => {}} installed={m.data?.models || []} />}
       {tab === 'create' && <Create models={m.data?.models || []} />}
@@ -96,7 +119,7 @@ function Installed({ m, isAdmin }: { m: ReturnType<typeof useLoad<any>>; isAdmin
               const r = running[x.name]
               return (
                 <tr key={x.name}>
-                  <td><b>{x.name}</b><div className="muted small">{x.details?.family}</div></td>
+                  <td><b>{x.name}</b><div className="muted small">{x.details?.family} <CapBadges m={x} /></div></td>
                   <td>{x.details?.parameter_size}</td>
                   <td>{x.details?.quantization_level}</td>
                   <td>{fmtBytes(x.size)}</td>
@@ -106,7 +129,7 @@ function Installed({ m, isAdmin }: { m: ReturnType<typeof useLoad<any>>; isAdmin
                     <td className="actions">
                       <button className="ghost small" onClick={async () => setShow({ name: x.name, ...(await post('/models/show', { name: x.name })) })}>详情</button>
                       {r ? <button className="ghost small" onClick={() => act(() => post('/models/unload', { name: x.name }), '已卸载')}>卸载</button>
-                        : !x.details?.family?.includes('bert') && <button className="ghost small" onClick={() => act(() => post('/models/load', { name: x.name }), '开始加载')}>预加载</button>}
+                        : <button className="ghost small" onClick={() => act(() => post('/models/load', { name: x.name }), '开始加载')}>预加载</button>}
                       <button className="ghost small" onClick={() => { setCopyFrom(x.name); setCopyTo(x.name.split(':')[0] + '-copy') }}>复制</button>
                       <button className="ghost small danger" onClick={() => confirm(`删除模型 ${x.name}？`) && act(() => post('/models/delete', { name: x.name }), '已删除')}>删除</button>
                     </td>
@@ -134,6 +157,34 @@ function Installed({ m, isAdmin }: { m: ReturnType<typeof useLoad<any>>; isAdmin
           <button className="primary" onClick={() => act(() => post('/models/copy', { source: copyFrom, destination: copyTo }), '已复制').then(() => setCopyFrom(''))}>复制</button>
         </Modal>
       )}
+    </div>
+  )
+}
+
+function PullURL() {
+  const toast = useToast()
+  const [url, setUrl] = useState('')
+  const [name, setName] = useState('')
+  const [err, setErr] = useState('')
+  const go = async () => {
+    setErr('')
+    try { const r = await post('/models/pull-url', { url: url.trim(), name: name.trim() }); toast('开始拉取 ' + r.model); setUrl(''); setName('') } catch (e: any) { setErr(e.message) }
+  }
+  return (
+    <div className="card">
+      <h3>通过链接拉取（Hugging Face / GGUF 直链）</h3>
+      <div className="row gap-s wrap">
+        <input style={{ flex: 3, minWidth: 260 }} placeholder="https://huggingface.co/用户/仓库/blob/main/xxx-Q4_K_M.gguf" value={url} onChange={e => setUrl(e.target.value)} />
+        <input style={{ flex: 1, minWidth: 140 }} placeholder="模型名（直链时可选）" value={name} onChange={e => setName(e.target.value)} />
+        <button className="primary" disabled={!url.trim()} onClick={go}>拉取</button>
+      </div>
+      <ErrorBox error={err} />
+      <ul className="muted small">
+        <li>Hugging Face 仓库或 <code>.gguf</code> 文件链接会自动转换成 Ollama 原生的 <code>hf.co/用户/仓库:量化</code> 拉取（文件名里的 Q4_K_M、Q8_0 等就是量化标签）。</li>
+        <li>只能拉取 <b>GGUF</b> 格式。只有 safetensors 的仓库 Ollama 无法直接运行，请在仓库的 “Quantizations” 里找对应的 GGUF 版本（常见发布者：bartowski、unsloth、Qwen 官方 *-GGUF）。</li>
+        <li>其他网站的 <code>.gguf</code> 直链：由所选设备自己下载后导入，不经过管理端，适合 Vast 等带宽大的机器。</li>
+        <li>拉不下来多半是服务器访问 huggingface.co 不通：可在「设置」里填 Hugging Face 镜像地址（只对直链下载生效），或给 Ollama 配置代理。</li>
+      </ul>
     </div>
   )
 }
@@ -167,6 +218,7 @@ function Pull({ installed }: { onStarted: () => void; installed: any[] }) {
         </div>
         <p className="muted small">名称带 <code>-cloud</code> 的云端模型和私有模型需要先在 <a href="#/ollama">Ollama 服务</a> 页登录 ollama.com 账号。模型名可在 <a href="https://ollama.com/library" target="_blank" rel="noreferrer">ollama.com/library</a> 查找；也支持 Hugging Face 上的 GGUF 仓库（hf.co/…）。</p>
       </div>
+      <PullURL />
       <div className="card">
         <div className="row between">
           <h3>推荐模型 {cpu && <Badge kind="info">本机为纯 CPU，已按 CPU 体验标注</Badge>}</h3>
@@ -283,23 +335,32 @@ function ImportGGUF() {
   const [quant, setQuant] = useState('')
   const [pct, setPct] = useState(-2)
   const [err, setErr] = useState('')
-  const upload = () => {
+  const upload = async () => {
     if (!file) return
     setErr('')
-    const q = new URLSearchParams({ name, filename: file.name, system, quantize: quant })
-    const xhr = new XMLHttpRequest()
-    xhr.open('POST', '/panel/api/models/import-gguf?' + q.toString())
-    xhr.setRequestHeader('X-OllamaDeck', '1')
-    xhr.setRequestHeader('Content-Type', 'application/octet-stream')
-    xhr.upload.onprogress = e => setPct(e.loaded / e.total)
-    xhr.onload = () => {
-      setPct(-2)
-      if (xhr.status < 300) toast('上传完成，正在导入')
-      else { try { setErr(JSON.parse(xhr.responseText).error) } catch { setErr(xhr.statusText) } }
-    }
-    xhr.onerror = () => { setPct(-2); setErr('上传失败（经 Cloudflare 访问面板时单个请求最大 100 MB，大文件请在局域网上传或用服务器路径导入）') }
+    // send in 32 MB pieces: Cloudflare rejects single requests over 100 MB
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(12))).map(b => b.toString(16).padStart(2, '0')).join('')
+    const CH = 32 << 20
     setPct(0)
-    xhr.send(file)
+    try {
+      for (let off = 0; off < file.size; off += CH) {
+        const blob = file.slice(off, Math.min(off + CH, file.size))
+        let tries = 0
+        for (;;) {
+          try {
+            await api('POST', `/models/upload-chunk?upload=${id}&offset=${off}`, undefined, blob, { 'Content-Type': 'application/octet-stream' })
+            break
+          } catch (e: any) {
+            if (++tries >= 3) throw e
+            await new Promise(r => setTimeout(r, 1500))
+          }
+        }
+        setPct(Math.min(off + CH, file.size) / file.size)
+      }
+      const q = new URLSearchParams({ filename: file.name, system, quantize: quant })
+      await api('POST', '/models/import-gguf?' + q.toString(), { name, upload: id })
+      toast('上传完成，正在导入')
+    } catch (e: any) { setErr('上传失败: ' + e.message) } finally { setPct(-2) }
   }
   const fromPath = async () => {
     setErr('')
@@ -337,3 +398,16 @@ function ImportGGUF() {
 
 export const _unused = fmtTime
 export type _R = React.ReactNode
+
+const CAP_LABEL: Record<string, string> = { completion: '对话', vision: '看图', tools: '工具', thinking: '思考', embedding: '向量', insert: '补全', image: '生成图片' }
+export function modelCaps(m: any): string[] {
+  const caps: string[] = m?.capabilities || []
+  if (caps.length) return caps
+  if (/bert/i.test(m?.details?.family || '') || /(^|[-_/:])(embed|embedding|bge|minilm)/i.test(m?.name || '')) return ['embedding']
+  return ['completion']
+}
+export function CapBadges({ m }: { m: any }) {
+  const caps = modelCaps(m)
+  const embedOnly = !caps.includes('completion') && caps.includes('embedding')
+  return <>{caps.filter(c => c !== 'insert').map(c => <span key={c} className={'badge ' + (c === 'embedding' ? 'warn' : c === 'vision' ? 'ok' : 'muted')} title={embedOnly ? '向量模型：只能把文字转成向量（知识库检索 / RAG 用），不能对话；可在「对话」页做向量测试' : ''}>{CAP_LABEL[c] || c}{embedOnly && c === 'embedding' ? '（不能对话）' : ''}</span>)}</>
+}

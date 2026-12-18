@@ -5,7 +5,7 @@ import { Ring, useMetrics, rate } from './Monitor'
 
 export default function Overview({ me, go }: { me: Me; go: (p: string) => void }) {
   const { data, error } = useLoad(() => get('/overview'), [], 10000)
-  const models = useLoad(() => get('/models').catch(() => ({ models: [], running: [] })), [])
+  const models = useLoad(() => get('/models/all').catch(() => ({ models: [], running: [] })), [])
   const keys = useLoad(() => get('/keys'), [])
   if (!data) return <div><h1>概览</h1><ErrorBox error={error} />{!error && <p className="muted">加载中…</p>}</div>
   const isAdmin = me.role === 'admin'
@@ -14,7 +14,7 @@ export default function Overview({ me, go }: { me: Me; go: (p: string) => void }
   const ep = data.endpoints
   const tun = data.tunnel
   const nModels = models.data?.models?.length || 0
-  const nKeys = (keys.data || []).filter((k: any) => !k.revoked_at).length
+  const nKeys = data?.key_count ?? (keys.data || []).filter((k: any) => !k.revoked_at).length
   const baseURL = ep.tunnel_url || ep.quick_api_url || ep.lan_urls?.[0] || 'http://服务器IP:8081'
 
   const steps = isAdmin ? [
@@ -57,6 +57,13 @@ export default function Overview({ me, go }: { me: Me; go: (p: string) => void }
             <div className="stat-label">推理方式</div>
             <div className="stat-value">{sys.gpu.mode === 'cpu' ? <Badge kind="info">纯 CPU</Badge> : <Badge kind="ok">{sys.gpu.mode === 'nvidia' ? 'NVIDIA GPU' : 'AMD GPU'}</Badge>}</div>
             <div className="muted small">{sys.gpu.mode === 'cpu' ? `${sys.cpu_cores} 核 · ${sys.cpu_flags?.join(' ') || '无 AVX'}` : `${sys.gpu.devices.join(', ')} · ${(sys.gpu.vram_mb / 1024).toFixed(0)} GB`}</div>
+          </div>
+        )}
+        {isAdmin && data.devices && (
+          <div className="stat">
+            <div className="stat-label">设备</div>
+            <div className="stat-value">{data.devices.online} / {data.devices.total} 在线</div>
+            <div className="muted small"><a href="#/devices">管理设备</a> · 数据库 {data.database}</div>
           </div>
         )}
         <div className="stat">

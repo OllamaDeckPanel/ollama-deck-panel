@@ -1,5 +1,6 @@
-import { useState } from 'react'
-import { get, post, put, del, fmtTime } from '../api'
+import { useEffect, useState } from 'react'
+import qrcode from 'qrcode-generator'
+import { get, post, put, del, fmtTime, ApiError } from '../api'
 import { Badge, Copy, Empty, ErrorBox, Field, Modal, useLoad, useToast } from '../ui'
 import type { Me } from '../App'
 
@@ -11,13 +12,24 @@ export default function Keys({ me }: { me: Me }) {
   const keys = useLoad(() => get<any[]>('/keys'), [])
   const [edit, setEdit] = useState<any>(null)
   const [secret, setSecret] = useState<{ key: any; secret: string } | null>(null)
+  const [reveal, setReveal] = useState<any>(null)
   const ov = useLoad(() => get('/overview'), [])
-  const base = ov.data?.endpoints?.tunnel_url || ov.data?.endpoints?.lan_urls?.[0] || 'http://服务器IP:8081'
+  const eps = useLoad(() => get('/endpoints'), [])
+  const base = eps.data?.endpoints?.[0]?.url || ov.data?.endpoints?.tunnel_url || ov.data?.endpoints?.lan_urls?.[0] || 'http://服务器IP:8081'
   const now = Date.now() / 1000
+  const gate = keys.error && (keys as any).errorObj
+  const need = keys.error && /谷歌验证器/.test(keys.error)
+  if (need || gate) return (
+    <div>
+      <h1>API 密钥</h1>
+      <TotpGate onDone={() => { keys.reload(); eps.reload() }} />
+    </div>
+  )
   return (
     <div>
       <div className="row between"><h1>API 密钥</h1><button className="primary" onClick={() => setEdit({})}>＋ 创建密钥</button></div>
       <ErrorBox error={keys.error} />
+      <Endpoints data={eps.data} />
       <div className="card">
         {keys.data && keys.data.length === 0 ? <Empty>还没有密钥。客户端调用 API 时需要在请求头带上 <code>Authorization: Bearer 密钥</code>。</Empty> : (
           <div className="table-wrap"><table>
@@ -33,11 +45,12 @@ export default function Keys({ me }: { me: Me }) {
                     <td className="small">{k.scopes.map((s: string) => SCOPES.find(x => x[0] === s)?.[1].split('（')[0] || s).join('、')}</td>
                     <td className="small">{k.allowed_models.length ? k.allowed_models.join(', ') : <span className="muted">全部</span>}{(k.system_prompt || k.user_system_prompt) && <div><Badge kind="info">附加提示词</Badge></div>}</td>
                     <td className="small">{k.rpm_limit ? k.rpm_limit + ' 次/分' : '不限'}{k.max_concurrency ? ` · 并发 ${k.max_concurrency}` : ''}</td>
-                    <td className="small">{k.ip_rules.length ? k.ip_rules.map((r: any) => r.cidr).join(', ') + (k.ip_rules[0].entry !== 'all' ? `（${k.ip_rules[0].entry === 'tunnel' ? '公网' : '局域网'}）` : '') : <span className="muted">不限</span>}</td>
+                    <td className="small">{k.ip_rules.length ? k.ip_rules.map((r: any) => r.cidr).join(', ') + (k.ip_rules[0].entry !== 'all' ? `（${k.ip_rules[0].entry === 'tunnel' ? '公网' : '局域网'}）` : '') : <span className="err-text">未设置（已拒绝所有请求）</span>}</td>
                     <td className="small">{fmtTime(k.last_used_at)}{k.last_used_ip && <div className="muted">{k.last_used_ip}</div>}</td>
                     <td>{k.revoked_at ? <Badge kind="err">已吊销</Badge> : expired ? <Badge kind="warn">已过期</Badge> : <Badge kind="ok">有效</Badge>}
                       {k.expires_at && !k.revoked_at && <div className="muted small">到期 {fmtTime(k.expires_at).split(' ')[0]}</div>}</td>
                     <td className="actions">
+                      {!k.revoked_at && k.can_reveal && <button className="ghost small" onClick={() => setReveal(k)}>查看密钥</button>}
                       {!k.revoked_at && <button className="ghost small" onClick={() => setEdit(k)}>编辑</button>}
                       {!k.revoked_at && <button className="ghost small danger" onClick={async () => { if (confirm(`吊销 ${k.name}？吊销后立即失效，不可恢复。`)) { await post(`/keys/${k.id}/revoke`); toast('已吊销'); keys.reload() } }}>吊销</button>}
                       {k.revoked_at && <button className="ghost small" onClick={async () => { if (confirm('删除记录？')) { await del(`/keys/${k.id}`); keys.reload() } }}>删除</button>}
@@ -50,13 +63,14 @@ export default function Keys({ me }: { me: Me }) {
         )}
       </div>
       {edit && <KeyEditor me={me} k={edit} onClose={() => setEdit(null)} onSaved={(r) => { setEdit(null); keys.reload(); if (r) setSecret(r) }} />}
+      {reveal && <RevealKey k={reveal} onClose={() => setReveal(null)} />}
       {secret && (
         <Modal title="密钥已创建" onClose={() => setSecret(null)} wide>
-          <div className="alert warn">这是唯一一次显示完整密钥，请立即复制保存。关闭后只能看到前缀。</div>
+          <div className="alert warn">请复制保存。之后需要再看时，点“查看密钥”并输入谷歌验证器验证码。</div>
           <div className="secret"><code>{secret.secret}</code> <Copy text={secret.secret} /></div>
           <h4>测试一下</h4>
           <pre>{`curl ${base}/v1/models -H "Authorization: Bearer ${secret.secret}"`}</pre>
-          <p className="muted small">在 Open WebUI / LobeChat / Cherry Studio 等客户端中，选择 “OpenAI 兼容”，API 地址填 <code>{base}/v1</code>，密钥填上面这串。</p>
+          <p className="muted small">在 Open WebUI / LobeChat / Cherry Studio 等客户端中，选择 “OpenAI 兼容”，API 地址填 <code>{base}/v1</code>，密钥填上面这串。模型名可以填 <code>auto</code>，按你在「模型排行」里的顺序自动选。</p>
         </Modal>
       )}
     </div>
@@ -66,7 +80,7 @@ export default function Keys({ me }: { me: Me }) {
 function KeyEditor({ me, k, onClose, onSaved }: { me: Me; k: any; onClose: () => void; onSaved: (r?: any) => void }) {
   const isAdmin = me.role === 'admin'
   const isNew = !k.id
-  const models = useLoad(() => get('/models').catch(() => ({ models: [] })), [])
+  const models = useLoad(() => get('/models/all').catch(() => ({ models: [] })), [])
   const users = useLoad(() => (isAdmin ? get<any[]>('/users') : Promise.resolve([])), [])
   const [name, setName] = useState(k.name || '')
   const [scopes, setScopes] = useState<string[]>(k.scopes || ['inference', 'embed'])
@@ -79,6 +93,7 @@ function KeyEditor({ me, k, onClose, onSaved }: { me: Me; k: any; onClose: () =>
   const [ipEntry, setIpEntry] = useState(k.ip_rules?.[0]?.entry || 'all')
   const [owner, setOwner] = useState<number>(0)
   const [prompt, setPrompt] = useState(k.system_prompt || '')
+  const [code, setCode] = useState('')
   const [err, setErr] = useState('')
   const toggle = (arr: string[], v: string) => (arr.includes(v) ? arr.filter(x => x !== v) : [...arr, v])
   const save = async () => {
@@ -90,7 +105,10 @@ function KeyEditor({ me, k, onClose, onSaved }: { me: Me; k: any; onClose: () =>
       ip_whitelist: ips.split(/[\n,，\s]+/).map((s: string) => s.trim()).filter(Boolean), ip_entry: ipEntry,
       user_id: owner || undefined,
       system_prompt: prompt,
+      totp_code: code,
     }
+    if (!body.ip_whitelist.length) { setErr('请至少填写一个允许的 IP（只接受白名单内的请求）'); return }
+    if (isNew && !/^\d{6}$/.test(code)) { setErr('请输入谷歌验证器里的 6 位验证码'); return }
     try {
       if (isNew) onSaved(await post('/keys', body))
       else { await put(`/keys/${k.id}`, body); onSaved() }
@@ -133,8 +151,8 @@ function KeyEditor({ me, k, onClose, onSaved }: { me: Me; k: any; onClose: () =>
             <Field label="最大并发" hint="CPU 机器建议 1–2"><input type="number" min={0} value={conc} onChange={e => setConc(e.target.value)} /></Field>
           </div>
           <Field label="过期日期" hint="留空永不过期"><input type="date" value={exp} onChange={e => setExp(e.target.value)} /></Field>
-          <Field label="IP 白名单（每行一个 IP 或 CIDR）" hint="留空表示不限 IP。填写后，只有这些地址能用这个密钥。">
-            <textarea rows={4} value={ips} onChange={e => setIps(e.target.value)} placeholder={'203.0.113.10\n192.168.1.0/24'} />
+          <Field label="IP 白名单（必填，每行一个 IP 或 CIDR，可填多个）" hint={<>只接受这些地址发来的请求，其他 IP 一律拒绝。<MyIP onPick={ip => setIps(ips ? ips + '\n' + ip : ip)} /></>}>
+            <textarea rows={4} value={ips} onChange={e => setIps(e.target.value)} placeholder={'203.0.113.10\n198.51.100.0/24\n2001:db8::/32'} />
           </Field>
           <Field label="白名单适用入口">
             <select value={ipEntry} onChange={e => setIpEntry(e.target.value)}>
@@ -148,8 +166,100 @@ function KeyEditor({ me, k, onClose, onSaved }: { me: Me; k: any; onClose: () =>
       <Field label="附加提示词（可选）" hint={<>用这个密钥的每次对话都会自动把这段内容附加到系统提示词后面（OpenAI /v1/chat/completions、Ollama /api/chat、/api/generate 都生效）。例如固定回答语言、身份、格式要求。{k.user_system_prompt ? <> 该用户本身还有一段预设提示词，会排在这段前面。</> : null}</>}>
         <textarea rows={3} value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="例如：你是公司的客服助手，请始终用简体中文、简洁地回答。" />
       </Field>
+      {isNew && <Field label="谷歌验证器验证码" hint="打开 Google Authenticator，输入 OllamaDeck 这一项当前显示的 6 位数字">
+        <input className="otp-input" inputMode="numeric" maxLength={6} value={code} onChange={e => setCode(e.target.value.replace(/\D/g, ''))} placeholder="000000" />
+      </Field>}
       <ErrorBox error={err} />
-      <button className="primary" onClick={save} disabled={!name}>{isNew ? '创建' : '保存'}</button>
+      <button className="primary" onClick={save} disabled={!name}>{isNew ? '验证并创建' : '保存'}</button>
     </Modal>
+  )
+}
+
+function MyIP({ onPick }: { onPick: (ip: string) => void }) {
+  const [ip, setIp] = useState('')
+  useEffect(() => { get('/auth/myip').then(r => setIp(r.ip)).catch(() => {}) }, [])
+  if (!ip) return null
+  return <> 你当前访问面板的 IP 是 <code>{ip}</code> <button className="ghost small" type="button" onClick={() => onPick(ip)}>添加</button></>
+}
+
+export function TotpGate({ onDone }: { onDone: () => void }) {
+  const st = useLoad(() => get('/auth/totp'), [])
+  const [setup, setSetup] = useState<{ secret: string; uri: string } | null>(null)
+  const [code, setCode] = useState('')
+  const [err, setErr] = useState('')
+  if (!st.data) return <ErrorBox error={st.error} />
+  const enabled = st.data.enabled
+  const submit = async () => {
+    setErr('')
+    try {
+      if (enabled) await post('/auth/totp/verify', { code })
+      else { await post('/auth/totp/enable', { code }) }
+      onDone()
+    } catch (e: any) { setErr(e.message) }
+  }
+  let qr = ''
+  if (setup) { const q = qrcode(0, 'M'); q.addData(setup.uri); q.make(); qr = q.createSvgTag({ cellSize: 4, margin: 2, scalable: true }) }
+  return (
+    <div className="card" style={{ maxWidth: 560 }}>
+      {enabled ? <>
+        <h3>验证谷歌验证器</h3>
+        <p className="small">查看和管理 API 密钥需要先验证身份。打开手机上的 Google Authenticator（或其他 TOTP 应用），输入 OllamaDeck 当前的 6 位数字。验证后 10 分钟内有效。</p>
+      </> : <>
+        <h3>绑定谷歌验证器</h3>
+        <p className="small">创建和查看 API 密钥需要绑定 Google Authenticator（也可用 Microsoft Authenticator、1Password 等任意 TOTP 应用）。</p>
+        {!setup ? <button className="primary" onClick={async () => { try { setSetup(await post('/auth/totp/setup')) } catch (e: any) { setErr(e.message) } }}>生成绑定二维码</button> : <>
+          <ol className="small">
+            <li>在验证器里点“＋”→“扫描二维码”：<div className="qr" dangerouslySetInnerHTML={{ __html: qr }} /></li>
+            <li>无法扫码时选择“输入设置密钥”，填：<code>{setup.secret}</code> <Copy text={setup.secret} /></li>
+            <li>输入验证器显示的 6 位数字完成绑定</li>
+          </ol>
+        </>}
+      </>}
+      {(enabled || setup) && <div className="row gap-s">
+        <input className="otp-input" inputMode="numeric" maxLength={6} value={code} autoFocus onChange={e => setCode(e.target.value.replace(/\D/g, ''))} onKeyDown={e => { if (e.key === 'Enter' && code.length === 6) submit() }} placeholder="000000" />
+        <button className="primary" disabled={code.length !== 6} onClick={submit}>{enabled ? '验证' : '完成绑定'}</button>
+      </div>}
+      <ErrorBox error={err} />
+      <p className="muted small">手机丢失时，请管理员在「用户」页重置你的绑定（或在服务器上运行 <code>sudo ollamadeck reset-totp 用户名</code>）。</p>
+    </div>
+  )
+}
+
+function RevealKey({ k, onClose }: { k: any; onClose: () => void }) {
+  const [code, setCode] = useState('')
+  const [secret, setSecret] = useState('')
+  const [err, setErr] = useState('')
+  const go = async () => {
+    setErr('')
+    try { const r = await post(`/keys/${k.id}/reveal`, { code }); setSecret(r.secret) } catch (e: any) { setErr(e instanceof ApiError ? e.message : String(e)) }
+  }
+  return (
+    <Modal title={'查看密钥 · ' + k.name} onClose={onClose}>
+      {secret ? <div className="secret"><code>{secret}</code> <Copy text={secret} /></div> : <>
+        <p className="small">输入谷歌验证器当前的 6 位验证码。</p>
+        <div className="row gap-s">
+          <input className="otp-input" inputMode="numeric" maxLength={6} value={code} autoFocus onChange={e => setCode(e.target.value.replace(/\D/g, ''))} onKeyDown={e => { if (e.key === 'Enter' && code.length === 6) go() }} placeholder="000000" />
+          <button className="primary" disabled={code.length !== 6} onClick={go}>查看</button>
+        </div>
+      </>}
+      <ErrorBox error={err} />
+    </Modal>
+  )
+}
+
+function Endpoints({ data }: { data: any }) {
+  const list = data?.endpoints || []
+  return (
+    <div className="card">
+      <h3>接入地址</h3>
+      {list.length === 0 ? <p className="muted small">管理员还没有开启外网入口。局域网内可以用 <code>http://服务器IP:{data?.lan_port || 8081}</code>。</p> : list.map((e: any) => (
+        <div key={e.url} className="endpoint">
+          <div className="row between wrap"><b>{e.label}</b>{e.online ? <Badge kind="ok">在线</Badge> : <Badge kind="err">离线</Badge>}</div>
+          <div><code>{e.url}/v1</code> <Copy text={e.url + '/v1'} /> <span className="muted small">（OpenAI 兼容） · Ollama 原生：<code>{e.url}</code></span></div>
+          <div className="muted small">{e.notes}{e.models?.length ? ' · 模型：' + e.models.join('、') : ''}</div>
+        </div>
+      ))}
+      <p className="muted small">同一个密钥在所有入口都能用（受你的设备组限制）。经 Cloudflare 的请求：100 秒内无返回会被断开（网关已自动发送心跳）、单个请求体最大 100 MB。</p>
+    </div>
   )
 }

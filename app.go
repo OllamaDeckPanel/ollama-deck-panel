@@ -8,7 +8,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -23,12 +22,11 @@ import (
 	"time"
 
 	"golang.org/x/crypto/argon2"
-	_ "modernc.org/sqlite"
 )
 
 type App struct {
 	cfg        *Config
-	db         *sql.DB
+	db         *DB
 	masterKey  []byte
 	ollama     *OllamaClient
 	tasks      *TaskManager
@@ -36,119 +34,24 @@ type App struct {
 	quick      *QuickTunnels
 	ollamaProc *OllamaProcess
 	metrics    *Metrics
+	devices    *DeviceManager
+	edge       edgeState
+	tgate      tunnelGate
 	limiter    *Limiter
 	acl        *ACLCache
 	loginFail  sync.Map // ip -> *failInfo
 }
 
-const schema = `
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=ON;
-CREATE TABLE IF NOT EXISTS users(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  username TEXT NOT NULL UNIQUE,
-  password_hash TEXT NOT NULL,
-  role TEXT NOT NULL DEFAULT 'user',
-  disabled INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  last_login_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS sessions(
-  token_hash TEXT PRIMARY KEY,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  ip TEXT,
-  expires_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS api_keys(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  prefix TEXT NOT NULL,
-  key_hash TEXT NOT NULL UNIQUE,
-  scopes TEXT NOT NULL DEFAULT '["inference","embed"]',
-  allowed_models TEXT NOT NULL DEFAULT '[]',
-  rpm_limit INTEGER NOT NULL DEFAULT 0,
-  max_concurrency INTEGER NOT NULL DEFAULT 0,
-  expires_at INTEGER,
-  revoked_at INTEGER,
-  last_used_at INTEGER,
-  last_used_ip TEXT,
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS ip_rules(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  scope TEXT NOT NULL,              -- global | key
-  api_key_id INTEGER REFERENCES api_keys(id) ON DELETE CASCADE,
-  cidr TEXT NOT NULL,
-  action TEXT NOT NULL,             -- allow | deny
-  entry TEXT NOT NULL DEFAULT 'all',-- tunnel | lan | all
-  note TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS request_logs(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts INTEGER NOT NULL,
-  api_key_id INTEGER,
-  key_name TEXT,
-  client_ip TEXT,
-  entry TEXT,
-  method TEXT,
-  path TEXT,
-  model TEXT,
-  status INTEGER,
-  latency_ms INTEGER,
-  prompt_tokens INTEGER NOT NULL DEFAULT 0,
-  completion_tokens INTEGER NOT NULL DEFAULT 0,
-  error TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_reqlog_ts ON request_logs(ts);
-CREATE TABLE IF NOT EXISTS usage_daily(
-  date TEXT NOT NULL,
-  api_key_id INTEGER NOT NULL,
-  model TEXT NOT NULL,
-  requests INTEGER NOT NULL DEFAULT 0,
-  prompt_tokens INTEGER NOT NULL DEFAULT 0,
-  completion_tokens INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY(date, api_key_id, model)
-);
-CREATE TABLE IF NOT EXISTS audit_logs(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts INTEGER NOT NULL,
-  user_id INTEGER,
-  username TEXT,
-  ip TEXT,
-  action TEXT NOT NULL,
-  target TEXT,
-  detail TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts);
-CREATE TABLE IF NOT EXISTS settings(
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-`
-
 func NewApp(cfg *Config) (*App, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(cfg.DataDir, "data.db")+"?_pragma=busy_timeout(5000)")
+	db, err := openDB(cfg.DatabaseURL, filepath.Join(cfg.DataDir, "data.db"))
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(4)
-	if _, err := db.Exec(schema); err != nil {
-		return nil, fmt.Errorf("schema: %w", err)
-	}
-	// v0.3 columns (ALTER fails harmlessly when the column already exists)
-	for _, q := range []string{
-		`ALTER TABLE users ADD COLUMN system_prompt TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE users ADD COLUMN allowed_models TEXT NOT NULL DEFAULT '[]'`,
-		`ALTER TABLE api_keys ADD COLUMN system_prompt TEXT NOT NULL DEFAULT ''`,
-	} {
-		if _, err := db.Exec(q); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-			return nil, fmt.Errorf("migrate: %w", err)
-		}
+	if err := db.migrate(); err != nil {
+		return nil, err
 	}
 	mk, err := loadOrCreateKey(filepath.Join(cfg.DataDir, "master.key"))
 	if err != nil {
@@ -163,6 +66,12 @@ func NewApp(cfg *Config) (*App, error) {
 	app.quick = &QuickTunnels{app: app, tunnels: map[string]*quickTunnel{}}
 	app.ollamaProc = &OllamaProcess{app: app}
 	app.metrics = &Metrics{}
+	app.devices = newDeviceManager(app)
+	app.edge = edgeState{pushed: map[int64]string{}, pushedAt: map[int64]time.Time{}}
+	if err := app.devices.loadKey(); err != nil {
+		return nil, fmt.Errorf("SSH 密钥: %w", err)
+	}
+	app.devices.localID()
 	return app, nil
 }
 
