@@ -2,7 +2,6 @@
 package main
 
 import (
-	"database/sql"
 	"encoding/json"
 	"strings"
 	"time"
@@ -28,6 +27,9 @@ type APIKey struct {
 	// from the owning user
 	UserPrompt        string   `json:"user_system_prompt"`
 	UserAllowedModels []string `json:"user_allowed_models"`
+	UserGroupOrder    []int64  `json:"-"`
+	UserModelOrder    []string `json:"-"`
+	CanReveal         bool     `json:"can_reveal"`
 }
 
 const maxPresetPrompt = 16000
@@ -55,16 +57,19 @@ func (k *APIKey) presetPrompt() string {
 
 var validScopes = map[string]bool{"inference": true, "embed": true, "models:write": true}
 
-const keyCols = `k.id,k.user_id,u.username,k.name,k.prefix,k.scopes,k.allowed_models,k.rpm_limit,k.max_concurrency,k.expires_at,k.revoked_at,k.last_used_at,k.last_used_ip,k.created_at,k.system_prompt,u.system_prompt,u.allowed_models`
+const keyCols = `k.id,k.user_id,u.username,k.name,k.prefix,k.scopes,k.allowed_models,k.rpm_limit,k.max_concurrency,k.expires_at,k.revoked_at,k.last_used_at,k.last_used_ip,k.created_at,k.system_prompt,u.system_prompt,u.allowed_models,u.group_order,u.model_order,k.key_enc`
 
 func scanKey(row interface{ Scan(...any) error }) (*APIKey, error) {
 	var k APIKey
-	var scopes, models, umodels string
+	var scopes, models, umodels, ugroups, uorder, keyEnc string
 	err := row.Scan(&k.ID, &k.UserID, &k.Username, &k.Name, &k.Prefix, &scopes, &models, &k.RPMLimit, &k.MaxConcurrency,
-		&k.ExpiresAt, &k.RevokedAt, &k.LastUsedAt, &k.LastUsedIP, &k.CreatedAt, &k.SystemPrompt, &k.UserPrompt, &umodels)
+		&k.ExpiresAt, &k.RevokedAt, &k.LastUsedAt, &k.LastUsedIP, &k.CreatedAt, &k.SystemPrompt, &k.UserPrompt, &umodels, &ugroups, &uorder, &keyEnc)
 	if err != nil {
 		return nil, err
 	}
+	json.Unmarshal([]byte(ugroups), &k.UserGroupOrder)
+	json.Unmarshal([]byte(uorder), &k.UserModelOrder)
+	k.CanReveal = keyEnc != ""
 	k.UserAllowedModels = parseModelList(umodels)
 	json.Unmarshal([]byte(scopes), &k.Scopes)
 	json.Unmarshal([]byte(models), &k.AllowedModels)
@@ -194,12 +199,12 @@ func (a *App) createKey(userID int64, in KeyInput) (*APIKey, string, error) {
 		return nil, "", err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`INSERT INTO api_keys(user_id,name,prefix,key_hash,scopes,allowed_models,rpm_limit,max_concurrency,expires_at,created_at,system_prompt) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		userID, in.Name, prefix, sha256hex(plain), jsonStr(in.Scopes), jsonStr(in.AllowedModels), in.RPMLimit, in.MaxConcurrency, in.ExpiresAt, time.Now().Unix(), in.SystemPrompt)
+	keyEnc, _ := a.encrypt(plain) // lets the owner view the key again after TOTP verification
+	id, err := tx.Insert(`INSERT INTO api_keys(user_id,name,prefix,key_hash,scopes,allowed_models,rpm_limit,max_concurrency,expires_at,created_at,system_prompt,key_enc) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		userID, in.Name, prefix, sha256hex(plain), jsonStr(in.Scopes), jsonStr(in.AllowedModels), in.RPMLimit, in.MaxConcurrency, in.ExpiresAt, time.Now().Unix(), in.SystemPrompt, keyEnc)
 	if err != nil {
 		return nil, "", err
 	}
-	id, _ := res.LastInsertId()
 	if err := replaceKeyRules(tx, id, in.IPWhitelist, in.IPEntry); err != nil {
 		return nil, "", err
 	}
@@ -211,7 +216,7 @@ func (a *App) createKey(userID int64, in KeyInput) (*APIKey, string, error) {
 	return k, plain, err
 }
 
-func replaceKeyRules(tx *sql.Tx, keyID int64, cidrs []string, entry string) error {
+func replaceKeyRules(tx *Tx, keyID int64, cidrs []string, entry string) error {
 	if _, err := tx.Exec(`DELETE FROM ip_rules WHERE scope='key' AND api_key_id=?`, keyID); err != nil {
 		return err
 	}

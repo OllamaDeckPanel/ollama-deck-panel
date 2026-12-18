@@ -9,12 +9,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +37,7 @@ type User struct {
 	SystemPrompt string `json:"system_prompt"`
 	// models this user may use; empty = all
 	AllowedModels []string `json:"allowed_models"`
+	TOTPEnabled   bool     `json:"totp_enabled"`
 }
 
 func parseModelList(s string) []string {
@@ -119,16 +122,61 @@ func (a *App) panelHandler() http.Handler {
 	api("POST /panel/api/auth/password", "user", a.hChangePassword)
 	api("GET /panel/api/overview", "user", a.hOverview)
 	api("GET /panel/api/models", "user", a.hModels)
+	api("GET /panel/api/models/all", "user", a.hModelsAll)
 	api("GET /panel/api/keys", "user", a.hListKeys)
 	api("POST /panel/api/keys", "user", a.hCreateKey)
 	api("PUT /panel/api/keys/{id}", "user", a.hUpdateKey)
 	api("POST /panel/api/keys/{id}/revoke", "user", a.hRevokeKey)
 	api("DELETE /panel/api/keys/{id}", "user", a.hDeleteKey)
+	api("POST /panel/api/keys/{id}/reveal", "user", a.hRevealKey)
+	api("GET /panel/api/auth/totp", "user", a.hTOTPStatus)
+	api("POST /panel/api/auth/totp/setup", "user", a.hTOTPSetup)
+	api("POST /panel/api/auth/totp/enable", "user", a.hTOTPEnable)
+	api("POST /panel/api/auth/totp/verify", "user", a.hTOTPVerify)
 	api("GET /panel/api/usage", "user", a.hUsage)
 	api("GET /panel/api/logs/requests", "user", a.hRequestLogs)
 	api("POST /panel/api/playground", "user", a.hPlayground)
+	api("POST /panel/api/playground/embed", "user", a.hEmbedTest)
+	api("GET /panel/api/auth/myip", "user", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]string{"ip": panelIP(r)})
+	})
 	// admin
 	api("GET /panel/api/system", "admin", a.hSystem)
+	api("GET /panel/api/devices", "admin", a.hListDevices)
+	api("POST /panel/api/devices", "admin", a.hCreateDevice)
+	api("PUT /panel/api/devices/{id}", "admin", a.hUpdateDevice)
+	api("DELETE /panel/api/devices/{id}", "admin", a.hDeleteDevice)
+	api("POST /panel/api/devices/{id}/action", "admin", a.hDeviceAction)
+	api("POST /panel/api/devices/{id}/edge", "admin", a.hDeviceEdge)
+	api("POST /panel/api/models/upload-chunk", "admin", a.hUploadChunk)
+	api("GET /panel/api/endpoints", "user", a.hEndpoints)
+	api("GET /panel/api/vast", "admin", a.hVastGet)
+	api("PUT /panel/api/vast", "admin", a.hVastSave)
+	api("POST /panel/api/vast/search", "admin", a.hVastSearch)
+	api("POST /panel/api/vast/rent", "admin", a.hVastRent)
+	api("GET /panel/api/vast/rentals", "admin", a.hVastRentals)
+	api("POST /panel/api/vast/rentals/{id}/action", "admin", a.hVastAction)
+	api("GET /panel/api/groups", "user", a.hListGroups)
+	api("POST /panel/api/groups", "admin", a.hSaveGroup)
+	api("DELETE /panel/api/groups/{id}", "admin", a.hDeleteGroup)
+	api("GET /panel/api/bench", "admin", a.hBenchSettings)
+	api("PUT /panel/api/bench", "admin", a.hSaveBenchSettings)
+	api("POST /panel/api/bench/run", "admin", a.hRunBench)
+	api("GET /panel/api/bench/results", "admin", a.hBenchResults)
+	api("DELETE /panel/api/bench/results", "admin", a.hClearBench)
+	api("PUT /panel/api/model-meta", "admin", a.hSaveModelMeta)
+	api("POST /panel/api/models/pull-url", "admin", a.hPullURL)
+	api("GET /panel/api/prefs", "user", a.hGetPrefs)
+	api("GET /panel/api/chat/conversations", "user", a.hListConversations)
+	api("GET /panel/api/chat/conversations/{id}", "user", a.hGetConversation)
+	api("POST /panel/api/chat/conversations", "user", a.hSaveConversation)
+	api("PUT /panel/api/chat/conversations/{id}", "user", a.hSaveConversation)
+	api("DELETE /panel/api/chat/conversations/{id}", "user", a.hDeleteConversation)
+	api("GET /panel/api/chat/profile", "user", a.hGetProfile)
+	api("PUT /panel/api/chat/profile", "user", a.hSaveProfile)
+	api("POST /panel/api/chat/memories", "user", a.hAddMemory)
+	api("DELETE /panel/api/chat/memories/{id}", "user", a.hDeleteMemory)
+	api("PUT /panel/api/prefs", "user", a.hSavePrefs)
 	api("GET /panel/api/metrics", "admin", a.hMetrics)
 	api("GET /panel/api/ollama/status", "admin", a.hOllamaStatus)
 	api("POST /panel/api/ollama/install", "admin", a.hOllamaInstall)
@@ -235,8 +283,8 @@ func (a *App) sessionUser(r *http.Request) *User {
 	var u User
 	var ll *int64
 	var models string
-	err = a.db.QueryRow(`SELECT u.id,u.username,u.role,u.disabled,u.created_at,u.last_login_at,u.system_prompt,u.allowed_models FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`,
-		sha256hex(c.Value), time.Now().Unix()).Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.Created, &ll, &u.SystemPrompt, &models)
+	err = a.db.QueryRow(`SELECT u.id,u.username,u.role,u.disabled,u.created_at,u.last_login_at,u.system_prompt,u.allowed_models,u.totp_enabled FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`,
+		sha256hex(c.Value), time.Now().Unix()).Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.Created, &ll, &u.SystemPrompt, &models, &u.TOTPEnabled)
 	if err != nil || u.Disabled {
 		return nil
 	}
@@ -294,12 +342,11 @@ func (a *App) hSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "用户名不能为空，密码至少 8 位")
 		return
 	}
-	res, err := a.db.Exec(`INSERT INTO users(username,password_hash,role,created_at) VALUES(?,?,'admin',?)`, in.Username, hashPassword(in.Password), time.Now().Unix())
+	id, err := a.db.Insert(`INSERT INTO users(username,password_hash,role,created_at) VALUES(?,?,'admin',?)`, in.Username, hashPassword(in.Password), time.Now().Unix())
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	id, _ := res.LastInsertId()
 	os.Remove(a.setupCodePath())
 	a.newSession(w, r, id)
 	a.audit(&User{ID: id, Username: in.Username}, panelIP(r), "setup", in.Username, nil)
@@ -449,6 +496,25 @@ func (a *App) hOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	a.db.QueryRow(q, args...).Scan(&today.Req, &today.P, &today.C)
 	out["today"] = map[string]int64{"requests": today.Req, "prompt_tokens": today.P, "completion_tokens": today.C}
+	var nk int64
+	if u.isAdmin() {
+		a.db.QueryRow(`SELECT COUNT(*) FROM api_keys WHERE revoked_at IS NULL`).Scan(&nk)
+	} else {
+		a.db.QueryRow(`SELECT COUNT(*) FROM api_keys WHERE revoked_at IS NULL AND user_id=?`, u.ID).Scan(&nk)
+	}
+	out["key_count"] = nk
+	devs, _ := a.devices.list()
+	online, total := 0, 0
+	for _, d := range devs {
+		if d.Enabled {
+			total++
+			if a.devices.getStatus(d.ID).Online {
+				online++
+			}
+		}
+	}
+	out["devices"] = map[string]int{"online": online, "total": total}
+	out["database"] = a.db.Kind()
 	writeJSON(w, 200, out)
 }
 
@@ -642,10 +708,19 @@ func (a *App) hOllamaLogs(w http.ResponseWriter, r *http.Request) {
 // ---------- models ----------
 
 func (a *App) hModels(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Device") == "" && r.URL.Query().Get("device") == "" {
+		a.hModelsAll(w, r)
+		return
+	}
+	c, _, err := a.ollamaFor(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	var tags struct {
 		Models []map[string]any `json:"models"`
 	}
-	if err := a.ollama.do(r.Context(), "GET", "/api/tags", nil, &tags); err != nil {
+	if err := c.do(r.Context(), "GET", "/api/tags", nil, &tags); err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
@@ -655,7 +730,7 @@ func (a *App) hModels(w http.ResponseWriter, r *http.Request) {
 	var ps struct {
 		Models []map[string]any `json:"models"`
 	}
-	a.ollama.do(r.Context(), "GET", "/api/ps", nil, &ps)
+	c.do(r.Context(), "GET", "/api/ps", nil, &ps)
 	if ps.Models == nil {
 		ps.Models = []map[string]any{}
 	}
@@ -680,9 +755,15 @@ type nameIn struct {
 }
 
 func (a *App) hModelShow(w http.ResponseWriter, r *http.Request) {
+	c, dev, err := a.ollamaFor(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	_ = dev
 	var in nameIn
 	readJSON(r, &in)
-	raw, err := a.ollama.raw(r.Context(), "POST", "/api/show", map[string]any{"model": in.Name})
+	raw, err := c.raw(r.Context(), "POST", "/api/show", map[string]any{"model": in.Name})
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -697,21 +778,33 @@ func validModelName(s string) bool {
 }
 
 func (a *App) hModelPull(w http.ResponseWriter, r *http.Request) {
+	c, dev, err := a.ollamaFor(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	_ = dev
 	var in nameIn
 	readJSON(r, &in)
 	if !validModelName(in.Name) {
 		writeErr(w, 400, "模型名不合法")
 		return
 	}
-	t := a.startPull(strings.TrimSpace(in.Name))
+	t := a.startPull(c, dev, strings.TrimSpace(in.Name))
 	a.audit(currentUser(r), panelIP(r), "model_pull", in.Name, nil)
 	writeJSON(w, 202, t)
 }
 
 func (a *App) hModelDelete(w http.ResponseWriter, r *http.Request) {
+	c, dev, err := a.ollamaFor(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	_ = dev
 	var in nameIn
 	readJSON(r, &in)
-	if err := a.ollama.do(r.Context(), "DELETE", "/api/delete", map[string]any{"model": in.Name}, nil); err != nil {
+	if err := c.do(r.Context(), "DELETE", "/api/delete", map[string]any{"model": in.Name}, nil); err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
@@ -720,13 +813,19 @@ func (a *App) hModelDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) hModelCopy(w http.ResponseWriter, r *http.Request) {
+	c, dev, err := a.ollamaFor(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	_ = dev
 	var in struct{ Source, Destination string }
 	readJSON(r, &in)
 	if !validModelName(in.Destination) {
 		writeErr(w, 400, "新模型名不合法")
 		return
 	}
-	if err := a.ollama.do(r.Context(), "POST", "/api/copy", map[string]any{"source": in.Source, "destination": in.Destination}, nil); err != nil {
+	if err := c.do(r.Context(), "POST", "/api/copy", map[string]any{"source": in.Source, "destination": in.Destination}, nil); err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
@@ -735,11 +834,17 @@ func (a *App) hModelCopy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) hModelUnload(w http.ResponseWriter, r *http.Request) {
+	c, dev, err := a.ollamaFor(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	_ = dev
 	var in nameIn
 	readJSON(r, &in)
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	if err := a.ollama.do(ctx, "POST", "/api/generate", map[string]any{"model": in.Name, "keep_alive": 0}, nil); err != nil {
+	if err := c.do(ctx, "POST", "/api/generate", map[string]any{"model": in.Name, "keep_alive": 0}, nil); err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
@@ -747,15 +852,41 @@ func (a *App) hModelUnload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) hModelLoad(w http.ResponseWriter, r *http.Request) {
+	c, dev, err := a.ollamaFor(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	_ = dev
 	var in nameIn
 	readJSON(r, &in)
 	t := a.tasks.start("load", "加载模型 "+in.Name, func(ctx context.Context, t *Task) error {
-		return a.ollama.stream(ctx, "/api/generate", map[string]any{"model": in.Name, "stream": false}, func(map[string]any) error { return nil })
+		// embedding-only models (bert family etc.) can't /api/generate; load them through /api/embed
+		var show struct {
+			Capabilities []string `json:"capabilities"`
+		}
+		c.do(ctx, "POST", "/api/show", map[string]any{"model": in.Name}, &show)
+		embedOnly := len(show.Capabilities) > 0
+		for _, cp := range show.Capabilities {
+			if cp == "completion" {
+				embedOnly = false
+			}
+		}
+		if embedOnly {
+			return c.doLong(ctx, "POST", "/api/embed", map[string]any{"model": in.Name, "input": "warm up"}, nil)
+		}
+		return c.stream(ctx, "/api/generate", map[string]any{"model": in.Name, "stream": false}, func(map[string]any) error { return nil })
 	})
 	writeJSON(w, 202, t)
 }
 
 func (a *App) hModelCreate(w http.ResponseWriter, r *http.Request) {
+	c, dev, err := a.ollamaFor(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	_ = dev
 	var in struct {
 		Name       string         `json:"name"`
 		Modelfile  string         `json:"modelfile"`
@@ -800,24 +931,82 @@ func (a *App) hModelCreate(w http.ResponseWriter, r *http.Request) {
 	if in.Quantize != "" {
 		req["quantize"] = in.Quantize
 	}
-	t := a.startCreate(strings.TrimSpace(in.Name), req)
+	t := a.startCreate(c, dev, strings.TrimSpace(in.Name), req)
 	a.audit(currentUser(r), panelIP(r), "model_create", in.Name, req)
 	writeJSON(w, 202, t)
 }
 
+var reUploadID = regexp.MustCompile(`^[a-f0-9]{16,64}$`)
+
+// hUploadChunk appends one piece (≤ 64 MiB) of a large file. Cloudflare rejects request
+// bodies over 100 MB on free plans, so the browser sends big GGUF files in pieces.
+func (a *App) hUploadChunk(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("upload")
+	if !reUploadID.MatchString(id) {
+		writeErr(w, 400, "上传编号错误")
+		return
+	}
+	off, err := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+	if err != nil || off < 0 {
+		writeErr(w, 400, "offset 错误")
+		return
+	}
+	dir := filepath.Join(a.cfg.DataDir, "uploads")
+	os.MkdirAll(dir, 0o750)
+	path := filepath.Join(dir, "chunked-"+id+".part")
+	if off == 0 {
+		os.Remove(path)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o640)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer f.Close()
+	st, _ := f.Stat()
+	if st.Size() != off {
+		writeJSON(w, 409, map[string]any{"error": "分片顺序不对", "size": st.Size()})
+		return
+	}
+	f.Seek(off, 0)
+	n, err := io.Copy(f, io.LimitReader(r.Body, 64<<20+1))
+	if err != nil || n > 64<<20 {
+		f.Truncate(off)
+		writeErr(w, 400, "分片上传失败")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"size": off + n})
+}
+
 // hImportGGUF: body is the raw GGUF file (?name=xxx&filename=yyy), or JSON {name, path} for a file already on the server.
 func (a *App) hImportGGUF(w http.ResponseWriter, r *http.Request) {
+	c, dev, err := a.ollamaFor(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	_ = dev
 	name := r.URL.Query().Get("name")
 	var path string
 	cleanup := false
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		var in struct{ Name, Path string }
+		var in struct {
+			Name, Path string
+			Upload     string `json:"upload"` // id from /models/upload-chunk
+		}
 		if err := readJSON(r, &in); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
 		name, path = in.Name, filepath.Clean(in.Path)
-		if !filepath.IsAbs(path) {
+		if in.Upload != "" {
+			if !reUploadID.MatchString(in.Upload) {
+				writeErr(w, 400, "上传编号错误")
+				return
+			}
+			path = filepath.Join(a.cfg.DataDir, "uploads", "chunked-"+in.Upload+".part")
+			cleanup = true
+		} else if !filepath.IsAbs(path) {
 			writeErr(w, 400, "请填写服务器上的绝对路径")
 			return
 		}
@@ -871,9 +1060,9 @@ func (a *App) hImportGGUF(w http.ResponseWriter, r *http.Request) {
 		st, _ := f.Stat()
 		a.tasks.update(t, func(t *Task) { t.Message = "上传到 Ollama"; t.Log = append(t.Log, digest) })
 		pr := &progressReader{r: f, total: st.Size(), on: func(p float64) { a.tasks.update(t, func(t *Task) { t.Progress = p }) }}
-		req, _ := http.NewRequestWithContext(ctx, "POST", a.cfg.OllamaURL+"/api/blobs/"+digest, pr)
+		req, _ := http.NewRequestWithContext(ctx, "POST", c.base+"/api/blobs/"+digest, pr)
 		req.ContentLength = st.Size()
-		resp, err := longHTTP.Do(req)
+		resp, err := c.long().Do(req)
 		f.Close()
 		if err != nil {
 			return err
@@ -894,7 +1083,7 @@ func (a *App) hImportGGUF(w http.ResponseWriter, r *http.Request) {
 			creq["system"] = system
 		}
 		a.tasks.update(t, func(t *Task) { t.Progress = -1; t.Message = "创建模型" })
-		return a.ollama.stream(ctx, "/api/create", creq, func(m map[string]any) error {
+		return c.stream(ctx, "/api/create", creq, func(m map[string]any) error {
 			s, _ := m["status"].(string)
 			a.tasks.update(t, func(t *Task) { t.Message = s; t.Log = append(t.Log, s) })
 			return nil
@@ -945,6 +1134,7 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		Model    string           `json:"model"`
 		Messages []map[string]any `json:"messages"`
 		Think    *bool            `json:"think"`
+		Device   int64            `json:"device"`
 	}
 	// images (and video frames) arrive base64-encoded, so allow a large body here
 	if err := readJSONLimit(r, &in, 64<<20); err != nil {
@@ -979,6 +1169,10 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "你的账号没有使用模型 "+in.Model+" 的权限")
 		return
 	}
+	// the user's own profile and memories (never another user's), then the admin preset
+	if ctxText := a.userContext(u); ctxText != "" {
+		msgs = appendSystemPrompt(msgs, ctxText)
+	}
 	if u != nil && strings.TrimSpace(u.SystemPrompt) != "" {
 		msgs = appendSystemPrompt(msgs, u.SystemPrompt)
 	}
@@ -987,13 +1181,39 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		body["think"] = *in.Think
 	}
 	b, _ := json.Marshal(body)
-	req, _ := http.NewRequestWithContext(r.Context(), "POST", a.cfg.OllamaURL+"/api/chat", strings.NewReader(string(b)))
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := longHTTP.Do(req)
-	if err != nil {
-		writeErr(w, 502, "无法连接 Ollama: "+err.Error())
+	devs, _ := a.route(in.Model, a.userGroups(u))
+	if in.Device > 0 && u.isAdmin() {
+		devs = nil
+		if d, err := a.devices.get(in.Device); err == nil {
+			devs = []*Device{d}
+		}
+	}
+	if len(devs) == 0 {
+		writeErr(w, 404, "没有在线设备上有模型 "+in.Model)
 		return
 	}
+	var resp *http.Response
+	var err error
+	var used *Device
+	for _, d := range devs {
+		c, cerr := a.devices.client(d.ID)
+		if cerr != nil {
+			err = cerr
+			continue
+		}
+		req, _ := http.NewRequestWithContext(r.Context(), "POST", c.base+"/api/chat", strings.NewReader(string(b)))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err = c.long().Do(req)
+		if err == nil {
+			used = d
+			break
+		}
+	}
+	if err != nil || resp == nil {
+		writeErr(w, 502, "无法连接 Ollama: "+fmt.Sprint(err))
+		return
+	}
+	w.Header().Set("X-OllamaDeck-Device", url.QueryEscape(used.Name))
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		data, _ := io.ReadAll(resp.Body)
@@ -1140,27 +1360,6 @@ func (a *App) hClearUsage(w http.ResponseWriter, r *http.Request) {
 	n, _ := res.RowsAffected()
 	a.audit(currentUser(r), panelIP(r), "clear_usage", strconv.FormatInt(n, 10), nil)
 	writeJSON(w, 200, map[string]any{"ok": true, "deleted": n})
-}
-
-func (c *OllamaClient) doLong(ctx context.Context, path string, body any, out any) error {
-	b, _ := json.Marshal(body)
-	req, _ := http.NewRequestWithContext(ctx, "POST", c.base+path, strings.NewReader(string(b)))
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := longHTTP.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 300 {
-		var e struct{ Error string }
-		json.Unmarshal(data, &e)
-		if e.Error != "" {
-			return errors.New(e.Error)
-		}
-		return errors.New(resp.Status)
-	}
-	return json.Unmarshal(data, out)
 }
 
 func pathID(r *http.Request) int64 {

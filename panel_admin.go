@@ -21,6 +21,9 @@ func (a *App) canTouchKey(u *User, id int64) (*APIKey, bool) {
 }
 
 func (a *App) hListKeys(w http.ResponseWriter, r *http.Request) {
+	if !a.requireTOTP(w, r) {
+		return
+	}
 	u := currentUser(r)
 	uid := u.ID
 	if u.isAdmin() {
@@ -41,7 +44,8 @@ func (a *App) hCreateKey(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	var in struct {
 		KeyInput
-		UserID int64 `json:"user_id"`
+		UserID   int64  `json:"user_id"`
+		TOTPCode string `json:"totp_code"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(w, 400, err.Error())
@@ -49,6 +53,19 @@ func (a *App) hCreateKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := in.KeyInput.normalize(u.isAdmin()); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	if len(in.IPWhitelist) == 0 && a.getSetting("allow_key_without_ip") != "1" {
+		writeErr(w, 400, "请至少填写一个允许调用的 IP（可以填多个，每行一个 IP 或网段）。网关只接受白名单内的请求")
+		return
+	}
+	// creating a key always needs a fresh Google Authenticator code
+	if err := a.verifyTOTP(r, u, in.TOTPCode); err != nil {
+		code := 400
+		if err == errTOTPNeedSetup {
+			code = 428
+		}
+		writeJSON(w, code, map[string]any{"error": err.Error(), "need_totp": true, "totp_enabled": err != errTOTPNeedSetup})
 		return
 	}
 	owner := u.ID
@@ -65,6 +82,9 @@ func (a *App) hCreateKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) hUpdateKey(w http.ResponseWriter, r *http.Request) {
+	if !a.requireTOTP(w, r) {
+		return
+	}
 	u := currentUser(r)
 	id := pathID(r)
 	if _, ok := a.canTouchKey(u, id); !ok {
@@ -80,6 +100,10 @@ func (a *App) hUpdateKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if len(in.IPWhitelist) == 0 && a.getSetting("allow_key_without_ip") != "1" {
+		writeErr(w, 400, "请至少保留一个允许调用的 IP")
+		return
+	}
 	if err := a.updateKey(id, in); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -89,6 +113,9 @@ func (a *App) hUpdateKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) hRevokeKey(w http.ResponseWriter, r *http.Request) {
+	if !a.requireTOTP(w, r) {
+		return
+	}
 	u := currentUser(r)
 	id := pathID(r)
 	k, ok := a.canTouchKey(u, id)
@@ -102,6 +129,9 @@ func (a *App) hRevokeKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) hDeleteKey(w http.ResponseWriter, r *http.Request) {
+	if !a.requireTOTP(w, r) {
+		return
+	}
 	u := currentUser(r)
 	id := pathID(r)
 	k, ok := a.canTouchKey(u, id)
@@ -113,6 +143,38 @@ func (a *App) hDeleteKey(w http.ResponseWriter, r *http.Request) {
 	a.acl.invalidate()
 	a.audit(u, panelIP(r), "key_delete", k.Name, map[string]any{"id": id})
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// hRevealKey shows a key's full secret again after a fresh Google Authenticator code.
+func (a *App) hRevealKey(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	id := pathID(r)
+	k, ok := a.canTouchKey(u, id)
+	if !ok {
+		writeErr(w, 404, "Key 不存在")
+		return
+	}
+	var in struct {
+		Code string `json:"code"`
+	}
+	readJSON(r, &in)
+	if err := a.verifyTOTP(r, u, in.Code); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	var enc string
+	a.db.QueryRow(`SELECT key_enc FROM api_keys WHERE id=?`, id).Scan(&enc)
+	if enc == "" {
+		writeErr(w, 400, "这个密钥创建于旧版本，没有保存可查看的副本。需要的话请吊销后重新创建")
+		return
+	}
+	plain, err := a.decrypt(enc)
+	if err != nil {
+		writeErr(w, 500, "解密失败")
+		return
+	}
+	a.audit(u, panelIP(r), "key_reveal", k.Name, map[string]any{"id": id})
+	writeJSON(w, 200, map[string]any{"secret": plain})
 }
 
 // ---------- usage & logs ----------
@@ -221,7 +283,7 @@ func (a *App) hAuditLogs(w http.ResponseWriter, r *http.Request) {
 // ---------- users ----------
 
 func (a *App) hListUsers(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.db.Query(`SELECT id,username,role,disabled,created_at,last_login_at,system_prompt,allowed_models FROM users ORDER BY id`)
+	rows, err := a.db.Query(`SELECT id,username,role,disabled,created_at,last_login_at,system_prompt,allowed_models,totp_enabled FROM users ORDER BY id`)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -231,7 +293,7 @@ func (a *App) hListUsers(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var u User
 		var models string
-		rows.Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.Created, &u.LastLogin, &u.SystemPrompt, &models)
+		rows.Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.Created, &u.LastLogin, &u.SystemPrompt, &models, &u.TOTPEnabled)
 		u.AllowedModels = parseModelList(models)
 		out = append(out, u)
 	}
@@ -281,6 +343,7 @@ func (a *App) hUpdateUser(w http.ResponseWriter, r *http.Request) {
 		Disabled *bool  `json:"disabled"`
 		Password string `json:"password"`
 		// nil = unchanged
+		ResetTOTP     bool      `json:"reset_totp"`
 		SystemPrompt  *string   `json:"system_prompt"`
 		AllowedModels *[]string `json:"allowed_models"`
 	}
@@ -302,10 +365,13 @@ func (a *App) hUpdateUser(w http.ResponseWriter, r *http.Request) {
 		a.db.Exec(`UPDATE users SET role=? WHERE id=?`, in.Role, id)
 	}
 	if in.Disabled != nil {
-		a.db.Exec(`UPDATE users SET disabled=? WHERE id=?`, *in.Disabled, id)
+		a.db.Exec(`UPDATE users SET disabled=? WHERE id=?`, b2i(*in.Disabled), id)
 		if *in.Disabled {
 			a.db.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
 		}
+	}
+	if in.ResetTOTP {
+		a.db.Exec(`UPDATE users SET totp_enabled=0, totp_secret_enc='', totp_last=0 WHERE id=?`, id)
 	}
 	if in.SystemPrompt != nil {
 		if len(*in.SystemPrompt) > maxPresetPrompt {
@@ -439,6 +505,11 @@ type PanelSettings struct {
 	HTTPProxy        string   `json:"http_proxy"`
 	LogRetentionDays int      `json:"log_retention_days"`
 	LANKeylessCIDRs  []string `json:"lan_keyless_cidrs"`
+	// nil = unchanged (older pages send only the fields above)
+	HFEndpoint        *string `json:"hf_endpoint"`
+	AllowKeyWithoutIP *bool   `json:"allow_key_without_ip"`
+	TunnelMaxInflight *int    `json:"tunnel_max_inflight"` // 0 = auto (180 on quick tunnels)
+	CFHeartbeat       *bool   `json:"cf_heartbeat"`        // keep-alive bytes against the 100 s limit
 }
 
 func (a *App) hGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -448,8 +519,15 @@ func (a *App) hGetSettings(w http.ResponseWriter, r *http.Request) {
 		s.LogRetentionDays = 30
 	}
 	a.getSettingJSON("lan_keyless_cidrs", &s.LANKeylessCIDRs)
+	hf := a.getSetting("hf_endpoint")
+	ak := a.getSetting("allow_key_without_ip") == "1"
+	s.HFEndpoint, s.AllowKeyWithoutIP = &hf, &ak
+	tmi, _ := strconv.Atoi(a.getSetting("tunnel_max_inflight"))
+	hb := a.getSetting("cf_heartbeat") != "0"
+	s.TunnelMaxInflight, s.CFHeartbeat = &tmi, &hb
 	writeJSON(w, 200, map[string]any{"settings": s, "config": map[string]string{
 		"panel_addr": a.cfg.PanelAddr, "tunnel_addr": a.cfg.TunnelAddr, "lan_addr": a.cfg.LanAddr, "ollama_url": a.cfg.OllamaURL, "data_dir": a.cfg.DataDir,
+		"database": a.db.Kind(), "container_mode": strconv.FormatBool(a.cfg.ManageOllama),
 	}})
 }
 
@@ -478,6 +556,26 @@ func (a *App) hSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.LogRetentionDays <= 0 {
 		in.LogRetentionDays = 30
+	}
+	if in.HFEndpoint != nil {
+		v := strings.TrimRight(strings.TrimSpace(*in.HFEndpoint), "/")
+		if v != "" && !strings.HasPrefix(v, "https://") && !strings.HasPrefix(v, "http://") {
+			writeErr(w, 400, "Hugging Face 镜像地址需以 https:// 开头")
+			return
+		}
+		a.setSetting("hf_endpoint", v)
+	}
+	if in.AllowKeyWithoutIP != nil {
+		a.setSetting("allow_key_without_ip", map[bool]string{true: "1", false: "0"}[*in.AllowKeyWithoutIP])
+	}
+	if in.TunnelMaxInflight != nil && *in.TunnelMaxInflight >= 0 {
+		a.setSetting("tunnel_max_inflight", strconv.Itoa(*in.TunnelMaxInflight))
+		a.tgate.mu.Lock()
+		a.tgate.checked = time.Time{}
+		a.tgate.mu.Unlock()
+	}
+	if in.CFHeartbeat != nil {
+		a.setSetting("cf_heartbeat", map[bool]string{true: "1", false: "0"}[*in.CFHeartbeat])
 	}
 	a.setSetting("http_proxy", in.HTTPProxy)
 	a.setSetting("log_retention_days", strconv.Itoa(in.LogRetentionDays))

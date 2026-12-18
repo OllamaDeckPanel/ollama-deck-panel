@@ -8,8 +8,14 @@ export class ApiError extends Error {
   }
 }
 
+// device the 模型 page is managing; sent with model-management calls only
+let currentDevice = 0
+export function setCurrentDevice(id: number) { currentDevice = id }
+export function getCurrentDevice() { return currentDevice }
+
 export async function api<T = any>(method: string, path: string, body?: any, raw?: BodyInit, extraHeaders?: Record<string, string>): Promise<T> {
   const headers: Record<string, string> = { 'X-OllamaDeck': '1', ...(extraHeaders || {}) }
+  if (currentDevice && /^\/(models(?!\/all)|catalog)/.test(path)) headers['X-Device'] = String(currentDevice)
   let payload: BodyInit | undefined = raw
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json'

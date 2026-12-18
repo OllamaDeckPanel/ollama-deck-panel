@@ -12,14 +12,18 @@ import Users from './pages/Users'
 import Settings from './pages/Settings'
 import Playground from './pages/Playground'
 import Monitor from './pages/Monitor'
+import Devices from './pages/Devices'
+import Rank from './pages/Rank'
 
-export type Me = { id: number; username: string; role: 'admin' | 'user'; system_prompt?: string; allowed_models?: string[] }
+export type Me = { id: number; username: string; role: 'admin' | 'user'; system_prompt?: string; allowed_models?: string[]; totp_enabled?: boolean }
 
 const NAV: { id: string; label: string; admin?: boolean; icon: string }[] = [
   { id: 'overview', label: '概览', icon: '◎' },
   { id: 'monitor', label: '资源监控', admin: true, icon: '▦' },
+  { id: 'devices', label: '设备', admin: true, icon: '▣' },
   { id: 'models', label: '模型', icon: '◆' },
-  { id: 'playground', label: '试一试', icon: '✎' },
+  { id: 'rank', label: '模型排行', icon: '↯' },
+  { id: 'chat', label: '对话', icon: '✎' },
   { id: 'keys', label: 'API 密钥', icon: '⚿' },
   { id: 'access', label: 'IP 访问控制', admin: true, icon: '⛨' },
   { id: 'tunnel', label: '外网访问', admin: true, icon: '☁' },
@@ -73,11 +77,14 @@ export default function App() {
 
   const isAdmin = me.role === 'admin'
   const nav = NAV.filter(n => !n.admin || isAdmin)
-  const current = nav.find(n => n.id === page) ? page : 'overview'
+  const pg = page === 'playground' ? 'chat' : page
+  const current = nav.find(n => n.id === pg) ? pg : 'overview'
   const pages: Record<string, React.ReactNode> = {
     overview: <Overview me={me} go={go} />,
     models: <Models me={me} />,
-    playground: <Playground me={me} />,
+    chat: <Playground me={me} />,
+    devices: <Devices />,
+    rank: <Rank me={me} />,
     monitor: <Monitor />,
     keys: <Keys me={me} />,
     access: <Access />,
@@ -102,6 +109,7 @@ export default function App() {
           <div>{me.username} · {isAdmin ? '管理员' : '用户'}</div>
           <div className="row gap-s">
             <PasswordButton />
+            <ThemeButton />
             <button className="ghost small" onClick={async () => { await post('/auth/logout'); setMe(null); setState('login') }}>退出</button>
           </div>
           <div className="muted small">v{version}</div>
@@ -113,6 +121,21 @@ export default function App() {
       </main>
     </div>
   )
+}
+
+type Theme = 'auto' | 'light' | 'dark'
+export function applyTheme(t?: Theme) {
+  const v = t || (localStorage.getItem('odk_theme') as Theme) || 'auto'
+  if (v === 'auto') document.documentElement.removeAttribute('data-theme')
+  else document.documentElement.setAttribute('data-theme', v)
+}
+function ThemeButton() {
+  const [t, setT] = useState<Theme>((localStorage.getItem('odk_theme') as Theme) || 'auto')
+  const next: Record<Theme, Theme> = { auto: 'light', light: 'dark', dark: 'auto' }
+  const label: Record<Theme, string> = { auto: '◐ 跟随系统', light: '☀ 日间', dark: '☾ 夜间' }
+  return <button className="ghost small" title="切换日夜模式" onClick={() => {
+    const n = next[t]; setT(n); localStorage.setItem('odk_theme', n); applyTheme(n)
+  }}>{label[t]}</button>
 }
 
 function PasswordButton() {

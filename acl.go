@@ -259,3 +259,16 @@ func (l *Limiter) acquire(keyID int64, rpm, maxConc int) (func(), string) {
 		})
 	}, ""
 }
+
+// keyAllowsEntry reports whether the key has an allow rule covering this entry (strict whitelist mode).
+func (c *ACLCache) keyAllowsEntry(id int64, entry string) bool {
+	c.load()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, r := range c.perKey[id] {
+		if r.Action == "allow" && (r.Entry == "all" || r.Entry == entry) {
+			return true
+		}
+	}
+	return false
+}

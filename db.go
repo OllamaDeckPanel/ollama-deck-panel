@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strconv"
+	"strings"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "modernc.org/sqlite"
+)
+
+// DB wraps database/sql so the same queries (written with ? placeholders) run on
+// SQLite (single machine / containers) and PostgreSQL (manager installs).
+type DB struct {
+	*sql.DB
+	pg bool
+}
+
+type Tx struct {
+	*sql.Tx
+	pg bool
+}
+
+// rebind turns ? placeholders into $1, $2 … for PostgreSQL (no ? appears inside our string literals).
+func rebind(pg bool, q string) string {
+	if !pg || !strings.Contains(q, "?") {
+		return q
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range q {
+		if r == '?' {
+			n++
+			b.WriteString("$" + strconv.Itoa(n))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func (d *DB) Exec(q string, args ...any) (sql.Result, error) {
+	return d.DB.Exec(rebind(d.pg, q), args...)
+}
+func (d *DB) Query(q string, args ...any) (*sql.Rows, error) {
+	return d.DB.Query(rebind(d.pg, q), args...)
+}
+func (d *DB) QueryRow(q string, args ...any) *sql.Row {
+	return d.DB.QueryRow(rebind(d.pg, q), args...)
+}
+func (d *DB) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	return d.DB.QueryContext(ctx, rebind(d.pg, q), args...)
+}
+func (d *DB) Begin() (*Tx, error) {
+	t, err := d.DB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	return &Tx{t, d.pg}, nil
+}
+
+// Insert runs an INSERT and returns the new row id (RETURNING id on PostgreSQL).
+func (d *DB) Insert(q string, args ...any) (int64, error) {
+	if d.pg {
+		var id int64
+		err := d.DB.QueryRow(rebind(true, q)+" RETURNING id", args...).Scan(&id)
+		return id, err
+	}
+	res, err := d.DB.Exec(q, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (t *Tx) Exec(q string, args ...any) (sql.Result, error) {
+	return t.Tx.Exec(rebind(t.pg, q), args...)
+}
+func (t *Tx) QueryRow(q string, args ...any) *sql.Row {
+	return t.Tx.QueryRow(rebind(t.pg, q), args...)
+}
+func (t *Tx) Insert(q string, args ...any) (int64, error) {
+	if t.pg {
+		var id int64
+		err := t.Tx.QueryRow(rebind(true, q)+" RETURNING id", args...).Scan(&id)
+		return id, err
+	}
+	res, err := t.Tx.Exec(q, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (d *DB) Kind() string {
+	if d.pg {
+		return "PostgreSQL"
+	}
+	return "SQLite"
+}
+
+// openDB opens PostgreSQL when url is set (postgres://…), otherwise SQLite at path.
+func openDB(url, sqlitePath string) (*DB, error) {
+	if url != "" {
+		db, err := sql.Open("pgx", url)
+		if err != nil {
+			return nil, err
+		}
+		db.SetMaxOpenConns(16)
+		if err := db.Ping(); err != nil {
+			return nil, fmt.Errorf("连接 PostgreSQL 失败: %w", err)
+		}
+		return &DB{db, true}, nil
+	}
+	db, err := sql.Open("sqlite", "file:"+sqlitePath+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(4)
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+		return nil, err
+	}
+	return &DB{db, false}, nil
+}
+
+// schema uses {{ID}} {{INT}} {{REAL}} tokens filled in per dialect.
+const schema = `
+CREATE TABLE IF NOT EXISTS users(
+  id {{ID}},
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'user',
+  disabled {{INT}} NOT NULL DEFAULT 0,
+  created_at {{INT}} NOT NULL,
+  last_login_at {{INT}},
+  system_prompt TEXT NOT NULL DEFAULT '',
+  allowed_models TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS sessions(
+  token_hash TEXT PRIMARY KEY,
+  user_id {{INT}} NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  ip TEXT,
+  expires_at {{INT}} NOT NULL
+);
+CREATE TABLE IF NOT EXISTS api_keys(
+  id {{ID}},
+  user_id {{INT}} NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  prefix TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE,
+  scopes TEXT NOT NULL DEFAULT '["inference","embed"]',
+  allowed_models TEXT NOT NULL DEFAULT '[]',
+  rpm_limit {{INT}} NOT NULL DEFAULT 0,
+  max_concurrency {{INT}} NOT NULL DEFAULT 0,
+  expires_at {{INT}},
+  revoked_at {{INT}},
+  last_used_at {{INT}},
+  last_used_ip TEXT,
+  created_at {{INT}} NOT NULL,
+  system_prompt TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS ip_rules(
+  id {{ID}},
+  scope TEXT NOT NULL,
+  api_key_id {{INT}} REFERENCES api_keys(id) ON DELETE CASCADE,
+  cidr TEXT NOT NULL,
+  action TEXT NOT NULL,
+  entry TEXT NOT NULL DEFAULT 'all',
+  note TEXT NOT NULL DEFAULT '',
+  created_at {{INT}} NOT NULL
+);
+CREATE TABLE IF NOT EXISTS request_logs(
+  id {{ID}},
+  ts {{INT}} NOT NULL,
+  api_key_id {{INT}},
+  key_name TEXT,
+  client_ip TEXT,
+  entry TEXT,
+  method TEXT,
+  path TEXT,
+  model TEXT,
+  status {{INT}},
+  latency_ms {{INT}},
+  prompt_tokens {{INT}} NOT NULL DEFAULT 0,
+  completion_tokens {{INT}} NOT NULL DEFAULT 0,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reqlog_ts ON request_logs(ts);
+CREATE TABLE IF NOT EXISTS usage_daily(
+  date TEXT NOT NULL,
+  api_key_id {{INT}} NOT NULL,
+  model TEXT NOT NULL,
+  requests {{INT}} NOT NULL DEFAULT 0,
+  prompt_tokens {{INT}} NOT NULL DEFAULT 0,
+  completion_tokens {{INT}} NOT NULL DEFAULT 0,
+  PRIMARY KEY(date, api_key_id, model)
+);
+CREATE TABLE IF NOT EXISTS audit_logs(
+  id {{ID}},
+  ts {{INT}} NOT NULL,
+  user_id {{INT}},
+  username TEXT,
+  ip TEXT,
+  action TEXT NOT NULL,
+  target TEXT,
+  detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts);
+CREATE TABLE IF NOT EXISTS settings(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS device_groups(
+  id {{ID}},
+  name TEXT NOT NULL UNIQUE,
+  description TEXT NOT NULL DEFAULT '',
+  created_at {{INT}} NOT NULL
+);
+CREATE TABLE IF NOT EXISTS devices(
+  id {{ID}},
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  host TEXT NOT NULL DEFAULT '',
+  port {{INT}} NOT NULL DEFAULT 22,
+  username TEXT NOT NULL DEFAULT 'root',
+  auth TEXT NOT NULL DEFAULT 'key',
+  secret_enc TEXT NOT NULL DEFAULT '',
+  host_key TEXT NOT NULL DEFAULT '',
+  group_id {{INT}} REFERENCES device_groups(id) ON DELETE SET NULL,
+  ollama_port {{INT}} NOT NULL DEFAULT 11434,
+  enabled {{INT}} NOT NULL DEFAULT 1,
+  note TEXT NOT NULL DEFAULT '',
+  created_at {{INT}} NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_meta(
+  model TEXT PRIMARY KEY,
+  weight {{REAL}} NOT NULL DEFAULT 1,
+  strengths TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS model_stats(
+  device_id {{INT}} NOT NULL,
+  model TEXT NOT NULL,
+  tps {{REAL}} NOT NULL DEFAULT 0,
+  ttft_ms {{INT}} NOT NULL DEFAULT 0,
+  ok_rate {{REAL}} NOT NULL DEFAULT 0,
+  updated_at {{INT}} NOT NULL DEFAULT 0,
+  PRIMARY KEY(device_id, model)
+);
+CREATE TABLE IF NOT EXISTS bench_results(
+  id {{ID}},
+  ts {{INT}} NOT NULL,
+  run_id TEXT NOT NULL,
+  device_id {{INT}} NOT NULL,
+  model TEXT NOT NULL,
+  question TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '',
+  answer TEXT NOT NULL DEFAULT '',
+  tps {{REAL}} NOT NULL DEFAULT 0,
+  ttft_ms {{INT}} NOT NULL DEFAULT 0,
+  total_ms {{INT}} NOT NULL DEFAULT 0,
+  tokens {{INT}} NOT NULL DEFAULT 0,
+  ok {{INT}} NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_bench_ts ON bench_results(ts);
+CREATE TABLE IF NOT EXISTS conversations(
+  id {{ID}},
+  user_id {{INT}} NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  messages TEXT NOT NULL DEFAULT '[]',
+  created_at {{INT}} NOT NULL,
+  updated_at {{INT}} NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conv_user ON conversations(user_id, updated_at);
+CREATE TABLE IF NOT EXISTS memories(
+  id {{ID}},
+  user_id {{INT}} NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  content TEXT NOT NULL,
+  created_at {{INT}} NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_user ON memories(user_id);
+CREATE TABLE IF NOT EXISTS vast_rentals(
+  id {{ID}},
+  instance_id {{INT}} NOT NULL DEFAULT 0,
+  offer_id {{INT}} NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  gpu TEXT NOT NULL DEFAULT '',
+  num_gpus {{INT}} NOT NULL DEFAULT 0,
+  geolocation TEXT NOT NULL DEFAULT '',
+  dph {{REAL}} NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'creating',
+  device_id {{INT}},
+  models TEXT NOT NULL DEFAULT '[]',
+  error TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at {{INT}} NOT NULL,
+  ended_at {{INT}} NOT NULL DEFAULT 0
+)
+`
+
+// columns added after a table first shipped; ALTER is retried harmlessly.
+var migrations = []struct{ table, col, def string }{
+	{"users", "system_prompt", "TEXT NOT NULL DEFAULT ''"},
+	{"users", "allowed_models", "TEXT NOT NULL DEFAULT '[]'"},
+	{"api_keys", "system_prompt", "TEXT NOT NULL DEFAULT ''"},
+	// v0.4
+	{"users", "model_order", "TEXT NOT NULL DEFAULT '[]'"},
+	{"users", "group_order", "TEXT NOT NULL DEFAULT '[]'"},
+	{"users", "profile", "TEXT NOT NULL DEFAULT ''"},
+	{"users", "totp_secret_enc", "TEXT NOT NULL DEFAULT ''"},
+	{"users", "totp_enabled", "{{INT}} NOT NULL DEFAULT 0"},
+	{"users", "totp_last", "{{INT}} NOT NULL DEFAULT 0"},
+	{"sessions", "totp_at", "{{INT}} NOT NULL DEFAULT 0"},
+	{"api_keys", "key_enc", "TEXT NOT NULL DEFAULT ''"},
+	{"request_logs", "device_id", "{{INT}}"},
+	{"devices", "edge_mode", "TEXT NOT NULL DEFAULT ''"},
+	{"devices", "edge_token_enc", "TEXT NOT NULL DEFAULT ''"},
+	{"devices", "edge_hostname", "TEXT NOT NULL DEFAULT ''"},
+	{"devices", "edge_url", "TEXT NOT NULL DEFAULT ''"},
+	{"devices", "edge_cf", "TEXT NOT NULL DEFAULT ''"},
+	{"devices", "edge_error", "TEXT NOT NULL DEFAULT ''"},
+	{"devices", "edge_synced_at", "{{INT}} NOT NULL DEFAULT 0"},
+	{"devices", "edge_log_id", "{{INT}} NOT NULL DEFAULT 0"},
+	{"devices", "vast_id", "{{INT}} NOT NULL DEFAULT 0"},
+	{"devices", "vast_dph", "{{REAL}} NOT NULL DEFAULT 0"},
+}
+
+func (d *DB) fill(s string) string {
+	if d.pg {
+		return strings.NewReplacer("{{ID}}", "BIGSERIAL PRIMARY KEY", "{{INT}}", "BIGINT", "{{REAL}}", "DOUBLE PRECISION").Replace(s)
+	}
+	return strings.NewReplacer("{{ID}}", "INTEGER PRIMARY KEY AUTOINCREMENT", "{{INT}}", "INTEGER", "{{REAL}}", "REAL").Replace(s)
+}
+
+func (d *DB) migrate() error {
+	for _, stmt := range strings.Split(d.fill(schema), ";\n") {
+		if strings.TrimSpace(stmt) == "" {
+			continue
+		}
+		if _, err := d.DB.Exec(stmt); err != nil {
+			return fmt.Errorf("schema: %w\n%s", err, stmt)
+		}
+	}
+	for _, m := range migrations {
+		q := "ALTER TABLE " + m.table + " ADD COLUMN "
+		if d.pg {
+			q += "IF NOT EXISTS "
+		}
+		if _, err := d.DB.Exec(q + m.col + " " + d.fill(m.def)); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return fmt.Errorf("migrate %s.%s: %w", m.table, m.col, err)
+		}
+	}
+	return nil
+}
+
+// copyAll copies every table from src (SQLite) into an empty dst (PostgreSQL).
+func copyAll(src, dst *DB) (map[string]int, error) {
+	tables := []string{"users", "settings", "device_groups", "devices", "api_keys", "sessions", "ip_rules", "request_logs",
+		"usage_daily", "audit_logs", "model_meta", "model_stats", "bench_results", "conversations", "memories", "vast_rentals"}
+	var n int
+	if err := dst.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err == nil && n > 0 {
+		return nil, fmt.Errorf("目标 PostgreSQL 里已经有 %d 个用户，为避免覆盖已停止迁移", n)
+	}
+	counts := map[string]int{}
+	tx, err := dst.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	for _, t := range tables {
+		rows, err := src.Query("SELECT * FROM " + t)
+		if err != nil {
+			continue // table missing in an old database
+		}
+		cols, _ := rows.Columns()
+		ph := make([]string, len(cols))
+		for i := range ph {
+			ph[i] = "?"
+		}
+		ins := "INSERT INTO " + t + "(" + strings.Join(cols, ",") + ") VALUES(" + strings.Join(ph, ",") + ")"
+		for rows.Next() {
+			vals := make([]any, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			for i, v := range vals {
+				if b, ok := v.([]byte); ok {
+					vals[i] = string(b)
+				}
+			}
+			if _, err := tx.Exec(ins, vals...); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("%s: %w", t, err)
+			}
+			counts[t]++
+		}
+		rows.Close()
+		// move the sequence past copied ids
+		if t != "settings" && t != "sessions" && t != "usage_daily" && t != "model_meta" && t != "model_stats" {
+			tx.Exec("SELECT setval(pg_get_serial_sequence('" + t + "','id'), COALESCE((SELECT MAX(id) FROM " + t + "),0)+1, false)")
+		}
+	}
+	return counts, tx.Commit()
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

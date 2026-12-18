@@ -301,7 +301,7 @@ func (q *QuickTunnels) start(kind string) error {
 	urlFile := filepath.Join(q.app.cfg.DataDir, "quick-tunnel-"+kind)
 	os.Remove(urlFile)
 	t.sup.onLine = func(l string) {
-		if u := reTryCF.FindString(l); u != "" {
+		if u := reTryCF.FindString(l); u != "" && u != "https://api.trycloudflare.com" {
 			q.mu.Lock()
 			t.url = u
 			q.mu.Unlock()

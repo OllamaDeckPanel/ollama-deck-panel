@@ -8,10 +8,24 @@
 
 **也能装在 Vast.ai 这类 Docker 容器里**：没有 systemd 时自动进入容器模式，由面板直接管理 Ollama；装完马上给一个 Cloudflare 临时地址（`https://xxx.trycloudflare.com`），不用开放端口就能打开面板，之后再绑定自己的域名。
 
-- 单个二进制 + SQLite，零外部依赖；前端打包在程序里
+- 单个二进制，前端打包在程序里；数据库默认 PostgreSQL（安装脚本自动配置），容器里用 SQLite
 - 兼容 OpenAI 接口，Open WebUI、LobeChat、Cherry Studio、各类 SDK 填地址和密钥即可用
 - Ollama 被锁定只监听本机，所有外部请求都要经过网关的 IP 规则和密钥校验
 - 许可证 AGPL-3.0
+
+## v0.4 新功能
+
+- **管理端 + 多台设备**：面板可以单独装在一台 VPS 上（`--manager`，本机不装 Ollama），在「设备」页通过 SSH（管理端公钥、密码或私钥）添加任意多台机器，包括 Vast.ai 租用机。远程 Ollama 只监听它自己的 127.0.0.1，管理端经 SSH 隧道访问，**不用在远程机上开端口**。可以远程安装/启停 Ollama、看日志、看 CPU/内存/磁盘/GPU，在「模型」页切换设备拉取和管理模型。
+- **设备组**：设备可以分组；每个用户可以选择自己用哪些组、按什么顺序。
+- **自动路由与故障切换**：API 请求自动发到有这个模型、实测速度最快且最空闲的设备；设备连不上时自动换下一台。模型名填 `auto` 时按用户自己的模型顺序或“速度 × 权重”自动选模型。
+- **自动测试与模型排行**：管理员设置测试题，面板定时在每台设备上跑每个模型，记录回答、tokens/秒、首字延迟和成功率；「模型排行」页所有用户都能看到速度和擅长内容，并自定义自己的模型调用顺序。
+- **直连入口（远程机自己的 Cloudflare 隧道）**：在设备卡片上一键给远程机开隧道（临时地址 / 用面板的 CF Token 自动建子域名 / 粘贴自己的隧道 Token）。远程机上运行一个精简网关，用户、密钥、IP 白名单由管理端自动同步过去，请求日志定期拉回统计；**API 流量直接到远程机，不经过管理端**，也分摊了单条隧道的并发和流量限制。只有设备组包含这台设备的用户才能用这个入口。用户在「API 密钥」页能看到自己可用的全部接入地址。
+- **Cloudflare 限制处理**：单个请求 100 秒内无返回会被 Cloudflare 断开（524），网关对非流式请求提前返回并发送空白心跳、对 /v1 流式请求发送 SSE 心跳；临时隧道超过 200 并发会被拒，网关在 180 时先返回 429；请求体上限 100 MB，面板上传 GGUF 改成 32 MB 分片。
+- **Vast.ai 自动租机**：填 Vast API Key、单台价格上限、总预算、地区、GPU 型号、显存、磁盘等条件，搜索符合条件的机器，管理员确认后自动租用 → 添加面板 SSH 公钥 → 开机 → 加入设备 → 安装 Ollama → 拉取模型（可选开直连入口）。支持停机、开机、销毁，超预算不允许再租。
+- **对话**（原“试一试”）：对话保存在服务器上、按账号隔离，换浏览器也能看到；每个用户有自己的**画像和记忆**，只带给自己的对话，不会混到别人那里；显示回答的设备和速度。**向量模型**（bge-m3、mxbai-embed-large 等）在模型列表里标出“向量（不能对话）”，对话页有“向量测试”。
+- **API 密钥安全**：创建密钥必须绑定并验证**谷歌验证器**（Google Authenticator 等 TOTP 应用），并填写 IP 白名单（可多个 IP/网段）；之后查看、编辑密钥也要验证；网关**只接受白名单内 IP 的请求**。
+- **Hugging Face 链接拉取**：粘贴 huggingface.co 仓库或 .gguf 文件链接即可安装，可设置 HF 镜像。
+- **日间 / 夜间模式**：侧边栏底部切换（跟随系统 / 日间 / 夜间）。
 
 ## 快速安装
 
@@ -22,6 +36,11 @@ curl -fsSL https://raw.githubusercontent.com/OllamaDeckPanel/ollama-deck-panel/m
 ```
 
 脚本会自动下载最新版本，安装 Ollama（官方脚本）和 cloudflared，注册 systemd 服务，并开一个 Cloudflare 临时地址。结束时打印面板地址（局域网地址 + `https://xxx.trycloudflare.com` 临时地址）和**初始化码**，打开任意一个，用初始化码创建管理员即可。不想要临时地址加 `--no-quick-tunnel`，之后也可以在「外网访问」页随时开关。
+
+常用参数：
+
+- `--manager`：只装管理端（单独的 VPS），本机不装 Ollama，模型都跑在「设备」页添加的远程机上。
+- 数据库：systemd 主机默认自动安装 PostgreSQL 并创建数据库（只监听本机，随机密码写入 `/etc/ollamadeck/ollamadeck.env`）；从旧版本升级时会自动把 SQLite 数据迁移过去。`--postgres postgres://用户:密码@主机/库` 使用已有数据库，`--sqlite` 继续用 SQLite。
 
 ### 在 Vast.ai（或其他没有 systemd 的容器）上安装
 
@@ -201,12 +220,14 @@ sudo journalctl -u ollama -f            # Ollama 日志
 sudo ollamadeck setup-code              # 查看初始化码
 sudo ollamadeck reset-password admin 新密码
 sudo ollamadeck reset-acl               # 清空全局 IP 规则
+sudo ollamadeck reset-totp 用户名        # 手机丢失：解除谷歌验证器绑定
+sudo ollamadeck migrate-to-postgres 'postgres://…'   # 手动把 SQLite 数据迁到 PostgreSQL
 ```
 
 容器模式（Vast.ai 等）没有 systemctl：日志 `tail -f /var/log/ollamadeck.log`，重启面板 `pkill -f '/usr/local/bin/ollamadeck serve'; sleep 1; /usr/local/bin/ollamadeck-start`，Ollama 的启停和日志都在面板「Ollama 服务」页。
 
 配置文件：`/etc/ollamadeck/ollamadeck.env`（监听地址等，改完 `sudo systemctl restart ollamadeck`）
-数据目录：`/var/lib/ollamadeck`（SQLite 数据库 + 主密钥，备份复制整个目录）
+数据目录：`/var/lib/ollamadeck`（主密钥、SSH 管理密钥；用 SQLite 时还有数据库）。用 PostgreSQL 时备份数据库用 `sudo -u postgres pg_dump ollamadeck > backup.sql`，**主密钥 `master.key` 也要一起备份**，否则密钥副本、SSH 密码等加密数据无法解密。
 Ollama 覆盖配置：`/etc/systemd/system/ollama.service.d/ollamadeck.conf`（由面板生成）
 
 ## 安全设计要点
@@ -218,14 +239,17 @@ Ollama 覆盖配置：`/etc/systemd/system/ollama.service.d/ollamadeck.conf`（�
 - 面板会检查 11434 是否意外监听在非本机地址并告警。
 - **面板端口不要直接暴露到公网。** 如需外网管理，可在绑定域名时填“面板子域名”，并在 Cloudflare Zero Trust 里给它加 Access 登录保护。
 
-## 已知限制（v0.3）
+## 已知限制（v0.4）
 
-- 只支持单机；多版本 Ollama 并存、面板自升级、2FA、按 Token 配额都还没有。
+- 多版本 Ollama 并存、面板自升级、按 Token 配额还没有。
+- 直连入口用临时隧道（trycloudflare）时：地址重启会变、不支持 /v1 的 SSE 流式输出、最多 200 并发，正式使用请绑定域名。
+- 超过 100 秒的非流式请求开启心跳后，之后再出错时 HTTP 状态码仍是 200，错误信息在 JSON 里。
+- Vast.ai 对接按其公开 API 编写，没有在真实账号上做过完整测试；租用会立即开始扣费，请设置好预算。
 - 不能生成图片/视频（Ollama 在 Linux 上不支持），只能看图/看视频帧后输出文字。
 - 容器模式下面板以 root 运行（容器本身就是隔离边界）。
 - 资源监控只在内存里保留最近 30 分钟；GPU 监控只支持 NVIDIA（需要 nvidia-smi）。
 - 不帮你安装显卡驱动，只检测和提示。
-- GGUF 浏览器上传不支持断点续传；经 Cloudflare 访问面板时单次上传上限 100 MB，大文件请在局域网上传或用“服务器路径”导入。分卷 GGUF 需先合并。
+- GGUF 浏览器上传按 32 MB 分片发送（可经过 Cloudflare），但不支持断点续传。分卷 GGUF 需先合并。
 - 面板“安装 Ollama”使用官方在线脚本；国内镜像尚未内置，可在「设置」里配置代理。
 
 ## 从源码构建
