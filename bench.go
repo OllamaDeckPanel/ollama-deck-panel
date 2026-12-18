@@ -146,6 +146,9 @@ func (a *App) startBench(models []string, onlyDevice int64) (*Task, error) {
 			if len(want) > 0 && !want[normModel(n)] {
 				continue
 			}
+			if len(want) == 0 && a.markFor(d.ID, n) != nil {
+				continue // marked unsuitable for this device: only tested when picked explicitly
+			}
 			if !tagCanChat(t) {
 				if len(want) > 0 {
 					skipped = append(skipped, benchTarget{d, n})
@@ -231,6 +234,7 @@ func (a *App) benchOne(ctx context.Context, runID string, tg benchTarget, bs Ben
 	var sumTPS float64
 	var sumTTFT int64
 	ok, n := 0, 0
+	reasons := map[string]int{}
 	for _, q := range bs.Questions {
 		if ctx.Err() != nil {
 			return
@@ -280,6 +284,7 @@ func (a *App) benchOne(ctx context.Context, runID string, tg benchTarget, bs Ben
 				err = fmt.Errorf("timeout after %ds: %v", bs.TimeoutSec, err)
 			}
 			errMsg = benchFailReason(err, resp.Message.Content, resp.EvalCount)
+			reasons[unsuitableReason(errMsg)]++
 		}
 		if good {
 			ok++
@@ -298,6 +303,13 @@ func (a *App) benchOne(ctx context.Context, runID string, tg benchTarget, bs Ben
 	}
 	if n == 0 {
 		return
+	}
+	if ok == 0 && ctx.Err() == nil {
+		for r, c := range reasons {
+			if r != "" && c == n {
+				a.autoMark(tg.dev.ID, tg.model, r)
+			}
+		}
 	}
 	st := ModelStat{OKRate: float64(ok) / float64(n), Updated: time.Now().Unix()}
 	if ok > 0 {

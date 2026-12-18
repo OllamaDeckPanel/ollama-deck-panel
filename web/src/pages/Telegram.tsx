@@ -30,22 +30,22 @@ export default function Telegram({ me }: { me: Me }) {
       <div className="row between wrap"><h1>Telegram</h1>
         <div className="row gap-s">
           {isAdmin && <label className="small"><input type="checkbox" checked={all} onChange={e => setAll(e.target.checked)} /> 显示所有用户的账号</label>}
-          <button className="primary" disabled={!d.data.bot_ready} onClick={newCode}>＋ 绑定 Telegram 账号</button>
+          <button className="primary" disabled={!d.data.bot_ready} onClick={newCode}>＋ 绑定 Telegram 账号 / 群组</button>
         </div>
       </div>
       {!d.data.bot_ready && <div className="alert warn small">{isAdmin ? <>还没有配置机器人：到「设置 → Telegram 机器人」填写 BotFather 给的 Token。</> : '管理员还没有配置 Telegram 机器人。'}</div>}
       <div className="card">
-        <p className="small">可以绑定一个或多个 Telegram 账号（自己的小号、测试号、群里使用的账号都可以），每个账号单独设置<b>附加提示词</b>和<b>默认模型</b>，用来测试不同的人设和模型。在 Telegram 里直接给机器人 {d.data.bot_name ? <b>@{d.data.bot_name}</b> : '机器人'} 发消息就会用你的账号权限调用模型，用量计入你的账号。</p>
+        <p className="small">可以绑定一个或多个 Telegram 账号（自己的小号、测试号都可以），也可以绑定<b>群组</b>，每个账号单独设置<b>附加提示词</b>和<b>默认模型</b>，用来测试不同的人设和模型。在 Telegram 里直接给机器人 {d.data.bot_name ? <b>@{d.data.bot_name}</b> : '机器人'} 发消息就会用你的账号权限调用模型，用量计入你的账号。</p>
         <p className="muted small">机器人命令：/new 开始新对话 · /model 名称 切换模型 · /models 可用模型 · /prompt 文字 修改附加提示词 · /whoami 当前设置{isAdmin ? ' · /status 设备状态（管理员）' : ''}</p>
       </div>
       {links.length === 0 ? <Empty>还没有绑定 Telegram 账号</Empty> : (
         <div className="card"><div className="table-wrap"><table>
-          <thead><tr>{all && <th>用户</th>}<th>名称</th><th>Telegram 账号</th><th>默认模型</th><th>附加提示词</th><th>状态</th><th>绑定时间</th><th></th></tr></thead>
+          <thead><tr>{all && <th>用户</th>}<th>名称</th><th>Telegram 账号 / 群组</th><th>默认模型</th><th>附加提示词</th><th>状态</th><th>绑定时间</th><th></th></tr></thead>
           <tbody>{links.map(l => (
             <tr key={l.id}>
               {all && <td className="small">#{l.user_id}</td>}
               <td><b>{l.label || '—'}</b></td>
-              <td className="small">{l.tg_name}{l.tg_username && <span className="muted"> @{l.tg_username}</span>}</td>
+              <td className="small">{(l.chat_type === 'group' || l.chat_type === 'supergroup') ? <><Badge kind="info">群组</Badge> {l.tg_name}<div className="muted">{l.reply_mode === 'all' ? '回复所有消息' : '仅 @机器人 / 回复机器人'}{l.allow_all ? '' : ' · 仅绑定者'}</div></> : <>{l.tg_name}{l.tg_username && <span className="muted"> @{l.tg_username}</span>}</>}</td>
               <td className="small">{l.model || <span className="muted">自动</span>}</td>
               <td className="small trunc" style={{ maxWidth: 280 }} title={l.prompt}>{l.prompt || <span className="muted">—</span>}</td>
               <td>{l.enabled ? <Badge kind="ok">启用</Badge> : <Badge kind="muted">停用</Badge>}{l.alerts && <> <Badge kind="warn">接收预警</Badge></>}</td>
@@ -67,7 +67,13 @@ export default function Telegram({ me }: { me: Me }) {
           <p><a href={bind.link} target="_blank" rel="noreferrer">{bind.link}</a> <Copy text={bind.link} /></p>
           <p className="small">方式二：给机器人 @{bind.bot_name} 发送：</p>
           <pre className="log">/bind {bind.code}</pre><Copy text={'/bind ' + bind.code} />
-          <p className="muted small">绑定码 10 分钟内有效，只能用一次。要绑定多个账号，每个账号分别生成一次绑定码。绑定成功后这个窗口会自动关闭。</p>
+          <h4>绑定群组</h4>
+          <ol className="small">
+            <li>在群里添加机器人 @{bind.bot_name} 为成员。</li>
+            <li>在群里发送：<code>/bind@{bind.bot_name} {bind.code}</code> <Copy text={`/bind@${bind.bot_name} ${bind.code}`} /></li>
+            <li>之后群成员 @{bind.bot_name} 或回复机器人的消息就能提问，用量计入你的账号。可以在「设置」里改成回复群里所有消息（需要先在 @BotFather 里用 /setprivacy 关闭机器人的隐私模式），或只允许你本人使用。</li>
+          </ol>
+          <p className="muted small">绑定码 10 分钟内有效，只能用一次。要绑定多个账号或群，每个分别生成一次绑定码。绑定成功后这个窗口会自动关闭。</p>
         </Modal>
       )}
       {edit && (
@@ -83,7 +89,17 @@ export default function Telegram({ me }: { me: Me }) {
           <Field label="默认附加提示词" hint="加在你的账号提示词之后，只对这个 Telegram 账号生效。也可以在 Telegram 里用 /prompt 修改">
             <textarea rows={6} value={edit.prompt} onChange={e => setEdit({ ...edit, prompt: e.target.value })} placeholder="例如：你是一名简洁的中文助手，回答控制在 100 字以内。" />
           </Field>
-          <label className="small"><input type="checkbox" checked={edit.enabled} onChange={e => setEdit({ ...edit, enabled: e.target.checked })} /> 启用（停用后这个账号发消息不会调用模型）</label>
+          {(edit.chat_type === 'group' || edit.chat_type === 'supergroup') && <>
+            <Field label="群里什么时候回答" hint="“所有消息”需要先在 @BotFather 发送 /setprivacy，选这个机器人，设为 Disable，然后把机器人移出群再重新拉进来">
+              <select value={edit.reply_mode} onChange={e => setEdit({ ...edit, reply_mode: e.target.value })}>
+                <option value="mention">只在 @机器人 或回复机器人的消息时（推荐）</option>
+                <option value="all">回复群里的所有消息</option>
+              </select>
+            </Field>
+            <label className="small"><input type="checkbox" checked={edit.allow_all} onChange={e => setEdit({ ...edit, allow_all: e.target.checked })} /> 群里所有成员都可以使用（关闭后只有你自己绑定过的 Telegram 账号能用；修改模型和提示词始终只有你能做）</label>
+            <p className="muted small">群里的提问不会带上你的个人画像和记忆；所有用量计入你的账号。</p>
+          </>}
+          <label className="small"><input type="checkbox" checked={edit.enabled} onChange={e => setEdit({ ...edit, enabled: e.target.checked })} /> 启用（停用后这里发消息不会调用模型）</label>
           {isAdmin && <div><label className="small"><input type="checkbox" checked={edit.alerts} onChange={e => setEdit({ ...edit, alerts: e.target.checked })} /> 接收服务器安全 / 离线预警（仅管理员账号）</label></div>}
           <div className="row gap-s" style={{ marginTop: 12 }}>
             <button className="primary" onClick={async () => {

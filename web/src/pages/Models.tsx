@@ -1,3 +1,4 @@
+import { LibraryTab, LibEdit, MarkBadge, MarkModal, markOf, postForce, useMarks } from './ModelLib'
 import React, { useEffect, useState } from 'react'
 import { get, post, api, fmtBytes, fmtTime, setCurrentDevice, getCurrentDevice } from '../api'
 import { Badge, Empty, ErrorBox, Field, Modal, Progress, useLoad, useToast } from '../ui'
@@ -43,7 +44,7 @@ export function Tasks({ types, onFinish }: { types?: string[]; onFinish?: () => 
           <div className={'small ' + (t.status === 'failed' ? 'err-text' : 'muted')}>{t.message}</div>
           {t.type === 'pull' && t.status === 'failed' && /^拉取模型 /.test(t.title) && <button className="small" onClick={async () => {
             const n = t.title.replace(/^拉取模型 /, '').replace(/ → .*$/, '')
-            try { await post('/models/pull-cli', { name: n }) } catch (e: any) { alert(e.message) }
+            try { await postForce('/models/pull-cli', { name: n }) } catch (e: any) { alert(e.message) }
           }}>用命令行重试</button>}
           {t.need_signin && <a className="btn primary small" href="#/ollama" onClick={() => setTimeout(() => document.getElementById('account')?.scrollIntoView(), 300)}>去登录 ollama.com</a>}
           {open === t.id && <pre className="log">{t.log.join('\n')}</pre>}
@@ -85,7 +86,7 @@ export default function Models({ me }: { me: Me }) {
       {isAdmin && cur && !cur.status?.online && <div className="alert warn small">{cur.name} 当前不在线{cur.status?.error ? '：' + cur.status.error : ''}。到「设备」页检查连接或安装 Ollama。</div>}
       {isAdmin && (
         <div className="tabs">
-          {[['installed', '已安装'], ['pull', '拉取模型'], ['create', '自定义模型'], ['import', '导入 GGUF']].map(([id, l]) => (
+          {[['installed', '已安装'], ['pull', '拉取模型'], ['library', '常用库 / 不适合记录'], ['create', '自定义模型'], ['import', '导入 GGUF']].map(([id, l]) => (
             <button key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>{l}</button>
           ))}
         </div>
@@ -93,6 +94,7 @@ export default function Models({ me }: { me: Me }) {
       {isAdmin && <Tasks types={['pull', 'create', 'import', 'load', 'bench']} onFinish={m.reload} />}
       {tab === 'installed' && <Installed m={m} isAdmin={isAdmin} />}
       {tab === 'pull' && <Pull onStarted={() => {}} installed={m.data?.models || []} />}
+      {tab === 'library' && <LibraryTab />}
       {tab === 'create' && <Create models={m.data?.models || []} />}
       {tab === 'import' && <ImportGGUF />}
     </div>
@@ -104,6 +106,9 @@ function Installed({ m, isAdmin }: { m: ReturnType<typeof useLoad<any>>; isAdmin
   const [show, setShow] = useState<any>(null)
   const [copyFrom, setCopyFrom] = useState('')
   const [copyTo, setCopyTo] = useState('')
+  const marks = useMarks()
+  const [markFor, setMarkFor] = useState<string>('')
+  const [libAdd, setLibAdd] = useState<any>(null)
   if (m.error) return <ErrorBox error={'无法读取模型列表：' + m.error} />
   if (!m.data) return <p className="muted">加载中…</p>
   const running: Record<string, any> = {}
@@ -123,7 +128,7 @@ function Installed({ m, isAdmin }: { m: ReturnType<typeof useLoad<any>>; isAdmin
               const r = running[x.name]
               return (
                 <tr key={x.name}>
-                  <td><b>{x.name}</b><div className="muted small">{x.details?.family} <CapBadges m={x} /></div></td>
+                  <td><b>{x.name}</b> <MarkBadge mark={markOf(marks.data, x.name)} /><div className="muted small">{x.details?.family} <CapBadges m={x} /></div></td>
                   <td>{x.details?.parameter_size}</td>
                   <td>{x.details?.quantization_level}</td>
                   <td>{fmtBytes(x.size)}</td>
@@ -135,7 +140,9 @@ function Installed({ m, isAdmin }: { m: ReturnType<typeof useLoad<any>>; isAdmin
                       {r ? <button className="ghost small" onClick={() => act(() => post('/models/unload', { name: x.name }), '已卸载')}>卸载</button>
                         : <button className="ghost small" onClick={() => act(() => post('/models/load', { name: x.name }), '开始加载')}>预加载</button>}
                       <button className="ghost small" onClick={() => { setCopyFrom(x.name); setCopyTo(x.name.split(':')[0] + '-copy') }}>复制</button>
-                      <button className="ghost small danger" onClick={() => confirm(`删除模型 ${x.name}？`) && act(() => post('/models/delete', { name: x.name }), '已删除')}>删除</button>
+                      <button className="ghost small" title="加入常用模型库" onClick={() => setLibAdd({ name: x.name, note: '', tags: '' })}>☆</button>
+                      <button className="ghost small" onClick={() => setMarkFor(x.name)}>{markOf(marks.data, x.name) ? '改标记' : '标记不适合'}</button>
+                      <button className="ghost small danger" onClick={() => confirm(`删除模型 ${x.name}？${markOf(marks.data, x.name) ? '' : '\n\n提示：如果是因为不适合这台设备而删除，可以先点「标记不适合」记下原因，以后避免重复安装。'}`) && act(() => post('/models/delete', { name: x.name }), '已删除')}>删除</button>
                     </td>
                   )}
                 </tr>
@@ -155,6 +162,8 @@ function Installed({ m, isAdmin }: { m: ReturnType<typeof useLoad<any>>; isAdmin
           <pre className="log">{show.modelfile}</pre>
         </Modal>
       )}
+      {markFor && <MarkModal model={markFor} device={getCurrentDevice()} mark={markOf(marks.data, markFor)} onClose={ch => { setMarkFor(''); if (ch) marks.reload() }} />}
+      {libAdd && <LibEdit item={libAdd} onClose={() => setLibAdd(null)} />}
       {copyFrom && (
         <Modal title={'复制 ' + copyFrom} onClose={() => setCopyFrom('')}>
           <Field label="新名称"><input value={copyTo} onChange={e => setCopyTo(e.target.value)} /></Field>
@@ -172,7 +181,7 @@ function PullURL() {
   const [err, setErr] = useState('')
   const go = async () => {
     setErr('')
-    try { const r = await post('/models/pull-url', { url: url.trim(), name: name.trim() }); toast('开始拉取 ' + r.model); setUrl(''); setName('') } catch (e: any) { setErr(e.message) }
+    try { const r = await postForce('/models/pull-url', { url: url.trim(), name: name.trim() }); if (!r) return; toast('开始拉取 ' + r.model); setUrl(''); setName('') } catch (e: any) { setErr(e.message) }
   }
   return (
     <div className="card">
@@ -199,12 +208,13 @@ function Pull({ installed }: { onStarted: () => void; installed: any[] }) {
   const sys = useLoad(() => get('/system'), [])
   const [name, setName] = useState('')
   const [kind, setKind] = useState('all')
+  const marks = useMarks()
   const have = new Set(installed.map((m: any) => m.name))
   const pull = async (n: string) => {
-    try { await post('/models/pull', { name: n }); toast('开始拉取 ' + n) } catch (e: any) { toast(e.message, 'err') }
+    try { if (await postForce('/models/pull', { name: n })) toast('开始拉取 ' + n) } catch (e: any) { toast(e.message, 'err') }
   }
   const pullCLI = async (n: string) => {
-    try { const r = await post('/models/pull-cli', { name: n }); toast('开始命令行拉取 ' + r.model) } catch (e: any) { toast(e.message, 'err') }
+    try { const r = await postForce('/models/pull-cli', { name: n }); if (r) toast('开始命令行拉取 ' + r.model) } catch (e: any) { toast(e.message, 'err') }
   }
   const mem = sys.data?.mem_total_gb || 0
   const cpu = sys.data?.gpu?.mode === 'cpu'
@@ -245,7 +255,7 @@ function Pull({ installed }: { onStarted: () => void; installed: any[] }) {
                 <tr key={c.name}>
                   <td><b>{c.name}</b></td><td>{c.desc}</td><td>{c.size_gb} GB</td><td>{c.min_ram_gb} GB</td>
                   <td><Badge kind={f.kind}>{f.text}</Badge></td>
-                  <td>{have.has(c.name) || have.has(c.name + ':latest') ? <Badge kind="ok">已安装</Badge> : <button className="small" onClick={() => pull(c.name)}>拉取</button>}</td>
+                  <td>{have.has(c.name) || have.has(c.name + ':latest') ? <Badge kind="ok">已安装</Badge> : <>{markOf(marks.data, c.name) && <><MarkBadge mark={markOf(marks.data, c.name)} /> </>}<button className="small" onClick={() => pull(c.name)}>拉取</button></>}</td>
                 </tr>
               )
             })}

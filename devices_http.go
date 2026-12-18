@@ -612,6 +612,9 @@ func (a *App) hPullURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if model != "" {
+		if a.pullBlocked(w, r, dev, model) {
+			return
+		}
 		t := a.startPull(c, dev, model)
 		a.audit(currentUser(r), panelIP(r), "model_pull_url", in.URL, map[string]any{"model": model, "device": dev.Name})
 		writeJSON(w, 202, map[string]any{"task": t, "model": model})
