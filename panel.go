@@ -148,6 +148,8 @@ func (a *App) panelHandler() http.Handler {
 	api("DELETE /panel/api/devices/{id}", "admin", a.hDeleteDevice)
 	api("POST /panel/api/devices/{id}/action", "admin", a.hDeviceAction)
 	api("POST /panel/api/devices/{id}/edge", "admin", a.hDeviceEdge)
+	a.sysRoutes(api)
+	a.tgRoutes(api)
 	api("POST /panel/api/models/upload-chunk", "admin", a.hUploadChunk)
 	api("GET /panel/api/endpoints", "user", a.hEndpoints)
 	api("GET /panel/api/vast", "admin", a.hVastGet)
@@ -187,6 +189,7 @@ func (a *App) panelHandler() http.Handler {
 	api("GET /panel/api/ollama/latest", "admin", a.hOllamaLatest)
 	api("POST /panel/api/models/show", "admin", a.hModelShow)
 	api("POST /panel/api/models/pull", "admin", a.hModelPull)
+	api("POST /panel/api/models/pull-cli", "admin", a.hModelPullCLI)
 	api("POST /panel/api/models/delete", "admin", a.hModelDelete)
 	api("POST /panel/api/models/copy", "admin", a.hModelCopy)
 	api("POST /panel/api/models/unload", "admin", a.hModelUnload)
@@ -786,12 +789,13 @@ func (a *App) hModelPull(w http.ResponseWriter, r *http.Request) {
 	_ = dev
 	var in nameIn
 	readJSON(r, &in)
-	if !validModelName(in.Name) {
-		writeErr(w, 400, "模型名不合法")
+	name, err := normalizePullName(in.Name)
+	if err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
-	t := a.startPull(c, dev, strings.TrimSpace(in.Name))
-	a.audit(currentUser(r), panelIP(r), "model_pull", in.Name, nil)
+	t := a.startPull(c, dev, name)
+	a.audit(currentUser(r), panelIP(r), "model_pull", name, nil)
 	writeJSON(w, 202, t)
 }
 

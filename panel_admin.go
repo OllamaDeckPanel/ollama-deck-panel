@@ -510,6 +510,7 @@ type PanelSettings struct {
 	AllowKeyWithoutIP *bool   `json:"allow_key_without_ip"`
 	TunnelMaxInflight *int    `json:"tunnel_max_inflight"` // 0 = auto (180 on quick tunnels)
 	CFHeartbeat       *bool   `json:"cf_heartbeat"`        // keep-alive bytes against the 100 s limit
+	AsyncTimeoutMin   *int    `json:"async_timeout_min"`   // longest async job
 }
 
 func (a *App) hGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -525,6 +526,8 @@ func (a *App) hGetSettings(w http.ResponseWriter, r *http.Request) {
 	tmi, _ := strconv.Atoi(a.getSetting("tunnel_max_inflight"))
 	hb := a.getSetting("cf_heartbeat") != "0"
 	s.TunnelMaxInflight, s.CFHeartbeat = &tmi, &hb
+	atm := int(asyncTimeout(a) / time.Minute)
+	s.AsyncTimeoutMin = &atm
 	writeJSON(w, 200, map[string]any{"settings": s, "config": map[string]string{
 		"panel_addr": a.cfg.PanelAddr, "tunnel_addr": a.cfg.TunnelAddr, "lan_addr": a.cfg.LanAddr, "ollama_url": a.cfg.OllamaURL, "data_dir": a.cfg.DataDir,
 		"database": a.db.Kind(), "container_mode": strconv.FormatBool(a.cfg.ManageOllama),
@@ -573,6 +576,9 @@ func (a *App) hSaveSettings(w http.ResponseWriter, r *http.Request) {
 		a.tgate.mu.Lock()
 		a.tgate.checked = time.Time{}
 		a.tgate.mu.Unlock()
+	}
+	if in.AsyncTimeoutMin != nil && *in.AsyncTimeoutMin > 0 && *in.AsyncTimeoutMin <= 24*60 {
+		a.setSetting("async_timeout_min", strconv.Itoa(*in.AsyncTimeoutMin))
 	}
 	if in.CFHeartbeat != nil {
 		a.setSetting("cf_heartbeat", map[bool]string{true: "1", false: "0"}[*in.CFHeartbeat])

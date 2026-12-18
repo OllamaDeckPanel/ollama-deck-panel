@@ -3,6 +3,7 @@ import { get, put, post, del, fmtBytes, fmtTime } from '../api'
 import { Badge, Empty, ErrorBox, Field, Modal, useLoad, useToast } from '../ui'
 import type { Me } from '../App'
 import { Tasks } from './Models'
+import { canChat } from './Playground'
 
 const CAP: Record<string, string> = { completion: '对话', vision: '看图', tools: '工具', thinking: '思考', embedding: '向量', insert: '补全' }
 
@@ -109,12 +110,42 @@ function Ranking({ isAdmin }: { isAdmin: boolean }) {
   )
 }
 
+function failShort(e: string) {
+  const s = (e || '').replace(/^失败（原始错误：/, '').split(/[（(：:]/)[0]
+  return s.length > 28 ? s.slice(0, 28) + '…' : s
+}
+
+function ModelPicker({ models, value, onChange }: { models: any[]; value: string[]; onChange: (v: string[]) => void }) {
+  const names: string[] = Array.from(new Set(models.map((m: any) => m.name as string))).sort()
+  const isChat = (n: string) => canChat(models.find((m: any) => m.name === n) || { name: n })
+  const set = new Set(value)
+  if (!names.length) return <div className="muted small">没有在线的模型</div>
+  return (
+    <div>
+      <div className="row gap-s small" style={{ marginBottom: 6 }}>
+        <button className="ghost small" onClick={() => onChange(names.filter(isChat))}>全选对话模型</button>
+        <button className="ghost small" onClick={() => onChange([])}>清空</button>
+      </div>
+      <div className="checks scroll">
+        {names.map(n => (
+          <label key={n} className="small" title={isChat(n) ? '' : '向量模型不能做对话测试，选中会记录原因'}>
+            <input type="checkbox" checked={set.has(n)} onChange={e => { const s = new Set(value); e.target.checked ? s.add(n) : s.delete(n); onChange([...s]) }} /> {n}{!isChat(n) && <span className="muted">（向量）</span>}
+          </label>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 function Bench() {
   const toast = useToast()
   const cfg = useLoad(() => get('/bench'), [])
   const res = useLoad(() => get<any[]>('/bench/results'), [])
   const [s, setS] = useState<any>(null)
   const [open, setOpen] = useState<number>(0)
+  const all = useLoad(() => get('/models/all'), [])
+  const [pick, setPick] = useState<string[]>([])
+  const [onlyFail, setOnlyFail] = useState(false)
   useEffect(() => { if (cfg.data) setS(cfg.data.settings) }, [cfg.data])
   if (!s) return <ErrorBox error={cfg.error} />
   const setQ = (i: number, k: string, v: string) => setS({ ...s, questions: s.questions.map((q: any, j: number) => (j === i ? { ...q, [k]: v } : q)) })
@@ -122,7 +153,17 @@ function Bench() {
     <>
       <Tasks types={['bench']} onFinish={res.reload} />
       <div className="card">
-        <div className="row between"><h3>测试题</h3><button className="primary" onClick={async () => { try { await post('/bench/run', {}); toast('已开始测试，所有在线设备上的对话模型都会跑一遍') } catch (e: any) { toast(e.message, 'err') } }}>立即测试全部模型</button></div>
+        <h3>选择要测试的模型</h3>
+        <ModelPicker models={all.data?.models || []} value={pick} onChange={setPick} />
+        <div className="row gap-s wrap" style={{ marginTop: 8 }}>
+          <button className="primary" disabled={!pick.length} onClick={async () => { try { await post('/bench/run', { models: pick }); toast(`已开始测试 ${pick.length} 个模型`) } catch (e: any) { toast(e.message, 'err') } }}>测试选中的 {pick.length} 个模型</button>
+          <button onClick={async () => { if (!confirm('测试所有在线设备上的全部对话模型？CPU 机器上可能要很久。')) return; try { await post('/bench/run', {}); toast('已开始测试，所有在线设备上的对话模型都会跑一遍') } catch (e: any) { toast(e.message, 'err') } }}>测试全部模型</button>
+          <button className="ghost small" disabled={!pick.length} onClick={() => setS({ ...s, models: pick })}>设为自动测试的模型</button>
+        </div>
+        <p className="muted small">自动测试的模型：{(s.models || []).length ? <>{s.models.join('、')} <button className="ghost small" onClick={() => setS({ ...s, models: [] })}>改为全部</button></> : '全部对话模型'}（改完记得点下面的「保存设置」）</p>
+      </div>
+      <div className="card">
+        <h3>测试题</h3>
         <p className="muted small">每个模型在每台设备上回答下面的问题，记录答案、首字时间和吞吐（tokens/秒）。结果用于模型排行和请求调度。上次运行：{fmtTime(cfg.data.last_run)}</p>
         {s.questions.map((q: any, i: number) => (
           <div key={i} className="row gap-s" style={{ marginBottom: 6 }}>
@@ -135,21 +176,22 @@ function Bench() {
         <div className="grid2" style={{ marginTop: 10 }}>
           <Field label="自动测试间隔（小时）" hint="0 = 只手动测试。建议 24"><input type="number" min={0} value={s.interval_hours} onChange={e => setS({ ...s, interval_hours: Number(e.target.value) })} /></Field>
           <Field label="每题最多输出 tokens" hint="越大越准但越慢，默认 256"><input type="number" min={32} max={4096} value={s.max_tokens} onChange={e => setS({ ...s, max_tokens: Number(e.target.value) })} /></Field>
+          <Field label="每题超时（秒）" hint="CPU 机器上大模型首次加载很慢，默认 600"><input type="number" min={30} max={3600} value={s.timeout_sec || 600} onChange={e => setS({ ...s, timeout_sec: Number(e.target.value) })} /></Field>
         </div>
         <button onClick={async () => { try { await put('/bench', s); toast('已保存') } catch (e: any) { toast(e.message, 'err') } }}>保存设置</button>
       </div>
       <div className="card">
         <div className="row between"><h3>测试结果（最近 300 条）</h3>
-          <div className="row gap-s"><button className="ghost small" onClick={res.reload}>刷新</button>{(res.data || []).length > 0 && <button className="ghost small danger" onClick={async () => { if (confirm('清空所有测试记录？（不影响已计算的速度）')) { await del('/bench/results'); res.reload() } }}>清空</button>}</div>
+          <div className="row gap-s"><label className="small"><input type="checkbox" checked={onlyFail} onChange={e => setOnlyFail(e.target.checked)} /> 只看失败</label><button className="ghost small" onClick={res.reload}>刷新</button>{(res.data || []).length > 0 && <button className="ghost small danger" onClick={async () => { if (confirm('清空所有测试记录？（不影响已计算的速度）')) { await del('/bench/results'); res.reload() } }}>清空</button>}</div>
         </div>
         {(res.data || []).length === 0 ? <Empty>还没有测试记录</Empty> : (
           <div className="table-wrap"><table>
             <thead><tr><th>时间</th><th>设备</th><th>模型</th><th>类别</th><th>速度</th><th>首字</th><th>总耗时</th><th>结果</th></tr></thead>
-            <tbody>{res.data!.map(r => (<>
+            <tbody>{res.data!.filter(r => !onlyFail || !r.ok).map(r => (<>
               <tr key={r.id} onClick={() => setOpen(open === r.id ? 0 : r.id)} style={{ cursor: 'pointer' }}>
                 <td className="small">{fmtTime(r.ts)}</td><td>{r.device}</td><td>{r.model}</td><td>{r.category}</td>
                 <td>{r.ok ? r.tps.toFixed(1) + '/s' : '-'}</td><td>{(r.ttft_ms / 1000).toFixed(1)}s</td><td>{(r.total_ms / 1000).toFixed(1)}s</td>
-                <td>{r.ok ? <Badge kind="ok">查看答案</Badge> : <Badge kind="err">失败</Badge>}</td>
+                <td>{r.ok ? <Badge kind="ok">查看答案</Badge> : <><Badge kind="err">失败</Badge> <span className="small err-text">{failShort(r.error)}</span></>}</td>
               </tr>
               {open === r.id && <tr key={r.id + '-a'}><td colSpan={8}><div className="small muted">问：{r.question}</div><pre className="log">{r.ok ? r.answer : r.error}</pre></td></tr>}
             </>))}</tbody>

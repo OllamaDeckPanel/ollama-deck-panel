@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -29,6 +30,8 @@ type BenchSettings struct {
 	Questions     []BenchQuestion `json:"questions"`
 	IntervalHours int             `json:"interval_hours"` // 0 = only manual
 	MaxTokens     int             `json:"max_tokens"`
+	Models        []string        `json:"models"`      // models for the automatic run; empty = all chat models
+	TimeoutSec    int             `json:"timeout_sec"` // per question; 0 = 600
 }
 
 func (a *App) benchSettings() BenchSettings {
@@ -41,6 +44,9 @@ func (a *App) benchSettings() BenchSettings {
 	}
 	if s.MaxTokens <= 0 {
 		s.MaxTokens = 256
+	}
+	if s.TimeoutSec <= 0 {
+		s.TimeoutSec = 600
 	}
 	return s
 }
@@ -107,8 +113,16 @@ type benchTarget struct {
 
 var benchMu sync.Mutex
 
-// startBench tests the given models (empty = all chat models) on all online devices.
-func (a *App) startBench(onlyModel string, onlyDevice int64) (*Task, error) {
+// startBench tests the given models (empty = all chat models) on all online devices
+// (or only onlyDevice). Models picked explicitly that cannot chat are recorded as failures
+// with the reason instead of being skipped silently.
+func (a *App) startBench(models []string, onlyDevice int64) (*Task, error) {
+	want := map[string]bool{}
+	for _, m := range models {
+		if m = strings.TrimSpace(m); m != "" {
+			want[normModel(m)] = true
+		}
+	}
 	if !benchMu.TryLock() {
 		return nil, fmt.Errorf("已经有一轮测试在进行，请等它结束")
 	}
@@ -118,6 +132,7 @@ func (a *App) startBench(onlyModel string, onlyDevice int64) (*Task, error) {
 		return nil, err
 	}
 	var targets []benchTarget
+	var skipped []benchTarget
 	for _, d := range devs {
 		if !d.Enabled || (onlyDevice > 0 && d.ID != onlyDevice) {
 			continue
@@ -128,21 +143,32 @@ func (a *App) startBench(onlyModel string, onlyDevice int64) (*Task, error) {
 		}
 		for _, t := range st.Tags {
 			n, _ := t["name"].(string)
-			if onlyModel != "" && normModel(n) != normModel(onlyModel) {
+			if len(want) > 0 && !want[normModel(n)] {
 				continue
 			}
 			if !tagCanChat(t) {
+				if len(want) > 0 {
+					skipped = append(skipped, benchTarget{d, n})
+				}
 				continue
 			}
 			targets = append(targets, benchTarget{d, n})
 		}
 	}
-	if len(targets) == 0 {
-		benchMu.Unlock()
-		return nil, fmt.Errorf("没有可以测试的模型（设备都离线，或没有可对话的模型）")
-	}
 	bs := a.benchSettings()
 	runID := randString(8)
+	for _, sk := range skipped {
+		a.db.Exec(`INSERT INTO bench_results(ts,run_id,device_id,model,question,category,answer,tps,ttft_ms,total_ms,tokens,ok,error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			time.Now().Unix(), runID, sk.dev.ID, normModel(sk.model), "", "能力检查", "", 0, 0, 0, 0, 0,
+			"向量（embedding）模型：只能生成向量，不能对话。请用「对话 → 向量测试」检查它是否可用")
+	}
+	if len(targets) == 0 {
+		benchMu.Unlock()
+		if len(skipped) > 0 {
+			return nil, fmt.Errorf("选中的模型都是向量模型，不能做对话测试（已记录原因）")
+		}
+		return nil, fmt.Errorf("没有可以测试的模型（设备都离线，或选中的模型不在任何在线设备上）")
+	}
 	title := fmt.Sprintf("模型测试：%d 个模型×设备，每个 %d 题", len(targets), len(bs.Questions))
 	t := a.tasks.start("bench", title, func(ctx context.Context, t *Task) error {
 		defer benchMu.Unlock()
@@ -194,7 +220,12 @@ func tagCanChat(t map[string]any) bool {
 func (a *App) benchOne(ctx context.Context, runID string, tg benchTarget, bs BenchSettings, progress func(string)) {
 	c, err := a.devices.client(tg.dev.ID)
 	if err != nil {
-		progress(tg.dev.Name + " / " + tg.model + "：" + err.Error())
+		reason := benchFailReason(err, "", 0)
+		for _, q := range bs.Questions {
+			a.db.Exec(`INSERT INTO bench_results(ts,run_id,device_id,model,question,category,answer,tps,ttft_ms,total_ms,tokens,ok,error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				time.Now().Unix(), runID, tg.dev.ID, normModel(tg.model), q.Question, q.Category, "", 0, 0, 0, 0, 0, reason)
+			progress(tg.dev.Name + " / " + tg.model + "：" + reason)
+		}
 		return
 	}
 	var sumTPS float64
@@ -204,7 +235,7 @@ func (a *App) benchOne(ctx context.Context, runID string, tg benchTarget, bs Ben
 		if ctx.Err() != nil {
 			return
 		}
-		qctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		qctx, cancel := context.WithTimeout(ctx, time.Duration(bs.TimeoutSec)*time.Second)
 		var resp struct {
 			Message struct {
 				Content string `json:"content"`
@@ -241,8 +272,14 @@ func (a *App) benchOne(ctx context.Context, runID string, tg benchTarget, bs Ben
 		r.ttft = (resp.PromptEvalDuration + resp.LoadDuration) / 1e6
 		errMsg := ""
 		good := err == nil && strings.TrimSpace(resp.Message.Content) != ""
-		if err != nil {
-			errMsg = err.Error()
+		if !good {
+			if err == nil && qctx.Err() == nil {
+				err = fmt.Errorf("empty answer")
+			}
+			if err != nil && errors.Is(qctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				err = fmt.Errorf("timeout after %ds: %v", bs.TimeoutSec, err)
+			}
+			errMsg = benchFailReason(err, resp.Message.Content, resp.EvalCount)
 		}
 		if good {
 			ok++
@@ -289,7 +326,7 @@ func (a *App) benchLoop(ctx context.Context) {
 			continue
 		}
 		a.setSetting("bench_last_run", strconv.FormatInt(time.Now().Unix(), 10))
-		a.startBench("", 0)
+		a.startBench(bs.Models, 0)
 	}
 }
 
@@ -303,4 +340,53 @@ func (a *App) recordLiveTPS(dev int64, model string, evalCount, evalNs int64) {
 	a.db.Exec(`INSERT INTO model_stats(device_id,model,tps,ttft_ms,ok_rate,updated_at) VALUES(?,?,?,0,1,?)
 		ON CONFLICT(device_id,model) DO UPDATE SET tps=model_stats.tps*0.8+excluded.tps*0.2, updated_at=excluded.updated_at`,
 		dev, normModel(model), tps, time.Now().Unix())
+}
+
+// benchFailReason turns a raw Ollama / transport error into a reason a person can act on.
+// The raw error is kept after the explanation.
+func benchFailReason(err error, content string, evalCount int64) string {
+	raw := ""
+	if err != nil {
+		raw = err.Error()
+	}
+	l := strings.ToLower(raw)
+	reason := ""
+	switch {
+	case raw == "empty answer" || (err == nil && strings.TrimSpace(content) == ""):
+		if evalCount > 0 {
+			reason = "回答为空：模型可能把输出全部放进了思考（thinking）部分，或最大 token 太小。可以调大「最大 token」再测"
+		} else {
+			reason = "回答为空：模型没有生成任何内容，可能模板不兼容或模型文件有问题"
+		}
+		raw = ""
+	case strings.Contains(l, "timeout") || strings.Contains(l, "deadline exceeded"):
+		reason = "超时：在 CPU 机器上大模型第一次加载和生成都很慢。可以调大「每题超时」、减小「最大 token」，或换小一点的量化版本"
+	case strings.Contains(l, "does not support chat") || strings.Contains(l, "does not support generate") || strings.Contains(l, "embedding"):
+		reason = "这个模型不支持对话（多半是向量模型）"
+	case strings.Contains(l, "not found") && strings.Contains(l, "model"):
+		reason = "模型在这台设备上不存在（可能已删除，或名称/标签不一致），刷新设备后再测"
+	case strings.Contains(l, "requires more system memory") || strings.Contains(l, "out of memory") || strings.Contains(l, "cannot allocate") || strings.Contains(l, "oom"):
+		reason = "内存不足：模型需要的内存比设备可用的多。换小的量化版本（如 q4），或先卸载其它已加载的模型"
+	case strings.Contains(l, "llama runner process has terminated") || strings.Contains(l, "exit status") || strings.Contains(l, "signal: killed"):
+		reason = "推理进程崩溃：常见原因是内存不足被系统杀掉、CPU 不支持需要的指令集，或模型文件损坏"
+	case strings.Contains(l, "unknown model architecture") || strings.Contains(l, "unsupported") || strings.Contains(l, "error loading model"):
+		reason = "当前 Ollama 版本不支持这个模型的架构或格式，先升级 Ollama"
+	case strings.Contains(l, "connection refused") || strings.Contains(l, "no such host") || strings.Contains(l, "eof") || strings.Contains(l, "ssh") || strings.Contains(l, "broken pipe") || strings.Contains(l, "reset by peer"):
+		reason = "连接设备上的 Ollama 失败：设备离线、Ollama 没运行，或 SSH 断开"
+	case strings.Contains(l, "tokenize") || strings.Contains(l, "unordered_map") || strings.Contains(l, "template"):
+		reason = "模型的分词器或对话模板和当前 Ollama 不兼容（模型文件转换有问题，或需要升级 Ollama）"
+	case strings.Contains(l, "context canceled"):
+		reason = "测试被取消"
+	case strings.Contains(l, "think"):
+		reason = "模型不接受 think 参数，Ollama 版本可能太旧"
+	default:
+		reason = "失败"
+	}
+	if raw != "" {
+		if len(raw) > 400 {
+			raw = raw[:400] + "…"
+		}
+		return reason + "（原始错误：" + raw + "）"
+	}
+	return reason
 }

@@ -67,7 +67,7 @@ func NewApp(cfg *Config) (*App, error) {
 	app.ollamaProc = &OllamaProcess{app: app}
 	app.metrics = &Metrics{}
 	app.devices = newDeviceManager(app)
-	app.edge = edgeState{pushed: map[int64]string{}, pushedAt: map[int64]time.Time{}}
+	app.edge = edgeState{pushed: map[int64]string{}, pushedAt: map[int64]time.Time{}, binOK: map[int64]string{}}
 	if err := app.devices.loadKey(); err != nil {
 		return nil, fmt.Errorf("SSH 密钥: %w", err)
 	}

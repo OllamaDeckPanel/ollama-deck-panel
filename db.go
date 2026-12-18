@@ -299,6 +299,31 @@ CREATE TABLE IF NOT EXISTS vast_rentals(
   created_by TEXT NOT NULL DEFAULT '',
   created_at {{INT}} NOT NULL,
   ended_at {{INT}} NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS security_events(
+  id {{ID}},
+  ts {{INT}} NOT NULL,
+  device_id {{INT}} NOT NULL DEFAULT 0,
+  level TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  ekey TEXT NOT NULL DEFAULT '',
+  acked {{INT}} NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sec_key ON security_events(ekey);
+CREATE TABLE IF NOT EXISTS telegram_links(
+  id {{ID}},
+  user_id {{INT}} NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  chat_id {{INT}} NOT NULL UNIQUE,
+  tg_username TEXT NOT NULL DEFAULT '',
+  tg_name TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL DEFAULT '',
+  prompt TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  alerts {{INT}} NOT NULL DEFAULT 0,
+  enabled {{INT}} NOT NULL DEFAULT 1,
+  created_at {{INT}} NOT NULL
 )
 `
 
@@ -360,7 +385,7 @@ func (d *DB) migrate() error {
 // copyAll copies every table from src (SQLite) into an empty dst (PostgreSQL).
 func copyAll(src, dst *DB) (map[string]int, error) {
 	tables := []string{"users", "settings", "device_groups", "devices", "api_keys", "sessions", "ip_rules", "request_logs",
-		"usage_daily", "audit_logs", "model_meta", "model_stats", "bench_results", "conversations", "memories", "vast_rentals"}
+		"usage_daily", "audit_logs", "model_meta", "model_stats", "bench_results", "conversations", "memories", "vast_rentals", "security_events", "telegram_links"}
 	var n int
 	if err := dst.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err == nil && n > 0 {
 		return nil, fmt.Errorf("目标 PostgreSQL 里已经有 %d 个用户，为避免覆盖已停止迁移", n)

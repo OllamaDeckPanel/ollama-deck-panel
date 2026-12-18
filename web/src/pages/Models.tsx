@@ -41,6 +41,10 @@ export function Tasks({ types, onFinish }: { types?: string[]; onFinish?: () => 
           </div>
           {t.status === 'running' && <Progress value={t.progress} />}
           <div className={'small ' + (t.status === 'failed' ? 'err-text' : 'muted')}>{t.message}</div>
+          {t.type === 'pull' && t.status === 'failed' && /^拉取模型 /.test(t.title) && <button className="small" onClick={async () => {
+            const n = t.title.replace(/^拉取模型 /, '').replace(/ → .*$/, '')
+            try { await post('/models/pull-cli', { name: n }) } catch (e: any) { alert(e.message) }
+          }}>用命令行重试</button>}
           {t.need_signin && <a className="btn primary small" href="#/ollama" onClick={() => setTimeout(() => document.getElementById('account')?.scrollIntoView(), 300)}>去登录 ollama.com</a>}
           {open === t.id && <pre className="log">{t.log.join('\n')}</pre>}
         </div>
@@ -199,6 +203,9 @@ function Pull({ installed }: { onStarted: () => void; installed: any[] }) {
   const pull = async (n: string) => {
     try { await post('/models/pull', { name: n }); toast('开始拉取 ' + n) } catch (e: any) { toast(e.message, 'err') }
   }
+  const pullCLI = async (n: string) => {
+    try { const r = await post('/models/pull-cli', { name: n }); toast('开始命令行拉取 ' + r.model) } catch (e: any) { toast(e.message, 'err') }
+  }
   const mem = sys.data?.mem_total_gb || 0
   const cpu = sys.data?.gpu?.mode === 'cpu'
   const vram = (sys.data?.gpu?.vram_mb || 0) / 1024
@@ -215,7 +222,9 @@ function Pull({ installed }: { onStarted: () => void; installed: any[] }) {
         <div className="row gap-s">
           <input placeholder="例如 qwen3:4b、llama3.2:3b、hf.co/用户/仓库:Q4_K_M" value={name} onChange={e => setName(e.target.value)} style={{ flex: 1 }} />
           <button className="primary" disabled={!name.trim()} onClick={() => pull(name.trim())}>拉取</button>
+          <button disabled={!name.trim()} title="在设备上执行 ollama pull 命令，和在终端里操作一样" onClick={() => pullCLI(name.trim())}>命令行拉取</button>
         </div>
+        <p className="muted small">可以直接粘贴 <code>ollama pull …</code> / <code>ollama run …</code> 命令或 ollama.com 的模型网址，会自动提取模型名。拉取失败时，后台任务里会显示原因；如果在终端里能拉取成功，试试「命令行拉取」，它在设备上执行同样的 <code>ollama pull</code> 命令并显示完整输出。</p>
         <p className="muted small">名称带 <code>-cloud</code> 的云端模型和私有模型需要先在 <a href="#/ollama">Ollama 服务</a> 页登录 ollama.com 账号。模型名可在 <a href="https://ollama.com/library" target="_blank" rel="noreferrer">ollama.com/library</a> 查找；也支持 Hugging Face 上的 GGUF 仓库（hf.co/…）。</p>
       </div>
       <PullURL />

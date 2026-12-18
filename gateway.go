@@ -146,8 +146,10 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 		}
 		setCORS(w)
 
-		// Cloudflare quick tunnels refuse past 200 in-flight requests; answer 429 ourselves first
-		if entry == EntryTunnel {
+		isAsync := r.Context().Value(asyncCtxKey{}) != nil
+		// Cloudflare quick tunnels refuse past 200 in-flight requests; answer 429 ourselves first.
+		// Async jobs hold no Cloudflare connection, so they don't count.
+		if entry == EntryTunnel && !isAsync {
 			if !a.tgate.acquire(a.tunnelLimit()) {
 				fail(429, "rate_limit_exceeded", "外网入口当前并发请求过多，请稍后重试（或改用自有 Cloudflare 隧道 / 直连入口）")
 				return
@@ -193,6 +195,11 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 				fail(403, "permission_denied", "此 Key "+why)
 				return
 			}
+		}
+		// async jobs: submit / poll / cancel (only after the IP rules and the key were checked)
+		if !isAsync && (r.URL.Path == "/async" || strings.HasPrefix(r.URL.Path, "/async/")) {
+			a.handleAsync(w, r, entry, key, ip)
+			return
 		}
 		// 3. path permission
 		scope := classifyPath(r.Method, r.URL.Path)
@@ -320,7 +327,7 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 		// 7. proxy, failing over to the next device when one cannot be reached
 		var usage usageCounter
 		out := w
-		if entry == EntryTunnel && hbk != hbNone && a.getSetting("cf_heartbeat") != "0" {
+		if entry == EntryTunnel && hbk != hbNone && !isAsync && a.getSetting("cf_heartbeat") != "0" {
 			hb := newHeartbeat(w, hbk, 25*time.Second, 20*time.Second)
 			defer hb.done()
 			out = hb
