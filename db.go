@@ -352,6 +352,43 @@ CREATE TABLE IF NOT EXISTS model_library(
   note TEXT NOT NULL DEFAULT '',
   tags TEXT NOT NULL DEFAULT '',
   created_at {{INT}} NOT NULL
+);
+CREATE TABLE IF NOT EXISTS domains(
+  id {{ID}},
+  host TEXT NOT NULL UNIQUE,
+  target TEXT NOT NULL DEFAULT 'api',
+  cert_mode TEXT NOT NULL DEFAULT 'acme',
+  cert_pem TEXT NOT NULL DEFAULT '',
+  key_enc TEXT NOT NULL DEFAULT '',
+  expires_at {{INT}} NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at {{INT}} NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sec_baselines(
+  id {{ID}},
+  device_id {{INT}} NOT NULL,
+  kind TEXT NOT NULL,
+  data TEXT NOT NULL,
+  updated_at {{INT}} NOT NULL,
+  UNIQUE(device_id, kind)
+);
+CREATE TABLE IF NOT EXISTS inspections(
+  id {{ID}},
+  device_id {{INT}} NOT NULL,
+  created_at {{INT}} NOT NULL,
+  level TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  findings TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_inspections_dev ON inspections(device_id, created_at);
+CREATE TABLE IF NOT EXISTS backups(
+  id {{ID}},
+  created_at {{INT}} NOT NULL,
+  object_key TEXT NOT NULL,
+  size {{INT}} NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,
+  error TEXT NOT NULL DEFAULT '',
+  trigger_by TEXT NOT NULL DEFAULT ''
 )
 `
 
@@ -385,6 +422,10 @@ var migrations = []struct{ table, col, def string }{
 	{"telegram_links", "chat_type", "TEXT NOT NULL DEFAULT 'private'"},
 	{"telegram_links", "reply_mode", "TEXT NOT NULL DEFAULT 'mention'"},
 	{"telegram_links", "allow_all", "{{INT}} NOT NULL DEFAULT 1"},
+	// v0.7
+	{"audit_logs", "prev_hash", "TEXT NOT NULL DEFAULT ''"},
+	{"audit_logs", "hash", "TEXT NOT NULL DEFAULT ''"},
+	{"devices", "ssh_hardened", "{{INT}} NOT NULL DEFAULT 0"},
 }
 
 func (d *DB) fill(s string) string {
@@ -419,7 +460,7 @@ func (d *DB) migrate() error {
 func copyAll(src, dst *DB) (map[string]int, error) {
 	tables := []string{"users", "settings", "device_groups", "devices", "api_keys", "sessions", "ip_rules", "request_logs",
 		"usage_daily", "audit_logs", "model_meta", "model_stats", "bench_results", "conversations", "memories", "vast_rentals", "security_events", "telegram_links",
-		"usage_user_daily", "model_marks", "model_library"}
+		"usage_user_daily", "model_marks", "model_library", "domains", "sec_baselines", "inspections", "backups"}
 	var n int
 	if err := dst.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err == nil && n > 0 {
 		return nil, fmt.Errorf("目标 PostgreSQL 里已经有 %d 个用户，为避免覆盖已停止迁移", n)

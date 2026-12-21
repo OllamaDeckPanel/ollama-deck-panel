@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-var Version = "0.6.0"
+var Version = "0.7.0"
 
 type Config struct {
 	PanelAddr   string // panel web UI + management API
@@ -246,10 +246,15 @@ func serve(cfg *Config) {
 		go app.edgeLoop(ctx)
 		go app.vastLoop(ctx)
 		go app.guardLoop(ctx)
+		go app.backupLoop(ctx)
 		app.tgRestart()
 	}
 	if cfg.ManageOllama {
 		app.ollamaProc.startIfInstalled()
+	}
+	app.startAliases()
+	if !cfg.Edge {
+		app.direct.apply()
 	}
 	app.tunnel.startIfConfigured()
 	app.quick.startConfigured()
@@ -257,6 +262,7 @@ func serve(cfg *Config) {
 	<-ctx.Done()
 	log.Println("shutting down")
 	app.tunnel.stop()
+	app.direct.stop()
 	app.quick.stopAll()
 	if cfg.ManageOllama {
 		app.ollamaProc.stop()

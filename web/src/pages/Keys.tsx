@@ -182,7 +182,7 @@ function MyIP({ onPick }: { onPick: (ip: string) => void }) {
   return <> 你当前访问面板的 IP 是 <code>{ip}</code> <button className="ghost small" type="button" onClick={() => onPick(ip)}>添加</button></>
 }
 
-export function TotpGate({ onDone }: { onDone: () => void }) {
+export function TotpGate({ onDone, reason }: { onDone: () => void; reason?: string }) {
   const st = useLoad(() => get('/auth/totp'), [])
   const [setup, setSetup] = useState<{ secret: string; uri: string } | null>(null)
   const [code, setCode] = useState('')
@@ -203,7 +203,7 @@ export function TotpGate({ onDone }: { onDone: () => void }) {
     <div className="card" style={{ maxWidth: 560 }}>
       {enabled ? <>
         <h3>验证谷歌验证器</h3>
-        <p className="small">查看和管理 API 密钥需要先验证身份。打开手机上的 Google Authenticator（或其他 TOTP 应用），输入 OllamaDeck 当前的 6 位数字。验证后 10 分钟内有效。</p>
+        <p className="small">{reason || '查看和管理 API 密钥'}需要先验证身份。打开手机上的 Google Authenticator（或其他 TOTP 应用），输入 OllamaDeck 当前的 6 位数字。验证后 10 分钟内有效。</p>
       </> : <>
         <h3>绑定谷歌验证器</h3>
         <p className="small">创建和查看 API 密钥需要绑定 Google Authenticator（也可用 Microsoft Authenticator、1Password 等任意 TOTP 应用）。</p>

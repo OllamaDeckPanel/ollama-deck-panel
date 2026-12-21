@@ -518,6 +518,7 @@ type PanelSettings struct {
 	TunnelMaxInflight *int    `json:"tunnel_max_inflight"` // 0 = auto (180 on quick tunnels)
 	CFHeartbeat       *bool   `json:"cf_heartbeat"`        // keep-alive bytes against the 100 s limit
 	AsyncTimeoutMin   *int    `json:"async_timeout_min"`   // longest async job
+	TerminalEnabled   *bool   `json:"terminal_enabled"`    // web terminal for devices
 }
 
 func (a *App) hGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -535,6 +536,8 @@ func (a *App) hGetSettings(w http.ResponseWriter, r *http.Request) {
 	s.TunnelMaxInflight, s.CFHeartbeat = &tmi, &hb
 	atm := int(asyncTimeout(a) / time.Minute)
 	s.AsyncTimeoutMin = &atm
+	te := a.terminalEnabled()
+	s.TerminalEnabled = &te
 	writeJSON(w, 200, map[string]any{"settings": s, "config": map[string]string{
 		"panel_addr": a.cfg.PanelAddr, "tunnel_addr": a.cfg.TunnelAddr, "lan_addr": a.cfg.LanAddr, "ollama_url": a.cfg.OllamaURL, "data_dir": a.cfg.DataDir,
 		"database": a.db.Kind(), "container_mode": strconv.FormatBool(a.cfg.ManageOllama),
@@ -586,6 +589,9 @@ func (a *App) hSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.AsyncTimeoutMin != nil && *in.AsyncTimeoutMin > 0 && *in.AsyncTimeoutMin <= 24*60 {
 		a.setSetting("async_timeout_min", strconv.Itoa(*in.AsyncTimeoutMin))
+	}
+	if in.TerminalEnabled != nil {
+		a.setSetting("terminal_disabled", map[bool]string{true: "0", false: "1"}[*in.TerminalEnabled])
 	}
 	if in.CFHeartbeat != nil {
 		a.setSetting("cf_heartbeat", map[bool]string{true: "1", false: "0"}[*in.CFHeartbeat])
@@ -749,6 +755,7 @@ func (a *App) hTunnelRemove(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	warns := a.tunnel.remove(ctx)
+	a.removeAliases()
 	a.audit(currentUser(r), panelIP(r), "tunnel_remove", "", warns)
 	if warns == nil {
 		warns = []string{}

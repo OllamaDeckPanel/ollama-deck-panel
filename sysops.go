@@ -155,14 +155,15 @@ func sysopFsDu(p string) (any, error) {
 }
 
 type fsArgs struct {
-	Path   string   `json:"path"`
-	Paths  []string `json:"paths"`
-	To     string   `json:"to"`
-	Offset int64    `json:"offset"`
-	Limit  int64    `json:"limit"`
-	PID    int      `json:"pid"`
-	Signal string   `json:"signal"`
-	Dir    string   `json:"dir"`
+	Path   string          `json:"path"`
+	Paths  []string        `json:"paths"`
+	To     string          `json:"to"`
+	Offset int64           `json:"offset"`
+	Limit  int64           `json:"limit"`
+	PID    int             `json:"pid"`
+	Signal string          `json:"signal"`
+	Dir    string          `json:"dir"`
+	Data   json.RawMessage `json:"data,omitempty"`
 }
 
 func sysopFsDelete(paths []string) (any, error) {
@@ -944,6 +945,10 @@ func runSysop(args []string) error {
 		res, err = sysopAttacks()
 	case "sec.models":
 		res, err = sysopModelCheck(a.Signal == "full")
+	case "ssh.harden":
+		res, err = sysopSSHHarden(a.Data)
+	case "sec.inspect":
+		res, err = sysopInspect()
 	case "sec.egress":
 		res, err = sysopEgress()
 	default:

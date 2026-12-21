@@ -56,16 +56,18 @@ export default function App() {
   const [me, setMe] = useState<Me | null>(null)
   const [state, setState] = useState<'loading' | 'setup' | 'login' | 'ready'>('loading')
   const [version, setVersion] = useState('')
+  const [brand, setBrand] = useState<Brand>(defaultBrand)
   const [page, go] = useHash()
   const [navOpen, setNavOpen] = useState(false)
 
   const check = async () => {
     try {
       const s = await get('/setup/status')
-      setVersion(s.version)
+      if (s.brand) { setBrand(s.brand); document.title = s.brand.name }
       if (s.needs_setup) { setState('setup'); return }
       const u = await get<Me>('/auth/me')
       setMe(u)
+      if (u.role === 'admin') get('/version').then(v => setVersion(v.version)).catch(() => {})
       setState('ready')
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) setState('login')
@@ -80,8 +82,8 @@ export default function App() {
   }, [])
 
   if (state === 'loading') return <div className="center-screen">加载中…</div>
-  if (state === 'setup') return <SetupScreen onDone={check} />
-  if (state === 'login' || !me) return <LoginScreen onDone={check} version={version} />
+  if (state === 'setup') return <SetupScreen onDone={check} brand={brand} />
+  if (state === 'login' || !me) return <LoginScreen onDone={check} brand={brand} />
 
   const isAdmin = me.role === 'admin'
   const nav = NAV.filter(n => !n.admin || isAdmin)
@@ -109,7 +111,7 @@ export default function App() {
   return (
     <div className="layout">
       <aside className={'sidebar' + (navOpen ? ' open' : '')}>
-        <div className="brand"><span className="logo">OD</span> OllamaDeck</div>
+        <div className="brand"><Logo brand={brand} /> {brand.name}</div>
         <nav>
           {nav.map(n => (
             <a key={n.id} className={current === n.id ? 'active' : ''} href={'#/' + n.id} onClick={() => setNavOpen(false)}>
@@ -124,7 +126,7 @@ export default function App() {
             <ThemeButton />
             <button className="ghost small" onClick={async () => { await post('/auth/logout'); setMe(null); setState('login') }}>退出</button>
           </div>
-          <div className="muted small">v{version}</div>
+          {version && <div className="muted small">v{version}</div>}
         </div>
       </aside>
       <main>
@@ -172,7 +174,7 @@ function PasswordButton() {
   )
 }
 
-function SetupScreen({ onDone }: { onDone: () => void }) {
+function SetupScreen({ onDone, brand }: { onDone: () => void; brand: Brand }) {
   const params = new URLSearchParams(location.search)
   const [code, setCode] = useState(params.get('code') || '')
   const [u, setU] = useState('admin')
@@ -191,7 +193,7 @@ function SetupScreen({ onDone }: { onDone: () => void }) {
   return (
     <div className="center-screen">
       <form className="card auth-card" onSubmit={submit}>
-        <h2><span className="logo">OD</span> 初始化 OllamaDeck</h2>
+        <h2><Logo brand={brand} /> 初始化 {brand.name}</h2>
         <p className="muted">创建第一个管理员账号。初始化码在安装完成时打印在终端里，也可以在服务器上运行 <code>sudo ollamadeck setup-code</code> 查看。</p>
         <Field label="初始化码"><input value={code} onChange={e => setCode(e.target.value)} required /></Field>
         <Field label="管理员用户名"><input value={u} onChange={e => setU(e.target.value)} required /></Field>
@@ -204,7 +206,7 @@ function SetupScreen({ onDone }: { onDone: () => void }) {
   )
 }
 
-function LoginScreen({ onDone, version }: { onDone: () => void; version: string }) {
+function LoginScreen({ onDone, brand }: { onDone: () => void; brand: Brand }) {
   const [u, setU] = useState('')
   const [p, setP] = useState('')
   const [err, setErr] = useState('')
@@ -217,13 +219,26 @@ function LoginScreen({ onDone, version }: { onDone: () => void; version: string 
   return (
     <div className="center-screen">
       <form className="card auth-card" onSubmit={submit}>
-        <h2><span className="logo">OD</span> 登录 OllamaDeck</h2>
+        <div className="login-head">
+          <Logo brand={brand} big />
+          <h2>{brand.name}</h2>
+          {brand.slogan && <p className="muted login-slogan">{brand.slogan}</p>}
+        </div>
         <Field label="用户名"><input value={u} onChange={e => setU(e.target.value)} autoFocus required /></Field>
         <Field label="密码"><input type="password" value={p} onChange={e => setP(e.target.value)} required /></Field>
         <ErrorBox error={err} />
         <button className="primary block" type="submit" disabled={busy}>{busy ? '登录中…' : '登录'}</button>
-        <p className="muted small center">v{version} · 忘记密码：服务器上运行 <code>sudo ollamadeck reset-password 用户名 新密码</code></p>
       </form>
     </div>
   )
+}
+
+export type Brand = { name: string; slogan: string; logo: string }
+const defaultBrand: Brand = { name: 'OllamaDeck', slogan: '', logo: '' }
+
+export function Logo({ brand, big }: { brand: Brand; big?: boolean }) {
+  if (brand.logo) return <img className={'logo-img' + (big ? ' big' : '')} src={brand.logo} alt="" />
+  const t = (brand.name || 'OD').replace(/\s+/g, '')
+  const initials = /^[A-Za-z]/.test(t) ? (t.match(/[A-Z]/g)?.slice(0, 2).join('') || t.slice(0, 2)).toUpperCase() : t.slice(0, 1)
+  return <span className={'logo' + (big ? ' big' : '')}>{initials}</span>
 }

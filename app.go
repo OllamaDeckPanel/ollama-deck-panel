@@ -37,9 +37,13 @@ type App struct {
 	devices    *DeviceManager
 	edge       edgeState
 	tgate      tunnelGate
+	aliases    aliasSet
+	direct     *DirectServer
 	limiter    *Limiter
 	acl        *ACLCache
 	loginFail  sync.Map // ip -> *failInfo
+	auditMu    sync.Mutex
+	auditLast  string
 }
 
 func NewApp(cfg *Config) (*App, error) {
@@ -63,6 +67,7 @@ func NewApp(cfg *Config) (*App, error) {
 	app.limiter = NewLimiter()
 	app.acl = &ACLCache{app: app}
 	app.tunnel = &TunnelManager{app: app}
+	app.direct = &DirectServer{app: app}
 	app.quick = &QuickTunnels{app: app, tunnels: map[string]*quickTunnel{}}
 	app.ollamaProc = &OllamaProcess{app: app}
 	app.metrics = &Metrics{}
@@ -260,11 +265,24 @@ func (a *App) audit(u *User, ip, action, target string, detail any) {
 		b, _ := json.Marshal(detail)
 		d = string(b)
 	}
-	_, err := a.db.Exec(`INSERT INTO audit_logs(ts,user_id,username,ip,action,target,detail) VALUES(?,?,?,?,?,?,?)`,
-		time.Now().Unix(), uid, uname, ip, action, target, d)
+	a.auditMu.Lock()
+	defer a.auditMu.Unlock()
+	if a.auditLast == "" {
+		a.db.QueryRow(`SELECT hash FROM audit_logs WHERE hash<>'' ORDER BY id DESC LIMIT 1`).Scan(&a.auditLast)
+	}
+	ts := time.Now().Unix()
+	var uidN int64
+	if u != nil {
+		uidN = u.ID
+	}
+	h := auditHash(a.auditLast, ts, uidN, uname, ip, action, target, d)
+	_, err := a.db.Exec(`INSERT INTO audit_logs(ts,user_id,username,ip,action,target,detail,prev_hash,hash) VALUES(?,?,?,?,?,?,?,?,?)`,
+		ts, uid, uname, ip, action, target, d, a.auditLast, h)
 	if err != nil {
 		log.Printf("audit: %v", err)
+		return
 	}
+	a.auditLast = h
 }
 
 // backgroundLoop prunes old logs and expired sessions.
@@ -281,6 +299,7 @@ func (a *App) backgroundLoop(ctx context.Context) {
 		a.db.Exec(`DELETE FROM request_logs WHERE ts<?`, cut)
 		a.db.Exec(`DELETE FROM audit_logs WHERE ts<?`, time.Now().AddDate(0, 0, -180).Unix())
 		a.db.Exec(`DELETE FROM sessions WHERE expires_at<?`, time.Now().Unix())
+		a.pruneTermLogs(ctx)
 		select {
 		case <-ctx.Done():
 			return

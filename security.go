@@ -40,7 +40,9 @@ func (a *App) guardSettings() GuardSettings {
 
 // secEvent stores a finding unless the same one (by key) was recorded in the last 24 h.
 // Returns true if it is new.
-func (a *App) secEvent(dev int64, f Finding) bool {
+func (a *App) secEvent(dev int64, f Finding) bool { return a.secEventPush(dev, f, true) }
+
+func (a *App) secEventPush(dev int64, f Finding, push bool) bool {
 	key := f.Key
 	if key == "" {
 		key = f.Kind + ":" + f.Title + ":" + f.Detail
@@ -55,7 +57,7 @@ func (a *App) secEvent(dev int64, f Finding) bool {
 	}
 	a.db.Exec(`INSERT INTO security_events(ts,device_id,level,kind,title,detail,ekey) VALUES(?,?,?,?,?,?,?)`, time.Now().Unix(), dev, f.Level, f.Kind, f.Title, f.Detail, key)
 	gs := a.guardSettings()
-	if f.Level == "high" || (f.Level == "medium" && gs.AlertMedium) || (f.Level == "info" && gs.AlertInfoScan) {
+	if push && (f.Level == "high" || (f.Level == "medium" && gs.AlertMedium) || (f.Level == "info" && gs.AlertInfoScan)) {
 		name := "面板"
 		if d, err := a.devices.get(dev); err == nil {
 			name = d.Name
@@ -148,6 +150,9 @@ func (a *App) guardLoop(ctx context.Context) {
 			}
 		}
 		a.checkAPIAbuse(gs)
+		if inspectRunning.CompareAndSwap(false, true) {
+			go func() { defer inspectRunning.Store(false); a.inspectDue(ctx, devs) }()
+		}
 		if time.Since(lastScan) >= time.Duration(gs.IntervalMin)*time.Minute {
 			lastScan = time.Now()
 			for _, d := range devs {

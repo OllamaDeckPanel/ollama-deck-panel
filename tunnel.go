@@ -66,6 +66,18 @@ func (tm *TunnelManager) startIfConfigured() {
 		if err := tm.start(c); err != nil {
 			log.Printf("tunnel: %v", err)
 		}
+		if c.Mode == "api" {
+			// the ports may have changed since the tunnel was created (a common cause of 502)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				if changed, err := tm.syncIngress(ctx); err != nil {
+					tm.addLog("同步入口规则失败: " + err.Error())
+				} else if changed {
+					tm.addLog("入口规则与本机端口不一致，已自动更新")
+				}
+			}()
+		}
 	}
 }
 
@@ -371,11 +383,7 @@ func (tm *TunnelManager) setupAPI(ctx context.Context, in TunnelSetupInput, logf
 		}
 	}
 	logf("写入入口规则")
-	ingress := []map[string]any{{"hostname": c.Hostname, "service": "http://" + tm.app.cfg.TunnelAddr, "originRequest": map[string]any{}}}
-	if c.PanelHostname != "" {
-		ingress = append(ingress, map[string]any{"hostname": c.PanelHostname, "service": "http://" + localPanelAddr(tm.app.cfg.PanelAddr)})
-	}
-	ingress = append(ingress, map[string]any{"service": "http_status:404"})
+	ingress := tm.ingressFor(c.Hostname, c.PanelHostname)
 	if err := cfAPI(ctx, tok, "PUT", "/accounts/"+accountID+"/cfd_tunnel/"+t.ID+"/configurations", map[string]any{"config": map[string]any{"ingress": ingress}}, nil); err != nil {
 		rollback()
 		return nil, err
@@ -586,11 +594,7 @@ func (tm *TunnelManager) setPanelHostname(ctx context.Context, sub, zoneID strin
 		}
 	}
 	// write the new ingress first
-	ingress := []map[string]any{{"hostname": c.Hostname, "service": "http://" + tm.app.cfg.TunnelAddr, "originRequest": map[string]any{}}}
-	if newHost != "" {
-		ingress = append(ingress, map[string]any{"hostname": newHost, "service": "http://" + localPanelAddr(tm.app.cfg.PanelAddr)})
-	}
-	ingress = append(ingress, map[string]any{"service": "http_status:404"})
+	ingress := tm.ingressFor(c.Hostname, newHost)
 	if err := cfAPI(ctx, tok, "PUT", "/accounts/"+c.AccountID+"/cfd_tunnel/"+c.TunnelID+"/configurations", map[string]any{"config": map[string]any{"ingress": ingress}}, nil); err != nil {
 		return nil, err
 	}
@@ -655,7 +659,7 @@ func (tm *TunnelManager) testPanel(ctx context.Context) TunnelTest {
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if resp.StatusCode == 200 && bytes.Contains(b, []byte(`"version"`)) {
+	if resp.StatusCode == 200 && bytes.Contains(b, []byte(`"needs_setup"`)) {
 		return TunnelTest{OK: true, Message: "面板域名可以访问：https://" + c.PanelHostname}
 	}
 	if kind, ray := cfBlock(resp, b); kind != "" {

@@ -85,7 +85,7 @@ func readJSONLimit(r *http.Request, v any, limit int64) error {
 
 func panelIP(r *http.Request) string {
 	remote, _ := parseIP(r.RemoteAddr)
-	if remote.IsLoopback() {
+	if trustCFHeader(r, remote) {
 		if h := r.Header.Get("CF-Connecting-IP"); h != "" {
 			if ip, ok := parseIP(h); ok {
 				return ip.String()
@@ -119,6 +119,8 @@ func (a *App) panelHandler() http.Handler {
 	mux.HandleFunc("POST /panel/api/auth/logout", a.csrf(a.hLogout))
 	// any logged-in user
 	api("GET /panel/api/auth/me", "user", a.hMe)
+	api("GET /panel/api/version", "user", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"version": Version}) })
+	api("PUT /panel/api/brand", "admin", a.hBrandSave)
 	api("POST /panel/api/auth/password", "user", a.hChangePassword)
 	api("GET /panel/api/overview", "user", a.hOverview)
 	api("GET /panel/api/models", "user", a.hModels)
@@ -230,6 +232,29 @@ func (a *App) panelHandler() http.Handler {
 	api("GET /panel/api/tunnel/saved-zones", "admin", a.hTunnelSavedZones)
 	api("POST /panel/api/tunnel/test", "admin", a.hTunnelTest)
 	api("POST /panel/api/tunnel/cf-allow", "admin", a.hTunnelCFAllow)
+	api("GET /panel/api/tunnel/diagnose", "admin", a.hTunnelDiagnose)
+	api("POST /panel/api/devices/{id}/ssh-harden/prepare", "admin", a.hSSHHardenPrepare)
+	api("POST /panel/api/devices/{id}/ssh-harden/apply", "admin", a.hSSHHardenApply)
+	api("GET /panel/api/backup", "admin", a.hBackupGet)
+	api("PUT /panel/api/backup", "admin", a.hBackupSave)
+	api("POST /panel/api/backup/run", "admin", a.hBackupRun)
+	api("GET /panel/api/backup/remote", "admin", a.hBackupList)
+	api("GET /panel/api/backup/download", "admin", a.hBackupDownload)
+	api("POST /panel/api/backup/restore", "admin", a.hBackupRestore)
+	api("POST /panel/api/backup/export", "admin", a.hBackupExport)
+	api("POST /panel/api/devices/{id}/terminal", "admin", a.hTermTicket)
+	api("GET /panel/api/terminal/ws", "admin", a.hTermWS)
+	api("GET /panel/api/terminal/logs", "admin", a.hTermLogs)
+	api("GET /panel/api/terminal/logs/{name}", "admin", a.hTermLog)
+	api("GET /panel/api/domains", "admin", a.hDomains)
+	api("POST /panel/api/domains", "admin", a.hDomainAdd)
+	api("PUT /panel/api/domains/{id}", "admin", a.hDomainUpdate)
+	api("DELETE /panel/api/domains/{id}", "admin", a.hDomainDelete)
+	api("POST /panel/api/domains/{id}/test", "admin", a.hDomainTest)
+	api("POST /panel/api/domains/settings", "admin", a.hDomainSettings)
+	api("GET /panel/api/domains/check", "admin", a.hDomainCheck)
+	api("POST /panel/api/tunnel/repair", "admin", a.hTunnelRepair)
+	api("DELETE /panel/api/tunnel/aliases", "admin", a.hTunnelAliasClear)
 	api("DELETE /panel/api/tunnel", "admin", a.hTunnelRemove)
 
 	mux.HandleFunc("/panel/api/", func(w http.ResponseWriter, r *http.Request) { writeErr(w, 404, "接口不存在") })
@@ -326,7 +351,52 @@ func (a *App) newSession(w http.ResponseWriter, r *http.Request, uid int64) {
 // ---------- auth handlers ----------
 
 func (a *App) hSetupStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"needs_setup": a.userCount() == 0, "version": Version})
+	// no version number here: the login page is public and should not tell scanners what is running
+	writeJSON(w, 200, map[string]any{"needs_setup": a.userCount() == 0, "brand": a.brand()})
+}
+
+type Brand struct {
+	Name   string `json:"name"`
+	Slogan string `json:"slogan"`
+	Logo   string `json:"logo"` // data: URL, empty = default
+}
+
+func (a *App) brand() Brand {
+	b := Brand{Name: "OllamaDeck"}
+	a.getSettingJSON("brand", &b)
+	if strings.TrimSpace(b.Name) == "" {
+		b.Name = "OllamaDeck"
+	}
+	return b
+}
+
+func (a *App) hBrandSave(w http.ResponseWriter, r *http.Request) {
+	var in Brand
+	if err := readJSONLimit(r, &in, 600<<10); err != nil {
+		writeErr(w, 400, "请求太大或格式错误（Logo 请小于 300 KB）")
+		return
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	in.Slogan = strings.TrimSpace(in.Slogan)
+	if len([]rune(in.Name)) > 40 || len([]rune(in.Slogan)) > 200 {
+		writeErr(w, 400, "名称最多 40 字，广告语最多 200 字")
+		return
+	}
+	if in.Logo != "" {
+		ok := false
+		for _, p := range []string{"data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,", "data:image/svg+xml;base64,", "data:image/gif;base64,"} {
+			if strings.HasPrefix(in.Logo, p) {
+				ok = true
+			}
+		}
+		if !ok || len(in.Logo) > 400<<10 {
+			writeErr(w, 400, "Logo 只支持 PNG / JPG / WebP / SVG / GIF，且小于 300 KB")
+			return
+		}
+	}
+	a.setSettingJSON("brand", in)
+	a.audit(currentUser(r), panelIP(r), "brand_update", in.Name, map[string]string{"slogan": in.Slogan})
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (a *App) hSetup(w http.ResponseWriter, r *http.Request) {

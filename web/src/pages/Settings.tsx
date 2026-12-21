@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { get, put } from '../api'
 import { ErrorBox, Field, useLoad, useToast } from '../ui'
+import Backup from './Backup'
+import BrandCard from './BrandCard'
 
 export default function Settings() {
   const toast = useToast()
@@ -26,6 +28,7 @@ export default function Settings() {
           <input type="number" min={0} value={s.tunnel_max_inflight ?? 0} onChange={e => setS({ ...s, tunnel_max_inflight: Number(e.target.value) })} />
         </Field>
         <label className="small"><input type="checkbox" checked={s.cf_heartbeat !== false} onChange={e => setS({ ...s, cf_heartbeat: e.target.checked })} /> Cloudflare 超时保护：非流式请求 25 秒还没结果时先返回 200 并定时发送空白心跳，避免 100 秒无响应被 Cloudflare 断开（524）。代价是之后出错时 HTTP 状态码仍为 200，错误信息在返回的 JSON 里</label>
+        <br /><label className="small"><input type="checkbox" checked={s.terminal_enabled !== false} onChange={e => setS({ ...s, terminal_enabled: e.target.checked })} /> 允许在「设备」里打开网页终端（root 权限；每次打开都要谷歌验证器验证，会话全程录像）</label>
         <Field label="异步任务最长运行时间（分钟）" hint="POST /async/… 提交的任务超过这个时间会被取消。异步接口不受 Cloudflare 100 秒限制，见「API 密钥 → 接入说明」">
           <input type="number" min={1} max={1440} value={s.async_timeout_min ?? 30} onChange={e => setS({ ...s, async_timeout_min: Number(e.target.value) })} />
         </Field>
@@ -35,7 +38,9 @@ export default function Settings() {
         <ErrorBox error={err} />
         <button className="primary" onClick={async () => { setErr(''); try { await put('/settings', s); toast('已保存') } catch (e: any) { setErr(e.message) } }}>保存</button>
       </div>
+      <BrandCard />
       <TelegramBot />
+      <Backup />
       <div className="card">
         <h3>监听地址</h3>
         <p className="muted small">在服务器的 <code>/etc/ollamadeck/ollamadeck.env</code> 中修改，然后 <code>sudo systemctl restart ollamadeck</code>。</p>

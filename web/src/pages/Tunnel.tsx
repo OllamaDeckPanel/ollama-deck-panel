@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { get, post, del, fmtTime } from '../api'
 import { Badge, Copy, ErrorBox, Field, useLoad, useToast } from '../ui'
+import Domains from './Domains'
 
 export default function Tunnel() {
   const toast = useToast()
@@ -8,6 +9,7 @@ export default function Tunnel() {
   const [mode, setMode] = useState<'api' | 'manual'>('api')
   const [test, setTest] = useState<any>(null)
   const [fix, setFix] = useState<string[] | null>(null)
+  const [diagOpen, setDiagOpen] = useState(false)
   if (!st.data) return <div><h1>外网访问</h1><ErrorBox error={st.error} /></div>
   const s = st.data
   return (
@@ -37,6 +39,7 @@ export default function Tunnel() {
           <div className="row gap-s">
             <button onClick={async () => { const r = await post('/tunnel/test'); setTest(r); toast(r.ok ? r.message : '公网测试失败，见下方说明', r.ok ? 'ok' : 'err') }}>测试公网连通</button>
             <button className="ghost" onClick={async () => { await post('/tunnel/restart'); toast('已重启 cloudflared'); st.reload() }}>重启 cloudflared</button>
+            <button className="ghost" onClick={() => setDiagOpen(true)}>一键诊断 502</button>
             <button className="ghost danger" onClick={async () => {
               if (!confirm(s.config.mode === 'api' ? '解除绑定会停止 cloudflared，并删除 Cloudflare 上的隧道和 DNS 记录。继续？' : '解除绑定会停止 cloudflared。继续？')) return
               const r = await del('/tunnel'); r.warnings?.forEach((w: string) => toast(w, 'err')); toast('已解除绑定'); st.reload()
@@ -51,6 +54,7 @@ export default function Tunnel() {
             {fix && <div className="muted">规则生效通常不到 1 分钟，然后再点「测试公网连通」。</div>}
           </div>}
           {s.config.mode === 'manual' && <p className="muted small">手动模式下，请在 Cloudflare 后台把隧道的 Public Hostname 指向 <code>http://{s.gateway_addr}</code>；如果也想用域名打开面板，再加一条 Public Hostname 指向 <code>http://{s.panel_addr}</code>。</p>}
+          {diagOpen && <Diagnose onClose={() => setDiagOpen(false)} reload={st.reload} />}
           <PanelHost s={s} reload={st.reload} />
           <h4>cloudflared 日志</h4>
           <pre className="log">{s.logs.join('\n') || '（暂无）'}</pre>
@@ -68,6 +72,8 @@ export default function Tunnel() {
           {mode === 'api' ? <ApiWizard onDone={st.reload} /> : <Manual onDone={st.reload} gateway={s.gateway_addr} />}
         </>
       )}
+      <h2>域名直连（解析到本机 + SSL 证书）</h2>
+      <Domains />
     </div>
   )
 }
@@ -239,6 +245,46 @@ function Manual({ onDone, gateway }: { onDone: () => void; gateway: string }) {
       <Field label="域名（用于显示和连通测试）"><input value={host} onChange={e => setHost(e.target.value)} placeholder="ai.example.com" /></Field>
       <ErrorBox error={err} />
       <button className="primary" disabled={!token} onClick={async () => { setErr(''); try { await post('/tunnel/manual', { token, hostname: host }); onDone() } catch (e: any) { setErr(e.message) } }}>保存并启动</button>
+    </div>
+  )
+}
+
+const diagIcon: Record<string, string> = { ok: '✅', warn: '⚠️', fail: '❌', skip: '➖' }
+
+function Diagnose({ onClose, reload }: { onClose: () => void; reload: () => void }) {
+  const toast = useToast()
+  const [d, setD] = useState<any>(null)
+  const [busy, setBusy] = useState(false)
+  const [done, setDone] = useState<string[] | null>(null)
+  const run = async () => {
+    setBusy(true); setD(null)
+    try { setD(await get('/tunnel/diagnose')) } catch (e: any) { toast(e.message, 'err') }
+    setBusy(false)
+  }
+  useEffect(() => { run() }, [])
+  return (
+    <div className="card" style={{ marginTop: 12 }}>
+      <div className="row between"><h3>隧道诊断</h3><button className="ghost small" onClick={onClose}>关闭</button></div>
+      {busy && <p className="muted">正在检查 cloudflared、本机端口、入口规则和公网访问……（最多约 30 秒）</p>}
+      {d && <>
+        <div className={'alert ' + (d.checks.some((c: any) => c.status === 'fail') ? 'err' : 'ok')}>{d.summary}</div>
+        <table className="tbl"><tbody>
+          {d.checks.map((c: any) => <tr key={c.key + c.title}>
+            <td style={{ width: 28 }}>{diagIcon[c.status]}</td>
+            <td><b>{c.title}</b><div className="small">{c.detail}</div>{c.fix && <div className="small muted">处理：{c.fix}</div>}</td>
+          </tr>)}
+        </tbody></table>
+        <div className="row gap-s" style={{ marginTop: 8 }}>
+          {d.can_repair && <button className="primary" disabled={busy} onClick={async () => {
+            setBusy(true)
+            try { const r = await post('/tunnel/repair'); setDone(r.done) } catch (e: any) { toast(e.message, 'err') }
+            setBusy(false); reload(); setTimeout(run, 3000)
+          }}>自动修复</button>}
+          <button className="ghost" disabled={busy} onClick={run}>重新诊断</button>
+          {d.checks.some((c: any) => c.key === 'aliases') && <button className="ghost danger small" onClick={async () => { await del('/tunnel/aliases'); toast('已停止额外监听'); run() }}>停止额外监听端口</button>}
+        </div>
+        {done && <ul className="small">{done.map((x, i) => <li key={i}>{x}</li>)}</ul>}
+      </>}
     </div>
   )
 }
