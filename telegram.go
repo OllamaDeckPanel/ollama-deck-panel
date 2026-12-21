@@ -546,6 +546,10 @@ func (a *App) tgChat(link *tgLink, user *User, text string, msgID int64, sender 
 			a.tgSend(chat, s)
 		}
 	}
+	if err := a.planAllows(user.ID); err != nil {
+		send("⛔ " + err.Error())
+		return
+	}
 	model := link.Model
 	key := &APIKey{UserGroupOrder: a.userGroups(user), UserModelOrder: a.userModelOrder(user), UserAllowedModels: user.AllowedModels}
 	if model == "" {

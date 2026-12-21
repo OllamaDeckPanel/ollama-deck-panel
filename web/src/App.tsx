@@ -6,6 +6,8 @@ import Models from './pages/Models'
 import Keys from './pages/Keys'
 import Access from './pages/Access'
 import Tunnel from './pages/Tunnel'
+import Home from './pages/Home'
+import Products from './pages/Products'
 import Usage from './pages/Usage'
 import OllamaPage from './pages/Ollama'
 import Users from './pages/Users'
@@ -22,6 +24,7 @@ import Telegram from './pages/Telegram'
 export type Me = { id: number; username: string; role: 'admin' | 'user'; system_prompt?: string; allowed_models?: string[]; totp_enabled?: boolean }
 
 const NAV: { id: string; label: string; admin?: boolean; icon: string }[] = [
+  { id: 'chat', label: '对话', icon: '✎' },
   { id: 'overview', label: '概览', icon: '◎' },
   { id: 'monitor', label: '资源监控', admin: true, icon: '▦' },
   { id: 'devices', label: '设备', admin: true, icon: '▣' },
@@ -30,9 +33,9 @@ const NAV: { id: string; label: string; admin?: boolean; icon: string }[] = [
   { id: 'security', label: '安全中心', admin: true, icon: '⛉' },
   { id: 'models', label: '模型', icon: '◆' },
   { id: 'rank', label: '模型排行', icon: '↯' },
-  { id: 'chat', label: '对话', icon: '✎' },
   { id: 'telegram', label: 'Telegram', icon: '✈' },
   { id: 'keys', label: 'API 密钥', icon: '⚿' },
+  { id: 'products', label: '商品套餐', admin: true, icon: '$' },
   { id: 'access', label: 'IP 访问控制', admin: true, icon: '⛨' },
   { id: 'tunnel', label: '外网访问', admin: true, icon: '☁' },
   { id: 'usage', label: '用量与日志', icon: '▤' },
@@ -42,7 +45,7 @@ const NAV: { id: string; label: string; admin?: boolean; icon: string }[] = [
 ]
 
 function useHash(): [string, (s: string) => void] {
-  const read = () => (location.hash.replace(/^#\/?/, '') || 'overview').split('?')[0]
+  const read = () => (location.hash.replace(/^#\/?/, '') || 'chat').split('?')[0]
   const [h, setH] = useState(read())
   useEffect(() => {
     const on = () => setH(read())
@@ -86,11 +89,12 @@ export default function App() {
   if (state === 'login' || !me) return <LoginScreen onDone={check} brand={brand} />
 
   const isAdmin = me.role === 'admin'
-  const nav = NAV.filter(n => !n.admin || isAdmin)
+  const nav = NAV.filter(n => !n.admin || isAdmin).map(n => n.id === 'overview' && !isAdmin ? { ...n, label: '我的用量' } : n)
   const pg = page === 'playground' ? 'chat' : page
-  const current = nav.find(n => n.id === pg) ? pg : 'overview'
+  const current = nav.find(n => n.id === pg) ? pg : 'chat'
   const pages: Record<string, React.ReactNode> = {
-    overview: <Overview me={me} go={go} />,
+    overview: isAdmin ? <Overview me={me} go={go} /> : <Home go={go} />,
+    products: <Products />,
     models: <Models me={me} />,
     chat: <Playground me={me} />,
     devices: <Devices />,

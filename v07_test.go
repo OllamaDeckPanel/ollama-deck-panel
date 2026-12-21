@@ -229,3 +229,36 @@ func TestDiagnoseManualAlias(t *testing.T) {
 		t.Fatal(string(b))
 	}
 }
+
+func TestPlanQuota(t *testing.T) {
+	app, err := NewApp(&Config{DataDir: t.TempDir(), PanelAddr: "127.0.0.1:0", TunnelAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, _ := app.db.Insert(`INSERT INTO users(username,password_hash,role,created_at) VALUES('carol','x','user',1)`)
+	if err := app.planAllows(uid); err != nil {
+		t.Fatal("no plan and not enforced must be allowed", err)
+	}
+	app.setSetting("plans_enforce", "1")
+	invalidatePlanCache(uid)
+	if err := app.planAllows(uid); err != errPlanNone {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	app.db.Exec(`INSERT INTO user_plans(user_id,product_id,product_name,token_quota,monthly_quota,price_usd,starts_at,expires_at,status,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		uid, 1, "p", 100, 0, 1.0, now, now+86400, "active", "", now)
+	invalidatePlanCache(uid)
+	if err := app.planAllows(uid); err != nil {
+		t.Fatal(err)
+	}
+	app.db.Exec(`INSERT INTO usage_user_daily(date,user_id,source,model,requests,prompt_tokens,completion_tokens) VALUES(?,?,?,?,?,?,?)`, time.Now().Format("2006-01-02"), uid, "web", "m", 1, 60, 50)
+	invalidatePlanCache(uid)
+	if err := app.planAllows(uid); err != errPlanExhausted {
+		t.Fatal(err)
+	}
+	app.db.Exec(`UPDATE user_plans SET token_quota=0, expires_at=? WHERE user_id=?`, now-10, uid)
+	invalidatePlanCache(uid)
+	if err := app.planAllows(uid); err != errPlanExpired {
+		t.Fatal(err)
+	}
+}

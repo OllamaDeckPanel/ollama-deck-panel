@@ -227,6 +227,10 @@ func (a *App) hDeleteMemory(w http.ResponseWriter, r *http.Request) {
 // hEmbedTest: the 对话 page's test for embedding-only models (bge-m3, mxbai-embed-large …).
 func (a *App) hEmbedTest(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
+	if err := a.planAllows(u.ID); err != nil {
+		writeErr(w, planStatus(err), err.Error())
+		return
+	}
 	var in struct {
 		Model string   `json:"model"`
 		Input []string `json:"input"`

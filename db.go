@@ -381,6 +381,33 @@ CREATE TABLE IF NOT EXISTS inspections(
   findings TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_inspections_dev ON inspections(device_id, created_at);
+CREATE TABLE IF NOT EXISTS products(
+  id {{ID}},
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  token_quota {{INT}} NOT NULL DEFAULT 0,
+  monthly_quota {{INT}} NOT NULL DEFAULT 0,
+  valid_days {{INT}} NOT NULL DEFAULT 30,
+  price_usd {{REAL}} NOT NULL DEFAULT 0,
+  enabled {{INT}} NOT NULL DEFAULT 1,
+  sort {{INT}} NOT NULL DEFAULT 0,
+  created_at {{INT}} NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_plans(
+  id {{ID}},
+  user_id {{INT}} NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  product_id {{INT}} NOT NULL DEFAULT 0,
+  product_name TEXT NOT NULL,
+  token_quota {{INT}} NOT NULL DEFAULT 0,
+  monthly_quota {{INT}} NOT NULL DEFAULT 0,
+  price_usd {{REAL}} NOT NULL DEFAULT 0,
+  starts_at {{INT}} NOT NULL,
+  expires_at {{INT}} NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  note TEXT NOT NULL DEFAULT '',
+  created_at {{INT}} NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_plans_user ON user_plans(user_id, status);
 CREATE TABLE IF NOT EXISTS backups(
   id {{ID}},
   created_at {{INT}} NOT NULL,
@@ -460,7 +487,7 @@ func (d *DB) migrate() error {
 func copyAll(src, dst *DB) (map[string]int, error) {
 	tables := []string{"users", "settings", "device_groups", "devices", "api_keys", "sessions", "ip_rules", "request_logs",
 		"usage_daily", "audit_logs", "model_meta", "model_stats", "bench_results", "conversations", "memories", "vast_rentals", "security_events", "telegram_links",
-		"usage_user_daily", "model_marks", "model_library", "domains", "sec_baselines", "inspections", "backups"}
+		"usage_user_daily", "model_marks", "model_library", "domains", "sec_baselines", "inspections", "backups", "products", "user_plans"}
 	var n int
 	if err := dst.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err == nil && n > 0 {
 		return nil, fmt.Errorf("目标 PostgreSQL 里已经有 %d 个用户，为避免覆盖已停止迁移", n)

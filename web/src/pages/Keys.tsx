@@ -259,6 +259,19 @@ function Endpoints({ data }: { data: any }) {
           <div className="muted small">{e.notes}{e.models?.length ? ' · 模型：' + e.models.join('、') : ''}</div>
         </div>
       ))}
+      <details open={list.length > 0}>
+        <summary className="small">调用示例</summary>
+        <pre className="log">{`curl ${list[0]?.url || 'https://你的域名'}/v1/chat/completions \\
+  -H "Authorization: Bearer odk_你的密钥" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"qwen3:1.7b","stream":true,"messages":[{"role":"user","content":"你好"}]}'`}</pre>
+        <pre className="log">{`# Python (pip install openai)
+from openai import OpenAI
+client = OpenAI(base_url="${list[0]?.url || 'https://你的域名'}/v1", api_key="odk_你的密钥")
+r = client.chat.completions.create(model="qwen3:1.7b", messages=[{"role":"user","content":"你好"}])
+print(r.choices[0].message.content)`}</pre>
+        <p className="muted small">兼容 OpenAI 接口（/v1/chat/completions、/v1/embeddings、/v1/models）和 Ollama 原生接口（/api/chat、/api/generate、/api/embed）。Open WebUI、LobeChat、Cherry Studio 等填地址和密钥即可。</p>
+      </details>
       <p className="muted small">同一个密钥在所有入口都能用（受你的设备组限制）。经 Cloudflare 的请求：100 秒内无返回会被断开（网关已自动发送心跳）、单个请求体最大 100 MB。</p>
       <details>
         <summary className="small">长任务（CPU 上的大模型、长文本）：用异步接口，不受 Cloudflare 100 秒限制</summary>
