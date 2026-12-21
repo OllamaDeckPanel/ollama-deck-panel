@@ -45,11 +45,11 @@ type UserPlan struct {
 	Note         string  `json:"note"`
 	CreatedAt    int64   `json:"created_at"`
 	// filled when read
-	Used        int64 `json:"used"`
-	UsedMonth   int64 `json:"used_month"`
-	DaysLeft    int   `json:"days_left"`
-	Expired     bool  `json:"expired"`
-	Exhausted   bool  `json:"exhausted"`
+	Used         int64 `json:"used"`
+	UsedMonth    int64 `json:"used_month"`
+	DaysLeft     int   `json:"days_left"`
+	Expired      bool  `json:"expired"`
+	Exhausted    bool  `json:"exhausted"`
 	MonthLimited bool  `json:"month_limited"`
 }
 
