@@ -66,7 +66,7 @@ export default function App() {
   const check = async () => {
     try {
       const s = await get('/setup/status')
-      if (s.brand) { setBrand(s.brand); document.title = s.brand.name }
+      if (s.brand) { setBrand(s.brand); applyBrand(s.brand) }
       if (s.needs_setup) { setState('setup'); return }
       const u = await get<Me>('/auth/me')
       setMe(u)
@@ -233,12 +233,21 @@ function LoginScreen({ onDone, brand }: { onDone: () => void; brand: Brand }) {
         <ErrorBox error={err} />
         <button className="primary block" type="submit" disabled={busy}>{busy ? '登录中…' : '登录'}</button>
       </form>
+      {brand.notice && <p className="login-notice">{brand.notice}</p>}
     </div>
   )
 }
 
-export type Brand = { name: string; slogan: string; logo: string }
+export type Brand = { name: string; slogan: string; logo: string; notice?: string }
 const defaultBrand: Brand = { name: 'OllamaDeck', slogan: '', logo: '' }
+
+// applyBrand updates the browser tab title and icon right away (the server also puts them into index.html).
+export function applyBrand(b: Brand) {
+  document.title = b.name
+  let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
+  if (!link) { link = document.createElement('link'); link.rel = 'icon'; document.head.appendChild(link) }
+  link.href = b.logo || '/favicon.ico?v=' + Date.now()
+}
 
 export function Logo({ brand, big }: { brand: Brand; big?: boolean }) {
   if (brand.logo) return <img className={'logo-img' + (big ? ' big' : '')} src={brand.logo} alt="" />

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { get, put } from '../api'
 import { Field, useToast } from '../ui'
-import { Brand, Logo } from '../App'
+import { Brand, Logo, applyBrand } from '../App'
 
 export default function BrandCard() {
   const toast = useToast()
@@ -27,7 +27,8 @@ export default function BrandCard() {
         </Field>
       </div>
       <Field label="广告语" hint="显示在登录页名称下方，最多 200 字"><textarea rows={2} maxLength={200} value={b.slogan} onChange={e => setB({ ...b, slogan: e.target.value })} /></Field>
-      <button className="primary" onClick={async () => { try { await put('/brand', b); toast('已保存，刷新页面后生效'); document.title = b.name } catch (e: any) { toast(e.message, 'err') } }}>保存</button>
+      <Field label="登录页底部文字" hint="显示在登录框下方，例如“暂未开放，敬请期待”，留空则不显示，最多 200 字"><textarea rows={2} maxLength={200} value={b.notice || ''} onChange={e => setB({ ...b, notice: e.target.value })} /></Field>
+      <button className="primary" onClick={async () => { try { await put('/brand', b); toast('已保存'); applyBrand(b) } catch (e: any) { toast(e.message, 'err') } }}>保存</button>
     </div>
   )
 }

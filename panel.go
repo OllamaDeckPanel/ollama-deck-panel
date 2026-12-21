@@ -268,6 +268,8 @@ func (a *App) panelHandler() http.Handler {
 
 	mux.HandleFunc("/panel/api/", func(w http.ResponseWriter, r *http.Request) { writeErr(w, 404, "接口不存在") })
 
+	mux.HandleFunc("/favicon.ico", a.hFavicon)
+
 	// static SPA
 	sub, _ := fs.Sub(webFS, "web/dist")
 	files := http.FileServer(http.FS(sub))
@@ -289,7 +291,7 @@ func (a *App) panelHandler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
-		w.Write(b)
+		w.Write(a.brandIndex(b))
 	})
 	return securityHeaders(mux)
 }
@@ -367,7 +369,8 @@ func (a *App) hSetupStatus(w http.ResponseWriter, r *http.Request) {
 type Brand struct {
 	Name   string `json:"name"`
 	Slogan string `json:"slogan"`
-	Logo   string `json:"logo"` // data: URL, empty = default
+	Logo   string `json:"logo"`   // data: URL, empty = default
+	Notice string `json:"notice"` // free text under the login form, e.g. "暂未开放，敬请期待"
 }
 
 func (a *App) brand() Brand {
@@ -387,8 +390,9 @@ func (a *App) hBrandSave(w http.ResponseWriter, r *http.Request) {
 	}
 	in.Name = strings.TrimSpace(in.Name)
 	in.Slogan = strings.TrimSpace(in.Slogan)
-	if len([]rune(in.Name)) > 40 || len([]rune(in.Slogan)) > 200 {
-		writeErr(w, 400, "名称最多 40 字，广告语最多 200 字")
+	in.Notice = strings.TrimSpace(in.Notice)
+	if len([]rune(in.Name)) > 40 || len([]rune(in.Slogan)) > 200 || len([]rune(in.Notice)) > 200 {
+		writeErr(w, 400, "名称最多 40 字，广告语和底部文字各最多 200 字")
 		return
 	}
 	if in.Logo != "" {
