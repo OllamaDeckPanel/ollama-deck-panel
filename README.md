@@ -351,6 +351,6 @@ Ollama 覆盖配置：`/etc/systemd/system/ollama.service.d/ollamadeck.conf`（�
 
 开发时：`cd web && npm run dev`（Vite 会把 `/panel/api` 代理到 127.0.0.1:9090），后端 `OLLAMADECK_DATA=./data go run . serve`。
 
-## License and contributing
+## 许可与贡献
 
-OllamaDeck is licensed under the [GNU AGPL-3.0](LICENSE). Contributions require signing the [Contributor License Agreement](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
+OllamaDeck 采用 [GNU AGPL-3.0](LICENSE) 许可。提交代码前需要签署[贡献者许可协议（CLA）](CLA.md)，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
