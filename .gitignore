@@ -7,3 +7,4 @@ web/tsconfig.tsbuildinfo
 .env.*
 *.tar.gz
 .DS_Store
+/ollamadeck

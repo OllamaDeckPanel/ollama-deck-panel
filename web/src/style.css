@@ -199,3 +199,11 @@ label.block { display: block; margin: 6px 0; }
 .qr svg, .qr img { width: 180px; height: 180px; background: #fff; padding: 8px; border-radius: 8px; }
 .otp-input { font-size: 22px; letter-spacing: 6px; text-align: center; max-width: 200px; font-family: ui-monospace, Menlo, monospace; }
 @media (max-width: 860px) { .chat-layout { grid-template-columns: 1fr; } .device-grid { grid-template-columns: 1fr; } }
+.ok-text { color: var(--ok); }
+.term-box { height: min(70vh, 640px); background: #0d1117; border-radius: 8px; padding: 6px; }
+.insp { border-bottom: 1px solid var(--border); padding: 8px 0; }
+.logo-img { width: 26px; height: 26px; border-radius: 6px; object-fit: contain; }
+.logo.big, .logo-img.big { width: 56px; height: 56px; font-size: 20px; border-radius: 12px; }
+.login-head { text-align: center; margin-bottom: 14px; }
+.login-head h2 { margin: 10px 0 4px; justify-content: center; text-align: center; }
+.login-slogan { margin: 0; white-space: pre-wrap; }

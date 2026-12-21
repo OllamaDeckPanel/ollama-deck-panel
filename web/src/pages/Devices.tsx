@@ -1,8 +1,11 @@
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import { get, post, put, del, fmtBytes, fmtTime } from '../api'
 import { Badge, Copy, Empty, ErrorBox, Field, Modal, useLoad, useToast } from '../ui'
 import { Tasks } from './Models'
 import Vast from './Vast'
+import SSHHarden from './SSHHarden'
+
+const TerminalView = lazy(() => import('./Terminal'))
 
 const pct = (a: number, b: number) => (b > 0 ? Math.round((a / b) * 100) : 0)
 
@@ -34,6 +37,8 @@ function DeviceList() {
   const [edge, setEdge] = useState<any>(null)
   const d = useLoad(() => get('/devices'), [], 10000)
   const [edit, setEdit] = useState<any>(null)
+  const [term, setTerm] = useState<any>(null)
+  const [harden, setHarden] = useState<any>(null)
   const [group, setGroup] = useState<any>(null)
   const [logs, setLogs] = useState<{ name: string; lines: string[] } | null>(null)
   const [busy, setBusy] = useState<number>(0)
@@ -127,6 +132,8 @@ mkdir -p ~/.ssh && echo '${public_key}' >> ~/.ssh/authorized_keys && chmod 600 ~
                   <button className="small ghost" onClick={() => act(x, 'logs')}>日志</button>
                 </>}
                 <a className="btn small ghost" href="#/models" onClick={() => localStorage.setItem('odk_model_device', String(x.id))}>管理模型</a>
+                <button className="small ghost" onClick={() => setTerm(x)}>终端</button>
+                <button className="small ghost" onClick={() => setHarden(x)}>SSH 加固</button>
                 <button className="small ghost" onClick={() => setEdit(x)}>编辑</button>
                 {x.kind === 'ssh' && <button className="small ghost danger" onClick={async () => { if (confirm(`删除设备 ${x.name}？不会动远程机器上的任何东西。`)) { await del('/devices/' + x.id); d.reload() } }}>删除</button>}
               </div>
@@ -135,6 +142,8 @@ mkdir -p ~/.ssh && echo '${public_key}' >> ~/.ssh/authorized_keys && chmod 600 ~
           )
         })}
       </div>
+      {harden && <SSHHarden dev={harden} onClose={ch => { setHarden(null); if (ch) d.reload() }} />}
+      {term && <Modal title={'终端 · ' + term.name} onClose={() => setTerm(null)} wide><Suspense fallback={<p>加载终端…</p>}><TerminalView dev={term} /></Suspense></Modal>}
       {edit && <DeviceEditor dev={edit} groups={groups} pub={public_key} onClose={() => setEdit(null)} onSaved={() => { setEdit(null); d.reload() }} />}
       {edge && <EdgeEditor dev={edge} onClose={() => setEdge(null)} onDone={() => { setEdge(null); d.reload() }} />}
       {group && <GroupEditor g={group} onClose={() => setGroup(null)} onSaved={() => { setGroup(null); d.reload() }} />}

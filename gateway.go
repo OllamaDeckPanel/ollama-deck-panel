@@ -104,7 +104,7 @@ func (a *App) writeReqLog(l *reqLog) {
 
 func clientIP(r *http.Request, entry string) netip.Addr {
 	remote, _ := parseIP(r.RemoteAddr)
-	if entry == EntryTunnel && remote.IsLoopback() {
+	if entry == EntryTunnel && trustCFHeader(r, remote) {
 		if h := r.Header.Get("CF-Connecting-IP"); h != "" {
 			if ip, ok := parseIP(h); ok {
 				return ip

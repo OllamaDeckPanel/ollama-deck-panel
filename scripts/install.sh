@@ -375,6 +375,8 @@ Wants=network-online.target
 [Service]
 User=ollamadeck
 Group=ollamadeck
+# lets the panel serve bound domains on :80/:443 without running as root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 EnvironmentFile=$ETC/ollamadeck.env
 ExecStart=$BIN serve
 Restart=on-failure

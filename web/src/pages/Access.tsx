@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { get, post, put, del, fmtTime } from '../api'
 import { Badge, Empty, ErrorBox, Field, useLoad, useToast } from '../ui'
 
-const ENTRY: Record<string, string> = { all: '全部入口', tunnel: '公网（Cloudflare）', lan: '局域网直连' }
+const ENTRY: Record<string, string> = { all: '全部入口', tunnel: '公网（Cloudflare / 绑定域名）', lan: '局域网直连' }
 
 export default function Access() {
   const toast = useToast()

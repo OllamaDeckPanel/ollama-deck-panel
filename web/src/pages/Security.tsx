@@ -14,12 +14,14 @@ export default function Security() {
       <div className="row between wrap"><h1>安全中心</h1>{tab !== 'events' && tab !== 'guard' && <DeviceSelect dev={dev} setDev={setDev} devs={devs} />}</div>
       <div className="tabs">
         <button className={tab === 'events' ? 'active' : ''} onClick={() => setTab('events')}>安全事件</button>
+        <button className={tab === 'inspect' ? 'active' : ''} onClick={() => setTab('inspect')}>安全巡检</button>
         <button className={tab === 'scan' ? 'active' : ''} onClick={() => setTab('scan')}>木马 / 挖矿扫描</button>
         <button className={tab === 'attacks' ? 'active' : ''} onClick={() => setTab('attacks')}>攻击监控</button>
         <button className={tab === 'models' ? 'active' : ''} onClick={() => setTab('models')}>模型安全检查</button>
         <button className={tab === 'guard' ? 'active' : ''} onClick={() => setTab('guard')}>守护与预警</button>
       </div>
       {tab === 'events' && <Events />}
+      {tab === 'inspect' && dev > 0 && <Inspect dev={dev} />}
       {tab === 'scan' && dev > 0 && <Scan dev={dev} />}
       {tab === 'attacks' && dev > 0 && <Attacks dev={dev} />}
       {tab === 'models' && dev > 0 && <ModelCheck dev={dev} />}
@@ -203,6 +205,63 @@ function Guard() {
         {alertLinks.length
           ? <>预警会推送到 {alertLinks.length} 个 Telegram 账号：{alertLinks.map((l: any) => l.label || l.tg_username || l.tg_name).join('、')}</>
           : <>还没有接收预警的 Telegram 账号。先在「设置 → Telegram 机器人」填写机器人 Token，再到「Telegram」页面绑定管理员自己的账号并打开「接收预警」。</>}
+      </div>
+    </div>
+  )
+}
+
+const lvlAll = (l: string) => l === 'ok' ? <Badge kind="ok">正常</Badge> : lvl(l)
+
+function Inspect({ dev }: { dev: number }) {
+  const toast = useToast()
+  const d = useLoad(() => get(`/sys/security/inspect?${q({ device: dev })}`), [dev])
+  const [busy, setBusy] = useState('')
+  const [open, setOpen] = useState<number | null>(null)
+  const [cfg, setCfg] = useState({ ai_model: '', interval_h: 24 })
+  useEffect(() => { if (d.data) setCfg({ ai_model: d.data.ai_model, interval_h: d.data.interval_h }) }, [d.data?.ai_model, d.data?.interval_h])
+  const run = async () => {
+    setBusy('run')
+    try { const r = await post(`/sys/security/inspect?${q({ device: dev })}`); setOpen(r.id); d.reload() } catch (e: any) { toast(e.message, 'err') }
+    setBusy('')
+  }
+  if (!d.data) return <ErrorBox error={d.error} />
+  const reps: any[] = d.data.reports
+  const chain = d.data.chain
+  return (
+    <div>
+      <div className="card">
+        <div className="row gap-s wrap">
+          <button className="primary" onClick={run} disabled={!!busy}>{busy === 'run' ? '巡检中…（约 20 秒–2 分钟）' : '立即巡检'}</button>
+          <button className="ghost" disabled={!!busy} onClick={async () => {
+            if (!confirm('把这台设备当前的状态记为新基线？之后的巡检只报告与它不同的地方。请先确认最近的变化都是你自己做的。')) return
+            setBusy('base'); try { await post(`/sys/security/inspect/baseline?${q({ device: dev })}`); toast('已更新基线'); d.reload() } catch (e: any) { toast(e.message, 'err') } setBusy('')
+          }}>接受当前状态为新基线</button>
+          <span className="small muted">基线：{d.data.baseline_at ? fmtTime(d.data.baseline_at) : '还没有（第一次巡检会自动建立）'}</span>
+        </div>
+        <p className="small muted">巡检内容：UID 为 0 的账号、新增账号和 SSH 公钥、SUID 程序、监听端口、定时任务、系统服务、ld.so.preload、系统程序是否被替换（dpkg/rpm 校验）、关键文件指纹（passwd、shadow、sudoers、sshd_config、OllamaDeck 程序和配置等）、SSH 密码登录设置、新的 SSH 登录来源 IP。</p>
+        <div className={'alert small ' + (chain.ok ? 'ok' : 'err')}>防篡改 · {chain.message}{!chain.ok && '。可能有人直接改了数据库，请检查服务器访问记录'}</div>
+        <details>
+          <summary className="small">自动巡检与 AI 分析设置</summary>
+          <div className="grid2">
+            <Field label="自动巡检间隔（小时，0 = 关闭）" hint="对所有在线设备执行；发现问题时推送到 Telegram"><input type="number" value={cfg.interval_h} onChange={e => setCfg({ ...cfg, interval_h: +e.target.value })} /></Field>
+            <Field label="AI 分析模型（可选）" hint="用本机 Ollama 里的模型写一段入侵分析，例如 qwen2.5:7b；留空不分析"><input value={cfg.ai_model} onChange={e => setCfg({ ...cfg, ai_model: e.target.value })} placeholder="qwen2.5:7b" /></Field>
+          </div>
+          <button onClick={async () => { await post('/sys/security/inspect/settings', cfg); toast('已保存'); d.reload() }}>保存</button>
+        </details>
+      </div>
+      <div className="card">
+        <h3>巡检报告</h3>
+        {reps.length === 0 && <p className="muted">还没有报告</p>}
+        {reps.map(r => <div key={r.id} className="insp">
+          <div className="row between" style={{ cursor: 'pointer' }} onClick={() => setOpen(open === r.id ? null : r.id)}>
+            <span>{lvlAll(r.level)} {r.summary}</span><span className="small muted">{fmtTime(r.created_at)} {open === r.id ? '▲' : '▼'}</span>
+          </div>
+          {open === r.id && <>
+            {r.ai && <div className="alert info small"><b>AI 分析：</b>{'\n'}{r.ai}</div>}
+            <table><tbody>{r.findings.map((x: any, i: number) => <tr key={i}><td style={{ width: 60 }}>{lvl(x.level)}</td><td><b>{x.title}</b><div className="small mono" style={{ wordBreak: 'break-all' }}>{x.detail}</div></td></tr>)}
+              {!r.findings.length && <tr><td className="muted">没有发现异常 ✓</td></tr>}</tbody></table>
+          </>}
+        </div>)}
       </div>
     </div>
   )
