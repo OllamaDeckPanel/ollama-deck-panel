@@ -60,7 +60,7 @@ func (a *App) backupSettings() BackupSettings {
 var backupTables = []string{"users", "settings", "device_groups", "devices", "api_keys", "ip_rules",
 	"usage_daily", "audit_logs", "model_meta", "model_stats", "bench_results", "conversations", "memories", "vast_rentals",
 	"security_events", "telegram_links", "usage_user_daily", "model_marks", "model_library", "domains", "sec_baselines",
-	"inspections", "backups", "request_logs"}
+	"inspections", "backups", "products", "user_plans", "request_logs"}
 
 type backupFile struct {
 	Format    string                      `json:"format"`

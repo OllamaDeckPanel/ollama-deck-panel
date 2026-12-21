@@ -1,5 +1,5 @@
 import { get, fmtBytes, fmtNum } from '../api'
-import { Badge, Copy, ErrorBox, useLoad } from '../ui'
+import { Badge, ErrorBox, useLoad } from '../ui'
 import type { Me } from '../App'
 import { Ring, useMetrics, rate } from './Monitor'
 
@@ -11,11 +11,9 @@ export default function Overview({ me, go }: { me: Me; go: (p: string) => void }
   const isAdmin = me.role === 'admin'
   const sys = data.system
   const ol = data.ollama
-  const ep = data.endpoints
   const tun = data.tunnel
   const nModels = models.data?.models?.length || 0
   const nKeys = data?.key_count ?? (keys.data || []).filter((k: any) => !k.revoked_at).length
-  const baseURL = ep.tunnel_url || ep.quick_api_url || ep.lan_urls?.[0] || 'http://服务器IP:8081'
 
   const steps = isAdmin ? [
     { done: ol?.reachable, label: '安装并启动 Ollama', page: 'ollama' },
@@ -107,30 +105,7 @@ export default function Overview({ me, go }: { me: Me; go: (p: string) => void }
         </div>
       )}
 
-      <div className="card">
-        <h3>API 地址</h3>
-        <table className="kv"><tbody>
-          <tr><td>公网（Cloudflare）</td><td>{ep.tunnel_url ? <><code>{ep.tunnel_url}/v1</code> <Copy text={ep.tunnel_url + '/v1'} /></> : <span className="muted">未绑定{isAdmin && <> · <a href="#/tunnel">去绑定</a></>}</span>}</td></tr>
-          {ep.panel_url && <tr><td>面板域名</td><td><code>{ep.panel_url}</code> <Copy text={ep.panel_url} /></td></tr>}
-          {(ep.quick_panel_url || ep.quick_api_url) && <tr><td>临时地址<div className="muted small">重启后会变</div></td><td>
-            {ep.quick_panel_url && <div>面板 <code>{ep.quick_panel_url}</code> <Copy text={ep.quick_panel_url} /></div>}
-            {ep.quick_api_url && <div>API <code>{ep.quick_api_url}/v1</code> <Copy text={ep.quick_api_url + '/v1'} /></div>}
-          </td></tr>}
-          <tr><td>局域网直连</td><td>{ep.lan_enabled ? ep.lan_urls.map((u: string) => <div key={u}><code>{u}/v1</code> <Copy text={u + '/v1'} /></div>) : <span className="muted">已关闭</span>}</td></tr>
-        </tbody></table>
-        <p className="muted small">兼容 OpenAI 接口（/v1/chat/completions、/v1/embeddings、/v1/models）和 Ollama 原生接口（/api/chat、/api/generate、/api/embed）。</p>
-        <h4>调用示例</h4>
-        <pre>{`curl ${baseURL}/v1/chat/completions \\
-  -H "Authorization: Bearer odk_你的密钥" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"qwen3:1.7b","stream":true,"messages":[{"role":"user","content":"你好"}]}'`}</pre>
-        <pre>{`# Python (pip install openai)
-from openai import OpenAI
-client = OpenAI(base_url="${baseURL}/v1", api_key="odk_你的密钥")
-r = client.chat.completions.create(model="qwen3:1.7b", messages=[{"role":"user","content":"你好"}])
-print(r.choices[0].message.content)`}</pre>
-        {sys?.gpu?.mode === 'cpu' && ep.tunnel_url && <p className="muted small">提示：纯 CPU 推理较慢，经 Cloudflare 访问时请尽量使用 <code>"stream": true</code>，否则超过约 100 秒没有返回会被 Cloudflare 断开（524）。</p>}
-      </div>
+      <div className="card small">API 接入地址、调用示例和密钥都在 <a href="#/keys">API 密钥</a> 页。</div>
     </div>
   )
 }

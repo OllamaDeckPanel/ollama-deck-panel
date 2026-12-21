@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { get, post, put, del, fmtTime } from '../api'
 import { Badge, Empty, ErrorBox, Modal, useLoad, useToast } from '../ui'
+import Markdown from './Markdown'
 import type { Me } from '../App'
 
 // images: full-size base64 (no data: prefix) sent to the model; thumbs: small data URLs for display
@@ -109,6 +110,12 @@ export default function Playground({ me }: { me: Me }) {
   const [err, setErr] = useState('')
   const abortRef = useRef<AbortController | null>(null)
   const chatRef = useRef<HTMLDivElement>(null)
+  const taRef = useRef<HTMLTextAreaElement>(null)
+  const [showOpts, setShowOpts] = useState(false)
+  useEffect(() => { // grow the input with its text, up to ~8 lines
+    const t = taRef.current; if (!t) return
+    t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 200) + 'px'
+  }, [input])
 
   const all = models.data?.models || []
   const list = all.filter(canChat)
@@ -241,6 +248,7 @@ export default function Playground({ me }: { me: Me }) {
   const remember = async (text: string) => {
     try { await post('/chat/memories', { content: text.slice(0, 500) }); toast('已加入我的记忆') } catch (e: any) { toast(e.message, 'err') }
   }
+  const copyText = (t: string) => navigator.clipboard && window.isSecureContext ? navigator.clipboard.writeText(t) : Promise.resolve((() => { const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove() })())
   const opt = (x: any) => `${x.name}${x.tps ? ` · ${x.tps.toFixed(1)} tok/s` : ''}${x.strengths ? ' · ' + x.strengths : ''}`
 
   return (
@@ -266,70 +274,92 @@ export default function Playground({ me }: { me: Me }) {
           </div>
           <button className="ghost small block" style={{ marginTop: 8 }} onClick={() => setShowMem(true)}>我的画像与记忆</button>
         </div>
-        <div className="card">
-          <div className="row gap-s wrap">
-            <select value={m} onChange={e => setModel(e.target.value)} disabled={busy} style={{ maxWidth: 420 }}>
+        <div className="card chat-main">
+          <div className="chat-top">
+            <select className="model-pick" value={m} onChange={e => setModel(e.target.value)} disabled={busy}>
               {list.length === 0 && <option value="">没有可对话的模型</option>}
               {list.map((x: any) => <option key={x.name} value={x.name}>{opt(x)}</option>)}
             </select>
-            <select value={think} onChange={e => setThink(e.target.value)} title="对 qwen3、deepseek-r1 等推理模型有效">
-              <option value="default">思考：模型默认</option>
-              <option value="on">思考：开</option>
-              <option value="off">思考：关（更快）</option>
-            </select>
-            <input style={{ flex: 1, minWidth: 200 }} placeholder="系统提示词（可选）" value={system} onChange={e => setSystem(e.target.value)} />
-            <button className="ghost small" onClick={models.reload}>刷新模型</button>
+            {cur && <span className="row gap-s small">
+              {(cur.capabilities?.length ? cur.capabilities : ['completion']).filter((c: string) => c !== 'completion').map((c: string) => <span key={c} className={'badge ' + (c === 'vision' ? 'ok' : 'muted')}>{CAP[c] || c}</span>)}
+              {cur.tps > 0 && <span className="badge info">{cur.tps.toFixed(1)} tok/s</span>}
+            </span>}
+            <span style={{ flex: 1 }} />
+            <button className={'ghost small' + (showOpts ? ' active' : '')} onClick={() => setShowOpts(!showOpts)}>⚙ 设置</button>
           </div>
-          {cur && <div className="row gap-s wrap small" style={{ marginTop: 8 }}>
-            <span className="muted">能力：</span>
-            {(cur.capabilities?.length ? cur.capabilities : ['completion']).map((c: string) => <span key={c} className={'badge ' + (c === 'vision' ? 'ok' : 'muted')}>{CAP[c] || c}</span>)}
-            {cur.tps > 0 && <span className="badge info">实测 {cur.tps.toFixed(1)} tokens/秒</span>}
-            {cur.strengths && <span className="muted">擅长：{cur.strengths}</span>}
-            {!vision && <span className="muted">· 只能处理文字{visionModels.length ? `，发图片请换：${visionModels.join('、')}` : ''}</span>}
+          {showOpts && <div className="chat-opts">
+            <div className="row gap-s wrap">
+              <select value={think} onChange={e => setThink(e.target.value)} title="对 qwen3、deepseek-r1 等推理模型有效">
+                <option value="default">思考：模型默认</option>
+                <option value="on">思考：开</option>
+                <option value="off">思考：关（更快）</option>
+              </select>
+              <span className="small muted">视频抽帧</span>
+              <select value={frames} onChange={e => setFrames(+e.target.value)}>{[4, 6, 8, 12].map(n => <option key={n} value={n}>{n} 帧</option>)}</select>
+              <button className="ghost small" onClick={models.reload}>刷新模型</button>
+            </div>
+            <textarea rows={2} placeholder="系统提示词（可选），例如：你是一名资深 Go 工程师，回答简洁" value={system} onChange={e => setSystem(e.target.value)} />
+            <div className="small muted">
+              {cur?.strengths && <div>擅长：{cur.strengths}</div>}
+              {!vision && <div>当前模型只能处理文字{visionModels.length ? `，发图片请换：${visionModels.join('、')}` : ''}。</div>}
+              {embedModels.length > 0 && <div>{embedModels.map((x: any) => x.name).join('、')} 是向量模型，不能对话，可在右上角「向量测试」试用。</div>}
+              {me.system_prompt && <div>管理员为你的账号设置了预设提示词，会自动附加在系统提示词后面。</div>}
+              <div>请求会自动发到有这个模型、速度最快且空闲的设备；对话用量计入你的套餐。视频会在浏览器里均匀截取几帧发给视觉模型。</div>
+            </div>
           </div>}
-          {embedModels.length > 0 && <p className="muted small">{embedModels.map((x: any) => x.name).join('、')} 是向量模型，只能把文字转成向量（给知识库检索用），不能对话，所以不在上面的列表里。可以在右上角「向量测试」里试用。</p>}
-          {me.system_prompt && <p className="small"><span className="badge info">已附加预设提示词</span> <span className="muted">管理员为你的账号设置了预设提示词，会自动附加在系统提示词后面。</span></p>}
           <div className="chat" ref={chatRef}>
-            {msgs.length === 0 && <Empty>{list.length ? '输入一句话试试。你的画像和记忆会自动带给模型，只属于你的账号。' : <>还没有可对话的模型，先去 <a href="#/models">模型</a> 页拉取一个</>}</Empty>}
+            {msgs.length === 0 && <div className="chat-empty">
+              <div className="chat-hello">有什么可以帮你？</div>
+              {list.length ? <div className="chips">
+                {['用三句话解释什么是大语言模型', '帮我写一封请假邮件', '把下面这段话翻译成英文：', '写一个 Python 函数判断素数'].map(t => <button key={t} className="chip" onClick={() => setInput(t)}>{t}</button>)}
+              </div> : <p className="muted">还没有可对话的模型，先去 <a href="#/models">模型</a> 页拉取一个</p>}
+            </div>}
             {msgs.map((x, i) => (
-              <div key={i} className={'bubble-wrap ' + x.role}>
-                {x.thinking && <details className="thinking" open={busy && i === msgs.length - 1 && !x.content}><summary>思考过程</summary><div>{x.thinking}</div></details>}
-                {(x.content || x.role === 'user' || !x.thinking) && (
-                  <div className={'bubble ' + x.role}>{x.content || (busy && i === msgs.length - 1 ? <span className="muted">正在生成…</span> : '')}</div>
-                )}
-                {x.thumbs && x.thumbs.length > 0 && <div className="thumbs">{x.thumbs.map((t, k) => <img key={k} src={t} onClick={() => setPreview(t)} />)}</div>}
-                {x.note && <div className="muted small">{x.note}</div>}
-                {x.images === undefined && x.thumbs && x.thumbs.length > 0 && x.role === 'user' && !busy && <div className="muted small">（打开历史对话后原图不再保留，继续追问时模型看不到这张图，需要重新上传）</div>}
-                {x.stats && <div className="muted small">{x.stats}</div>}
-                {x.role === 'user' && !busy && <button className="ghost small" onClick={() => remember(x.content)}>记住这条</button>}
+              <div key={i} className={'msg ' + x.role}>
+                {x.role === 'assistant' && <div className="avatar">AI</div>}
+                <div className="msg-body">
+                  {x.thinking && <details className="thinking" open={busy && i === msgs.length - 1 && !x.content}><summary>思考过程</summary><div>{x.thinking}</div></details>}
+                  {x.thumbs && x.thumbs.length > 0 && <div className="thumbs">{x.thumbs.map((t, k) => <img key={k} src={t} onClick={() => setPreview(t)} />)}</div>}
+                  {(x.content || x.role === 'user' || !x.thinking) && (
+                    x.role === 'assistant'
+                      ? <div className="md">{x.content ? <Markdown text={x.content} /> : busy && i === msgs.length - 1 ? <span className="typing"><i /><i /><i /></span> : null}</div>
+                      : x.content ? <div className="bubble user">{x.content}</div> : null
+                  )}
+                  {x.note && <div className="muted small">{x.note}</div>}
+                  {x.images === undefined && x.thumbs && x.thumbs.length > 0 && x.role === 'user' && !busy && <div className="muted small">（历史对话里的原图不再保留，继续追问需要重新上传）</div>}
+                  {!(busy && i === msgs.length - 1) && <div className="msg-actions">
+                    {x.stats && <span>{x.stats}</span>}
+                    {x.content && <button className="ghost small" onClick={() => copyText(x.content).then(() => toast('已复制'))}>复制</button>}
+                    {x.role === 'user' && <button className="ghost small" onClick={() => remember(x.content)}>记住这条</button>}
+                  </div>}
+                </div>
               </div>
             ))}
           </div>
           <ErrorBox error={err} />
-          {(atts.length > 0 || reading) && <div className="attach-bar">
-            {atts.map((a, k) => (
-              <div key={k} className="attach">
-                <img src={a.thumbs[0]} />
-                <span className="small">{a.kind === 'video' ? `🎞 ${a.images.length} 帧` : '🖼'} {a.name}</span>
-                <button className="ghost small" onClick={() => setAtts(atts.filter((_, j) => j !== k))}>×</button>
-              </div>
-            ))}
-            {reading && <span className="muted small">正在读取…</span>}
-          </div>}
-          <div className="row gap-s composer" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); addFiles(e.dataTransfer.files) }}>
-            <input ref={fileRef} type="file" accept="image/*,video/*" multiple hidden onChange={e => addFiles(e.target.files)} />
-            <button className="ghost" title={vision ? '添加图片或视频（也可以直接粘贴或拖进来）' : '当前模型不支持看图'} disabled={busy || reading} onClick={() => fileRef.current?.click()}>＋ 图片/视频</button>
-            <textarea rows={2} style={{ flex: 1 }} value={input} onChange={e => setInput(e.target.value)}
+          <div className="composer-box" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); addFiles(e.dataTransfer.files) }}>
+            {(atts.length > 0 || reading) && <div className="attach-bar">
+              {atts.map((a, k) => (
+                <div key={k} className="attach">
+                  <img src={a.thumbs[0]} />
+                  <span className="small">{a.kind === 'video' ? `🎞 ${a.images.length} 帧` : '🖼'} {a.name}</span>
+                  <button className="ghost small" onClick={() => setAtts(atts.filter((_, j) => j !== k))}>×</button>
+                </div>
+              ))}
+              {reading && <span className="muted small">正在读取…</span>}
+            </div>}
+            <textarea ref={taRef} rows={1} value={input} onChange={e => setInput(e.target.value)}
               onPaste={e => { const fs = Array.from(e.clipboardData.files || []); if (fs.length) { e.preventDefault(); addFiles(fs) } }}
-              onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }} placeholder="Enter 发送，Shift+Enter 换行。可以粘贴或拖入图片、视频" />
-            {busy ? <button onClick={() => abortRef.current?.abort()}>停止</button> : <button className="primary" disabled={!m || reading || (!input.trim() && !atts.length)} onClick={send}>发送</button>}
+              onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }}
+              placeholder={m ? `给 ${m} 发消息（Enter 发送，Shift+Enter 换行）` : '先选择模型'} />
+            <div className="composer-row">
+              <input ref={fileRef} type="file" accept="image/*,video/*" multiple hidden onChange={e => addFiles(e.target.files)} />
+              <button className="icon-btn" title={vision ? '添加图片或视频（也可以直接粘贴或拖进来）' : '当前模型不支持看图'} disabled={busy || reading || !vision} onClick={() => fileRef.current?.click()}>📎</button>
+              <span style={{ flex: 1 }} />
+              {busy ? <button className="send-btn stop" title="停止" onClick={() => abortRef.current?.abort()}>■</button>
+                : <button className="send-btn" title="发送" disabled={!m || reading || (!input.trim() && !atts.length)} onClick={send}>↑</button>}
+            </div>
           </div>
-          <div className="row gap-s wrap small muted" style={{ marginTop: 6 }}>
-            <span>视频抽帧</span>
-            <select value={frames} onChange={e => setFrames(+e.target.value)}>{[4, 6, 8, 12].map(n => <option key={n} value={n}>{n} 帧</option>)}</select>
-            <span>· Ollama 不能直接读视频，面板会在浏览器里均匀截取几帧当作图片发给视觉模型。</span>
-          </div>
-          <p className="muted small">请求会自动发到有这个模型、速度最快且空闲的设备（按你在「模型排行」选择的设备组）。对话不计入 API 用量。Ollama 在 Linux 上只能输出文字，不能生成图片或视频。</p>
           {preview && <div className="lightbox" onClick={() => setPreview(null)}><img src={preview} /></div>}
         </div>
       </div>)}

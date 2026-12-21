@@ -195,6 +195,10 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 				fail(403, "permission_denied", "此 Key "+why)
 				return
 			}
+			if err := a.planAllows(k.UserID); err != nil && classifyPath(r.Method, r.URL.Path) == "inference" {
+				fail(planStatus(err), "insufficient_quota", err.Error())
+				return
+			}
 		}
 		// async jobs: submit / poll / cancel (only after the IP rules and the key were checked)
 		if !isAsync && (r.URL.Path == "/async" || strings.HasPrefix(r.URL.Path, "/async/")) {

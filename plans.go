@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package main
+
+// Products (套餐) and user plans: a product has a total token quota, a monthly token quota,
+// a validity in days and a price in USD. Giving a product to a user creates a plan with a
+// snapshot of those values. The gateway, web chat and Telegram refuse calls once the user's
+// plan has expired or a quota is used up. Admins are never limited; users without any plan
+// are unlimited unless "plans_enforce" is on.
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Product struct {
+	ID           int64   `json:"id"`
+	Name         string  `json:"name"`
+	Description  string  `json:"description"`
+	TokenQuota   int64   `json:"token_quota"`   // 0 = unlimited
+	MonthlyQuota int64   `json:"monthly_quota"` // 0 = unlimited
+	ValidDays    int     `json:"valid_days"`    // 0 = never expires
+	PriceUSD     float64 `json:"price_usd"`
+	Enabled      bool    `json:"enabled"`
+	Sort         int     `json:"sort"`
+	CreatedAt    int64   `json:"created_at"`
+}
+
+type UserPlan struct {
+	ID           int64   `json:"id"`
+	UserID       int64   `json:"user_id"`
+	Username     string  `json:"username,omitempty"`
+	ProductID    int64   `json:"product_id"`
+	ProductName  string  `json:"product_name"`
+	TokenQuota   int64   `json:"token_quota"`
+	MonthlyQuota int64   `json:"monthly_quota"`
+	PriceUSD     float64 `json:"price_usd"`
+	StartsAt     int64   `json:"starts_at"`
+	ExpiresAt    int64   `json:"expires_at"` // 0 = never
+	Status       string  `json:"status"`     // active | ended
+	Note         string  `json:"note"`
+	CreatedAt    int64   `json:"created_at"`
+	// filled when read
+	Used        int64 `json:"used"`
+	UsedMonth   int64 `json:"used_month"`
+	DaysLeft    int   `json:"days_left"`
+	Expired     bool  `json:"expired"`
+	Exhausted   bool  `json:"exhausted"`
+	MonthLimited bool  `json:"month_limited"`
+}
+
+const planCols = `p.id,p.user_id,COALESCE(u.username,''),p.product_id,p.product_name,p.token_quota,p.monthly_quota,p.price_usd,p.starts_at,p.expires_at,p.status,p.note,p.created_at`
+
+func scanPlan(row interface{ Scan(...any) error }) (*UserPlan, error) {
+	var p UserPlan
+	err := row.Scan(&p.ID, &p.UserID, &p.Username, &p.ProductID, &p.ProductName, &p.TokenQuota, &p.MonthlyQuota, &p.PriceUSD, &p.StartsAt, &p.ExpiresAt, &p.Status, &p.Note, &p.CreatedAt)
+	return &p, err
+}
+
+// tokensSince sums prompt+completion tokens of a user from the given local date (inclusive).
+func (a *App) tokensSince(uid int64, day string) int64 {
+	var n int64
+	a.db.QueryRow(`SELECT COALESCE(SUM(prompt_tokens+completion_tokens),0) FROM `+usageUnion+` WHERE uid=? AND date>=?`, uid, day).Scan(&n)
+	return n
+}
+
+func (a *App) fillPlan(p *UserPlan) {
+	now := time.Now()
+	p.Used = a.tokensSince(p.UserID, time.Unix(p.StartsAt, 0).Format("2006-01-02"))
+	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.Local)
+	if month.Unix() < p.StartsAt {
+		month = time.Unix(p.StartsAt, 0)
+	}
+	p.UsedMonth = a.tokensSince(p.UserID, month.Format("2006-01-02"))
+	if p.ExpiresAt > 0 {
+		p.Expired = now.Unix() >= p.ExpiresAt
+		p.DaysLeft = int((p.ExpiresAt - now.Unix() + 86399) / 86400)
+		if p.DaysLeft < 0 {
+			p.DaysLeft = 0
+		}
+	}
+	p.Exhausted = p.TokenQuota > 0 && p.Used >= p.TokenQuota
+	p.MonthLimited = p.MonthlyQuota > 0 && p.UsedMonth >= p.MonthlyQuota
+}
+
+// currentPlan is the user's newest active plan (expired ones included, so the reason can be shown).
+func (a *App) currentPlan(uid int64) *UserPlan {
+	p, err := scanPlan(a.db.QueryRow(`SELECT `+planCols+` FROM user_plans p LEFT JOIN users u ON u.id=p.user_id WHERE p.user_id=? AND p.status='active' ORDER BY p.id DESC LIMIT 1`, uid))
+	if err != nil {
+		return nil
+	}
+	a.fillPlan(p)
+	return p
+}
+
+var planCache = struct {
+	sync.Mutex
+	m map[int64]planVerdict
+}{m: map[int64]planVerdict{}}
+
+type planVerdict struct {
+	err error
+	at  time.Time
+}
+
+func invalidatePlanCache(uid int64) {
+	planCache.Lock()
+	delete(planCache.m, uid)
+	planCache.Unlock()
+}
+
+var (
+	errPlanNone      = errors.New("你的账号还没有开通套餐，请联系管理员")
+	errPlanExpired   = errors.New("套餐已到期，请联系管理员续费")
+	errPlanExhausted = errors.New("套餐的 Token 额度已用完，请联系管理员充值")
+	errPlanMonth     = errors.New("本月的 Token 额度已用完，下月 1 日恢复")
+)
+
+// planAllows reports why a user may not call models right now (nil = allowed). Cached 30 s.
+func (a *App) planAllows(uid int64) error {
+	if uid == 0 {
+		return nil
+	}
+	planCache.Lock()
+	v, ok := planCache.m[uid]
+	planCache.Unlock()
+	if ok && time.Since(v.at) < 30*time.Second {
+		return v.err
+	}
+	var err error
+	var role string
+	a.db.QueryRow(`SELECT role FROM users WHERE id=?`, uid).Scan(&role)
+	if role != "admin" {
+		p := a.currentPlan(uid)
+		switch {
+		case p == nil:
+			if a.getSetting("plans_enforce") == "1" {
+				err = errPlanNone
+			}
+		case p.Expired:
+			err = errPlanExpired
+		case p.Exhausted:
+			err = errPlanExhausted
+		case p.MonthLimited:
+			err = errPlanMonth
+		}
+	}
+	planCache.Lock()
+	planCache.m[uid] = planVerdict{err: err, at: time.Now()}
+	planCache.Unlock()
+	return err
+}
+
+func planStatus(err error) int {
+	if err == errPlanNone || err == errPlanExpired {
+		return 402
+	}
+	return 429
+}
+
+// ---------- HTTP: products (admin) ----------
+
+func (a *App) listProducts(all bool) []Product {
+	q := `SELECT id,name,description,token_quota,monthly_quota,valid_days,price_usd,enabled,sort,created_at FROM products`
+	if !all {
+		q += ` WHERE enabled=1`
+	}
+	rows, err := a.db.Query(q + ` ORDER BY sort, id`)
+	out := []Product{}
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p Product
+		rows.Scan(&p.ID, &p.Name, &p.Description, &p.TokenQuota, &p.MonthlyQuota, &p.ValidDays, &p.PriceUSD, &p.Enabled, &p.Sort, &p.CreatedAt)
+		out = append(out, p)
+	}
+	return out
+}
+
+func (a *App) hProducts(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	writeJSON(w, 200, map[string]any{"products": a.listProducts(u.isAdmin()), "enforce": a.getSetting("plans_enforce") == "1"})
+}
+
+func validProduct(p *Product) error {
+	p.Name = strings.TrimSpace(p.Name)
+	if p.Name == "" || len([]rune(p.Name)) > 60 {
+		return errors.New("名称不能为空，最多 60 字")
+	}
+	if p.TokenQuota < 0 || p.MonthlyQuota < 0 || p.ValidDays < 0 || p.PriceUSD < 0 || p.ValidDays > 3650 {
+		return errors.New("数值不能为负，有效期最多 3650 天")
+	}
+	if p.TokenQuota > 0 && p.MonthlyQuota > p.TokenQuota {
+		return errors.New("每月额度不能大于总额度")
+	}
+	return nil
+}
+
+func (a *App) hProductSave(w http.ResponseWriter, r *http.Request) {
+	var p Product
+	if err := readJSON(r, &p); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if err := validProduct(&p); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if id := r.PathValue("id"); id != "" {
+		p.ID, _ = strconv.ParseInt(id, 10, 64)
+		_, err := a.db.Exec(`UPDATE products SET name=?,description=?,token_quota=?,monthly_quota=?,valid_days=?,price_usd=?,enabled=?,sort=? WHERE id=?`,
+			p.Name, p.Description, p.TokenQuota, p.MonthlyQuota, p.ValidDays, p.PriceUSD, b2i(p.Enabled), p.Sort, p.ID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	} else {
+		id, err := a.db.Insert(`INSERT INTO products(name,description,token_quota,monthly_quota,valid_days,price_usd,enabled,sort,created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+			p.Name, p.Description, p.TokenQuota, p.MonthlyQuota, p.ValidDays, p.PriceUSD, b2i(p.Enabled), p.Sort, time.Now().Unix())
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		p.ID, p.CreatedAt = id, time.Now().Unix()
+	}
+	a.audit(currentUser(r), panelIP(r), "product_save", p.Name, p)
+	writeJSON(w, 200, p)
+}
+
+func (a *App) hProductDelete(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	a.db.Exec(`DELETE FROM products WHERE id=?`, id) // plans keep their snapshot
+	a.audit(currentUser(r), panelIP(r), "product_delete", strconv.FormatInt(id, 10), nil)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (a *App) hPlansEnforce(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Enforce bool `json:"enforce"`
+	}
+	readJSON(r, &in)
+	a.setSetting("plans_enforce", map[bool]string{true: "1", false: "0"}[in.Enforce])
+	planCache.Lock()
+	planCache.m = map[int64]planVerdict{}
+	planCache.Unlock()
+	a.audit(currentUser(r), panelIP(r), "plans_enforce", "", in)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// ---------- HTTP: user plans (admin) ----------
+
+func (a *App) hPlans(w http.ResponseWriter, r *http.Request) {
+	q := `SELECT ` + planCols + ` FROM user_plans p LEFT JOIN users u ON u.id=p.user_id`
+	args := []any{}
+	if uid := r.URL.Query().Get("user"); uid != "" {
+		q += ` WHERE p.user_id=?`
+		args = append(args, uid)
+	}
+	rows, err := a.db.Query(q+` ORDER BY p.id DESC LIMIT 500`, args...)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	out := []*UserPlan{}
+	for rows.Next() {
+		if p, err := scanPlan(rows); err == nil {
+			out = append(out, p)
+		}
+	}
+	rows.Close()
+	for _, p := range out {
+		if p.Status == "active" {
+			a.fillPlan(p)
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+// hPlanGrant gives a product to a user. mode=replace ends the current plan; mode=renew adds the
+// product's days and quota on top of the current plan (keeps the used tokens).
+func (a *App) hPlanGrant(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		UserID    int64  `json:"user_id"`
+		ProductID int64  `json:"product_id"`
+		Mode      string `json:"mode"`
+		Note      string `json:"note"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	var pr Product
+	if err := a.db.QueryRow(`SELECT id,name,token_quota,monthly_quota,valid_days,price_usd FROM products WHERE id=?`, in.ProductID).
+		Scan(&pr.ID, &pr.Name, &pr.TokenQuota, &pr.MonthlyQuota, &pr.ValidDays, &pr.PriceUSD); err != nil {
+		writeErr(w, 404, "商品不存在")
+		return
+	}
+	if a.userByID(in.UserID) == nil {
+		writeErr(w, 404, "用户不存在")
+		return
+	}
+	now := time.Now()
+	cur := a.currentPlan(in.UserID)
+	if in.Mode == "renew" && cur != nil {
+		exp := cur.ExpiresAt
+		if pr.ValidDays > 0 {
+			base := exp
+			if base < now.Unix() {
+				base = now.Unix()
+			}
+			exp = base + int64(pr.ValidDays)*86400
+		} else {
+			exp = 0
+		}
+		quota := cur.TokenQuota
+		if quota > 0 && pr.TokenQuota > 0 {
+			quota += pr.TokenQuota
+		} else {
+			quota = 0
+		}
+		note := strings.TrimSpace(cur.Note + " | 续费 " + pr.Name + " " + now.Format("2006-01-02"))
+		a.db.Exec(`UPDATE user_plans SET expires_at=?, token_quota=?, monthly_quota=?, price_usd=price_usd+?, note=? WHERE id=?`,
+			exp, quota, max(cur.MonthlyQuota, pr.MonthlyQuota), pr.PriceUSD, note, cur.ID)
+	} else {
+		a.db.Exec(`UPDATE user_plans SET status='ended' WHERE user_id=? AND status='active'`, in.UserID)
+		exp := int64(0)
+		if pr.ValidDays > 0 {
+			exp = now.Unix() + int64(pr.ValidDays)*86400
+		}
+		if _, err := a.db.Exec(`INSERT INTO user_plans(user_id,product_id,product_name,token_quota,monthly_quota,price_usd,starts_at,expires_at,status,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			in.UserID, pr.ID, pr.Name, pr.TokenQuota, pr.MonthlyQuota, pr.PriceUSD, now.Unix(), exp, "active", strings.TrimSpace(in.Note), now.Unix()); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	invalidatePlanCache(in.UserID)
+	a.audit(currentUser(r), panelIP(r), "plan_grant", strconv.FormatInt(in.UserID, 10), in)
+	writeJSON(w, 200, a.currentPlan(in.UserID))
+}
+
+// hPlanUpdate lets the admin adjust a plan by hand (expiry, quotas, note) or end it.
+func (a *App) hPlanUpdate(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	var in struct {
+		ExpiresAt    *int64  `json:"expires_at"`
+		TokenQuota   *int64  `json:"token_quota"`
+		MonthlyQuota *int64  `json:"monthly_quota"`
+		Note         *string `json:"note"`
+		End          bool    `json:"end"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	var uid int64
+	if a.db.QueryRow(`SELECT user_id FROM user_plans WHERE id=?`, id).Scan(&uid) != nil {
+		writeErr(w, 404, "套餐记录不存在")
+		return
+	}
+	if in.ExpiresAt != nil && *in.ExpiresAt >= 0 {
+		a.db.Exec(`UPDATE user_plans SET expires_at=? WHERE id=?`, *in.ExpiresAt, id)
+	}
+	if in.TokenQuota != nil && *in.TokenQuota >= 0 {
+		a.db.Exec(`UPDATE user_plans SET token_quota=? WHERE id=?`, *in.TokenQuota, id)
+	}
+	if in.MonthlyQuota != nil && *in.MonthlyQuota >= 0 {
+		a.db.Exec(`UPDATE user_plans SET monthly_quota=? WHERE id=?`, *in.MonthlyQuota, id)
+	}
+	if in.Note != nil {
+		a.db.Exec(`UPDATE user_plans SET note=? WHERE id=?`, strings.TrimSpace(*in.Note), id)
+	}
+	if in.End {
+		a.db.Exec(`UPDATE user_plans SET status='ended' WHERE id=?`, id)
+	}
+	invalidatePlanCache(uid)
+	a.audit(currentUser(r), panelIP(r), "plan_update", strconv.FormatInt(id, 10), in)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// ---------- HTTP: the user's own home ----------
+
+// hMyHome: usage and plan for the signed-in user (the user home page).
+func (a *App) hMyHome(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	now := time.Now()
+	today := now.Format("2006-01-02")
+	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.Local).Format("2006-01-02")
+	var reqToday, tokToday int64
+	a.db.QueryRow(`SELECT COALESCE(SUM(requests),0), COALESCE(SUM(prompt_tokens+completion_tokens),0) FROM `+usageUnion+` WHERE uid=? AND date=?`, u.ID, today).Scan(&reqToday, &tokToday)
+	type day struct {
+		Date   string `json:"date"`
+		Tokens int64  `json:"tokens"`
+	}
+	days := []day{}
+	rows, err := a.db.Query(`SELECT date, SUM(prompt_tokens+completion_tokens) FROM `+usageUnion+` WHERE uid=? AND date>=? GROUP BY date ORDER BY date`, u.ID, now.AddDate(0, 0, -29).Format("2006-01-02"))
+	if err == nil {
+		for rows.Next() {
+			var d day
+			rows.Scan(&d.Date, &d.Tokens)
+			days = append(days, d)
+		}
+		rows.Close()
+	}
+	out := map[string]any{
+		"today_requests": reqToday, "today_tokens": tokToday,
+		"month_tokens": a.tokensSince(u.ID, month), "days": days,
+		"plan": a.currentPlan(u.ID), "blocked": "", "is_admin": u.isAdmin(),
+	}
+	if err := a.planAllows(u.ID); err != nil {
+		out["blocked"] = err.Error()
+	}
+	writeJSON(w, 200, out)
+}
+
+func fmtTokens(n int64) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.2fM", float64(n)/1e6)
+	case n >= 1000:
+		return fmt.Sprintf("%.1fK", float64(n)/1e3)
+	}
+	return strconv.FormatInt(n, 10)
+}

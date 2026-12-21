@@ -119,6 +119,15 @@ func (a *App) panelHandler() http.Handler {
 	mux.HandleFunc("POST /panel/api/auth/logout", a.csrf(a.hLogout))
 	// any logged-in user
 	api("GET /panel/api/auth/me", "user", a.hMe)
+	api("GET /panel/api/home", "user", a.hMyHome)
+	api("GET /panel/api/products", "user", a.hProducts)
+	api("POST /panel/api/products", "admin", a.hProductSave)
+	api("PUT /panel/api/products/{id}", "admin", a.hProductSave)
+	api("DELETE /panel/api/products/{id}", "admin", a.hProductDelete)
+	api("POST /panel/api/products/enforce", "admin", a.hPlansEnforce)
+	api("GET /panel/api/plans", "admin", a.hPlans)
+	api("POST /panel/api/plans", "admin", a.hPlanGrant)
+	api("PUT /panel/api/plans/{id}", "admin", a.hPlanUpdate)
 	api("GET /panel/api/version", "user", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"version": Version}) })
 	api("PUT /panel/api/brand", "admin", a.hBrandSave)
 	api("POST /panel/api/auth/password", "user", a.hChangePassword)
@@ -1218,6 +1227,10 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		Device   int64            `json:"device"`
 	}
 	start := time.Now()
+	if err := a.planAllows(currentUser(r).ID); err != nil {
+		writeErr(w, planStatus(err), err.Error())
+		return
+	}
 	// images (and video frames) arrive base64-encoded, so allow a large body here
 	if err := readJSONLimit(r, &in, 64<<20); err != nil {
 		writeErr(w, 400, "请求格式错误或图片太大（单次最多约 48 MB）")
