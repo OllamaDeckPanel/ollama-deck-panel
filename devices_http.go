@@ -67,7 +67,7 @@ func (a *App) hModelsAll(w http.ResponseWriter, r *http.Request) {
 	}
 	models := []map[string]any{}
 	for _, e := range entries {
-		if u != nil && !modelAllowed(u.AllowedModels, e.Name) {
+		if u != nil && (!modelAllowed(u.AllowedModels, e.Name) || !a.commercialAllowed(u.ID, e.Name)) {
 			continue
 		}
 		m := map[string]any{}

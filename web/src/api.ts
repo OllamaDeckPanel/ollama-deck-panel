@@ -1,3 +1,4 @@
+import { getLang } from './i18n'
 export class ApiError extends Error {
   status: number
   data: any
@@ -50,9 +51,9 @@ export function fmtBytes(n: number) {
 export function fmtTime(ts?: number | null) {
   if (!ts) return '-'
   const d = new Date(ts * 1000)
-  return d.toLocaleString('zh-CN', { hour12: false })
+  return d.toLocaleString(getLang(), { hour12: false })
 }
 
 export function fmtNum(n: number) {
-  return (n || 0).toLocaleString('zh-CN')
+  return (n || 0).toLocaleString(getLang())
 }
