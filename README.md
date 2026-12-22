@@ -125,6 +125,8 @@ curl -fsSL https://raw.githubusercontent.com/OllamaDeckPanel/ollama-deck-panel/m
 
 升级：重新执行同一条命令即可，数据和配置都会保留。指定版本：加 `--version v0.1.0`。
 
+版本线：发布分为两条线。`main` 是自用版（标签 `vX.Y.Z`，默认）；`commercial` 是商用版（标签 `vX.Y.Z-commercial`，以 pre-release 发布）。安装时会把版本线记在 `/etc/ollamadeck/ollamadeck.env` 的 `OLLAMADECK_CHANNEL`，以后重新执行同一条命令只会更新到同一条线的最新版，不会互相覆盖。首次安装商用版、或要换线时，加 `--channel commercial`（或 `--channel main`）。没有这条记录的旧机器，按当前程序的版本号判断：带 `-commercial` 的算商用版，其余算自用版。
+
 卸载：
 
 ```bash
@@ -147,7 +149,8 @@ tar xzf ollamadeck-*-linux.tar.gz && cd ollamadeck-*/ && sudo ./install.sh
 | `--skip-ollama` | 不安装 Ollama（稍后在面板里点按钮装） |
 | `--skip-cloudflared` | 不安装 cloudflared |
 | `--proxy http://IP:端口` | 下载时走代理 |
-| `--version v0.1.0` | 安装指定版本（默认最新） |
+| `--channel main` / `--channel commercial` | 选择版本线（默认沿用这台机器原来的线，新装为 main） |
+| `--version v0.1.0` | 安装指定版本（默认该版本线的最新版；`v0.9.0-commercial` 这种会自动归到商用版本线） |
 | `--no-quick-tunnel` | 安装后不自动开 Cloudflare 临时地址 |
 | `--container` | 强制使用容器模式（没有 systemd 时会自动启用） |
 | `--uninstall [--purge]` | 卸载（`--purge` 同时删除数据；Ollama 和模型不动） |
