@@ -441,7 +441,7 @@ func (a *App) tgHandle(u tgUpdate) {
 	case "/models":
 		var b strings.Builder
 		for _, e := range a.allModels(a.userGroups(user)) {
-			if !modelAllowed(user.AllowedModels, e.Name) || !entryCanChat(e) {
+			if !modelAllowed(user.AllowedModels, e.Name) || !a.commercialAllowed(user.ID, e.Name) || !entryCanChat(e) {
 				continue
 			}
 			fmt.Fprintf(&b, "• %s", e.Name)
@@ -461,7 +461,7 @@ func (a *App) tgHandle(u tgUpdate) {
 	case "/model":
 		if arg == "" || strings.EqualFold(arg, "auto") {
 			arg = ""
-		} else if !modelAllowed(user.AllowedModels, arg) {
+		} else if !modelAllowed(user.AllowedModels, arg) || !a.commercialAllowed(user.ID, arg) {
 			reply("你没有使用这个模型的权限。")
 			return
 		}

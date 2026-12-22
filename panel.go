@@ -265,6 +265,7 @@ func (a *App) panelHandler() http.Handler {
 	api("POST /panel/api/tunnel/repair", "admin", a.hTunnelRepair)
 	api("DELETE /panel/api/tunnel/aliases", "admin", a.hTunnelAliasClear)
 	api("DELETE /panel/api/tunnel", "admin", a.hTunnelRemove)
+	a.portalRoutes(mux, api)
 
 	mux.HandleFunc("/panel/api/", func(w http.ResponseWriter, r *http.Request) { writeErr(w, 404, "接口不存在") })
 
@@ -479,7 +480,9 @@ func (a *App) hLogin(w http.ResponseWriter, r *http.Request) {
 	var id int64
 	var hash string
 	var disabled bool
-	err := a.db.QueryRow(`SELECT id,password_hash,disabled FROM users WHERE username=?`, strings.TrimSpace(in.Username)).Scan(&id, &hash, &disabled)
+	// customers sign in with their email; it is also their username unless they came from OAuth
+	err := a.db.QueryRow(`SELECT id,password_hash,disabled FROM users WHERE username=? OR (email<>'' AND email=?) ORDER BY CASE WHEN username=? THEN 0 ELSE 1 END LIMIT 1`,
+		strings.TrimSpace(in.Username), normEmail(in.Username), strings.TrimSpace(in.Username)).Scan(&id, &hash, &disabled)
 	if err != nil || disabled || !checkPassword(hash, in.Password) {
 		a.recordLoginFail(ip)
 		a.audit(nil, ip, "login_failed", in.Username, nil)
@@ -824,12 +827,12 @@ func (a *App) hModels(w http.ResponseWriter, r *http.Request) {
 	if ps.Models == nil {
 		ps.Models = []map[string]any{}
 	}
-	if u := currentUser(r); u != nil && len(u.AllowedModels) > 0 {
+	if u := currentUser(r); u != nil && !u.isAdmin() {
 		filter := func(in []map[string]any) []map[string]any {
 			out := []map[string]any{}
 			for _, m := range in {
 				n, _ := m["name"].(string)
-				if modelAllowed(u.AllowedModels, n) {
+				if modelAllowed(u.AllowedModels, n) && a.commercialAllowed(u.ID, n) {
 					out = append(out, m)
 				}
 			}
@@ -1264,7 +1267,7 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		msgs = append(msgs, out)
 	}
 	u := currentUser(r)
-	if u != nil && !modelAllowed(u.AllowedModels, in.Model) {
+	if u != nil && (!modelAllowed(u.AllowedModels, in.Model) || !a.commercialAllowed(u.ID, in.Model)) {
 		writeErr(w, 403, "你的账号没有使用模型 "+in.Model+" 的权限")
 		return
 	}

@@ -259,6 +259,10 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 					fail(403, "permission_denied", "此 Key 所属用户不允许使用模型 "+model)
 					return
 				}
+				if key != nil && model != "" && !a.commercialAllowed(key.UserID, model) {
+					fail(403, "permission_denied", "model not available: "+model)
+					return
+				}
 				changed := forceRewrite
 				if key != nil {
 					if p := key.presetPrompt(); p != "" && applyPresetPrompt(r.URL.Path, m, p) {
@@ -284,7 +288,7 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 			r.Header.Set("Content-Length", strconv.Itoa(len(body)))
 		} else if strings.HasPrefix(r.URL.Path, "/v1/models/") && key != nil {
 			m := strings.TrimPrefix(r.URL.Path, "/v1/models/")
-			if !modelAllowed(key.AllowedModels, m) || !modelAllowed(key.UserAllowedModels, m) {
+			if !modelAllowed(key.AllowedModels, m) || !modelAllowed(key.UserAllowedModels, m) || !a.commercialAllowed(key.UserID, m) {
 				fail(404, "not_found", "模型不存在: "+m)
 				return
 			}
@@ -400,7 +404,7 @@ func (a *App) gatewayModelList(w http.ResponseWriter, path string, key *APIKey, 
 	entries := a.allModels(groups)
 	var keep []*ModelEntry
 	for _, e := range entries {
-		if key != nil && (!modelAllowed(key.AllowedModels, e.Name) || !modelAllowed(key.UserAllowedModels, e.Name)) {
+		if key != nil && (!modelAllowed(key.AllowedModels, e.Name) || !modelAllowed(key.UserAllowedModels, e.Name) || !a.commercialAllowed(key.UserID, e.Name)) {
 			continue
 		}
 		keep = append(keep, e)
@@ -430,7 +434,7 @@ func (a *App) pickAutoModel(key *APIKey, needChat bool) string {
 	}
 	entries := a.allModels(groups)
 	ok := func(e *ModelEntry) bool {
-		if key != nil && (!modelAllowed(key.AllowedModels, e.Name) || !modelAllowed(key.UserAllowedModels, e.Name)) {
+		if key != nil && (!modelAllowed(key.AllowedModels, e.Name) || !modelAllowed(key.UserAllowedModels, e.Name) || !a.commercialAllowed(key.UserID, e.Name)) {
 			return false
 		}
 		if needChat {

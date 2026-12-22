@@ -239,7 +239,7 @@ func (a *App) hEmbedTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "参数错误")
 		return
 	}
-	if !modelAllowed(u.AllowedModels, in.Model) {
+	if !modelAllowed(u.AllowedModels, in.Model) || !a.commercialAllowed(u.ID, in.Model) {
 		writeErr(w, 403, "你没有权限使用这个模型")
 		return
 	}
