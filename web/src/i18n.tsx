@@ -6,6 +6,11 @@ import ja from './locales/ja'
 import zhCN from './locales/zh-CN'
 import zhTW from './locales/zh-TW'
 import ko from './locales/ko'
+import pageKeys from './locales/pages/keys'
+import pageUsage from './locales/pages/usage'
+import pageModels from './locales/pages/models'
+import pageRank from './locales/pages/rank'
+import pageTelegram from './locales/pages/telegram'
 
 export type Lang = 'ja' | 'en' | 'zh-CN' | 'zh-TW' | 'ko'
 export const LANGS: { id: Lang; label: string }[] = [
@@ -16,6 +21,11 @@ export const LANGS: { id: Lang; label: string }[] = [
   { id: 'ko', label: '한국어' },
 ]
 const DICTS: Record<Lang, Record<string, string>> = { en, ja, 'zh-CN': zhCN, 'zh-TW': zhTW, ko }
+// per-page tables keep all five languages side by side: [en, ja, zh-CN, zh-TW, ko]
+export type PageTable = Record<string, [string, string, string, string, string]>
+const ORDER: Lang[] = ['en', 'ja', 'zh-CN', 'zh-TW', 'ko']
+for (const tbl of [pageKeys, pageUsage, pageModels, pageRank, pageTelegram] as PageTable[])
+  for (const k in tbl) ORDER.forEach((l, i) => { DICTS[l][k] = tbl[k][i] })
 
 export function matchLang(tag: string | null | undefined): Lang | null {
   if (!tag) return null

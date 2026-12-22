@@ -349,3 +349,40 @@ func TestPostpaidAndCommercialModels(t *testing.T) {
 		t.Fatal("admins are not limited")
 	}
 }
+
+// Each outside service turns on by itself, only once it is enabled and complete; a half-configured one stays hidden.
+func TestIntegrationsOnDemand(t *testing.T) {
+	app := newTestApp(t)
+	c := newClient(t, app)
+	sec, _ := app.encrypt("s")
+	pub := func() map[string]any { _, m, _ := c.do("GET", "/panel/api/portal", nil); return m }
+	app.setSettingJSON("portal", PortalConfig{SignupEnabled: true, EmailSignup: true, TermsVersion: "1",
+		Google: OAuthProviderConfig{Enabled: true, ClientID: "g", SecretEnc: sec},
+		LINE:   OAuthProviderConfig{Enabled: true, ClientID: "l"},                  // no secret yet
+		GitHub: OAuthProviderConfig{Enabled: false, ClientID: "h", SecretEnc: sec}, // complete but off
+		Stripe: StripeConfig{Enabled: true, SecretEnc: sec}})                       // no webhook secret
+	m := pub()
+	if ps := fmt.Sprint(m["providers"]); ps != "[google]" {
+		t.Fatal("only the complete, enabled provider should show:", ps)
+	}
+	if m["mail"] != false || m["email_signup"] != false {
+		t.Fatal("no SMTP: forgot-password and email sign-up must be off", m)
+	}
+	if app.portal().stripeReady() {
+		t.Fatal("Stripe without a webhook secret must stay off")
+	}
+	if st, m, _ := c.do("POST", "/panel/api/auth/forgot", map[string]any{"email": "a@example.com"}); st == 200 {
+		t.Fatal("forgot must refuse without SMTP", m)
+	}
+	cfg := app.portal()
+	cfg.SMTP = SMTPConfig{Host: "127.0.0.1", Port: 1, From: "noreply@example.com"}
+	cfg.Stripe.WebhookSecretEnc = sec
+	app.setSettingJSON("portal", cfg)
+	m = pub()
+	if m["mail"] != true || m["email_signup"] != true || !app.portal().stripeReady() {
+		t.Fatal("complete SMTP / Stripe should switch on", m)
+	}
+	if ps := fmt.Sprint(m["providers"]); ps != "[google]" {
+		t.Fatal(ps)
+	}
+}

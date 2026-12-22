@@ -54,9 +54,15 @@ function PortalSettings({ part }: { part: string }) {
       <input type="password" value={c[key] || ''} onChange={e => set(key, e.target.value)} placeholder={has ? '••••••••' : ''} autoComplete="off" />
     </Field>
   )
+  // status of what is saved on the server (not the unsaved form): each integration only switches on once it is complete
+  const live = (missing: (string | false)[], on: boolean) => {
+    const m = missing.filter(Boolean)
+    return on && !m.length ? <Badge kind="ok">已生效</Badge> : <Badge kind="muted">{!on ? '未启用' : '未生效：缺少' + m.join('、')}</Badge>
+  }
+  const provLive = (id: string) => live([!data[id]?.client_id && 'Client ID', !data[id + '_secret'] && 'Secret'], !!data[id]?.enabled)
   const prov = (id: string, name: string, help: React.ReactNode) => (
     <div className="sub-card" key={id}>
-      <div className="row between"><b>{name}</b><label className="small"><input type="checkbox" checked={!!c[id]?.enabled} onChange={e => set(id + '.enabled', e.target.checked)} /> 启用</label></div>
+      <div className="row between"><span><b>{name}</b> {provLive(id)}</span><label className="small"><input type="checkbox" checked={!!c[id]?.enabled} onChange={e => set(id + '.enabled', e.target.checked)} /> 启用</label></div>
       <div className="small muted">{help}</div>
       <div className="small">回调地址：<code>{c.callback_base}{id}/callback</code> <Copy text={c.callback_base + id + '/callback'} /></div>
       <Field label="Client ID / Channel ID"><input value={c[id]?.client_id || ''} onChange={e => set(id + '.client_id', e.target.value)} /></Field>
@@ -84,7 +90,7 @@ function PortalSettings({ part }: { part: string }) {
       </div>}
       {part === 'login' && <div className="card">
         <h3>第三方登录</h3>
-        <p className="muted small">只申请最基本的权限（用户 ID、邮箱、名字）。第一次登录会自动注册；同一邮箱已有账号时，只有双方邮箱都已验证才会自动合并，否则要求用户先用密码登录再绑定。</p>
+        <p className="muted small">每个登录方式单独开关：勾选“启用”并保存 Client ID 和 Secret 后，登录页才会出现对应按钮，没配好的不会显示，也不影响其他方式。只申请最基本的权限（用户 ID、邮箱、名字）。第一次登录会自动注册；同一邮箱已有账号时，只有双方邮箱都已验证才会自动合并，否则要求用户先用密码登录再绑定。</p>
         <div className="grid3" style={{ gap: 16 }}>
           {prov('google', 'Google', <>在 Google Cloud Console 创建 OAuth 客户端（Web 应用），作用域 openid email profile；上线前完成品牌验证。</>)}
           {prov('github', 'GitHub', <>在 GitHub Settings → Developer settings → OAuth Apps 新建应用。</>)}
@@ -93,8 +99,8 @@ function PortalSettings({ part }: { part: string }) {
       </div>}
       {part === 'pay' && <>
         <div className="card">
-          <h3>Stripe 在线支付</h3>
-          <p className="muted small">只有有效期 1–180 天、价格大于 0 的上架商品可以在线购买（预付额度不超过 6 个月）。卡号等支付信息只在 Stripe 处理，不经过本服务器。</p>
+          <h3>Stripe 在线支付 {live([!data.stripe_secret && 'Secret key', !data.stripe_webhook && 'Webhook secret'], !!data.stripe?.enabled)}</h3>
+          <p className="muted small">Secret key 和 Webhook secret 都保存后才会对客户显示“在线购买”，避免付了款却收不到到账通知。只有有效期 1–180 天、价格大于 0 的上架商品可以在线购买（预付额度不超过 6 个月）。卡号等支付信息只在 Stripe 处理，不经过本服务器。</p>
           <label className="check-line"><input type="checkbox" checked={!!c.stripe?.enabled} onChange={e => set('stripe.enabled', e.target.checked)} /><span>启用在线支付</span></label>
           <div className="grid2">
             {secret(c.stripe_secret, 'stripe_secret_new', 'Secret key（sk_live_… 或 sk_test_…，建议用受限密钥）')}
@@ -103,8 +109,8 @@ function PortalSettings({ part }: { part: string }) {
           <div className="small">Webhook 地址：<code>{c.webhook_url}</code> <Copy text={c.webhook_url} /> · 事件选 <code>checkout.session.completed</code>、<code>checkout.session.async_payment_succeeded</code>、<code>checkout.session.async_payment_failed</code>、<code>checkout.session.expired</code></div>
         </div>
         <div className="card">
-          <h3>邮件（SMTP）</h3>
-          <p className="muted small">用于注册验证和找回密码。端口 465 走 TLS，其他端口自动 STARTTLS。</p>
+          <h3>邮件（SMTP） {live([!data.smtp?.host && '服务器', !data.smtp?.from && '发件人'], true)}</h3>
+          <p className="muted small">用于注册验证和找回密码。没配置时，登录页不显示“忘记密码”，邮箱注册也会自动关闭（只保留第三方登录）。端口 465 走 TLS，其他端口自动 STARTTLS。</p>
           <div className="grid2">
             <Field label="服务器"><input value={c.smtp?.host || ''} onChange={e => set('smtp.host', e.target.value)} placeholder="smtp.example.com" /></Field>
             <Field label="端口"><input type="number" value={c.smtp?.port || 587} onChange={e => set('smtp.port', +e.target.value)} /></Field>

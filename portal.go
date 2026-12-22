@@ -88,6 +88,11 @@ func (c PortalConfig) provider(name string) *OAuthProviderConfig {
 
 func (c PortalConfig) mailReady() bool { return c.SMTP.Host != "" && c.SMTP.From != "" }
 
+// stripeReady needs the webhook secret too: without it a paid order could never be credited.
+func (c PortalConfig) stripeReady() bool {
+	return c.Stripe.Enabled && c.Stripe.SecretEnc != "" && c.Stripe.WebhookSecretEnc != ""
+}
+
 // baseURL is where links in mails and OAuth redirects point to.
 func (a *App) baseURL(r *http.Request) string {
 	if u := strings.TrimRight(strings.TrimSpace(a.portal().PublicURL), "/"); u != "" {
@@ -218,6 +223,7 @@ func (a *App) hPortalPublic(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"signup":       c.SignupEnabled,
 		"email_signup": c.SignupEnabled && c.EmailSignup && c.mailReady(),
+		"mail":         c.mailReady(),
 		"providers":    providers,
 		"legal":        legal,
 		"country":      requestCountry(r),

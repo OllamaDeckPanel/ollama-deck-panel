@@ -57,7 +57,7 @@ func (a *App) hCreateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(in.IPWhitelist) == 0 && a.getSetting("allow_key_without_ip") != "1" {
-		writeErr(w, 400, "请至少填写一个允许调用的 IP（可以填多个，每行一个 IP 或网段）。网关只接受白名单内的请求")
+		writeCode(w, 400, "need_ip", "请至少填写一个允许调用的 IP（可以填多个，每行一个 IP 或网段）。网关只接受白名单内的请求")
 		return
 	}
 	// creating a key always needs a fresh Google Authenticator code
@@ -66,7 +66,7 @@ func (a *App) hCreateKey(w http.ResponseWriter, r *http.Request) {
 		if err == errTOTPNeedSetup {
 			code = 428
 		}
-		writeJSON(w, code, map[string]any{"error": err.Error(), "need_totp": true, "totp_enabled": err != errTOTPNeedSetup})
+		writeJSON(w, code, map[string]any{"error": err.Error(), "code": totpErrCode(err), "need_totp": true, "totp_enabled": err != errTOTPNeedSetup})
 		return
 	}
 	owner := u.ID
@@ -160,7 +160,7 @@ func (a *App) hRevealKey(w http.ResponseWriter, r *http.Request) {
 	}
 	readJSON(r, &in)
 	if err := a.verifyTOTP(r, u, in.Code); err != nil {
-		writeErr(w, 400, err.Error())
+		writeCode(w, 400, totpErrCode(err), err.Error())
 		return
 	}
 	var enc string

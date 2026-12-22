@@ -5,7 +5,7 @@ import { t, useLang, LangPicker, CountrySelect, guessCountry, errText, getLang }
 import type { Brand } from '../App'
 import { Logo } from '../App'
 
-export type Portal = { signup: boolean; email_signup: boolean; providers: string[]; legal: Record<string, boolean>; country: string; blocked: string[]; terms: string }
+export type Portal = { signup: boolean; email_signup: boolean; mail?: boolean; providers: string[]; legal: Record<string, boolean>; country: string; blocked: string[]; terms: string }
 const noPortal: Portal = { signup: false, email_signup: false, providers: [], legal: {}, country: '', blocked: [], terms: '1' }
 
 export function usePortal() {
@@ -146,7 +146,7 @@ export function AuthScreen({ brand, onDone, initial }: { brand: Brand; onDone: (
         <Field label={t('common.password')}><input type="password" value={p} onChange={e => setP(e.target.value)} required autoComplete="current-password" /></Field>
         <ErrorBox error={err} />
         <button className="primary block" type="submit" disabled={busy}>{busy ? t('auth.logging_in') : t('auth.login')}</button>
-        <p className="center small"><a href="#" onClick={e => { e.preventDefault(); switchTo('forgot') }}>{t('auth.forgot')}</a></p>
+        {portal.mail && <p className="center small"><a href="#" onClick={e => { e.preventDefault(); switchTo('forgot') }}>{t('auth.forgot')}</a></p>}
       </form>
       {portal.providers.length > 0 && <><Divider /><OAuthButtons providers={portal.providers} /></>}
       {portal.signup && <p className="center small">{t('auth.no_account')} <a href="#" onClick={e => { e.preventDefault(); switchTo('signup') }}>{t('auth.create_account')}</a></p>}

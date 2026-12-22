@@ -46,7 +46,7 @@ func (a *App) hShop(w http.ResponseWriter, r *http.Request) {
 			list = append(list, p)
 		}
 	}
-	writeJSON(w, 200, map[string]any{"products": list, "stripe": c.Stripe.Enabled && c.Stripe.SecretEnc != "", "max_days": maxPrepaidDays, "postpaid_price": c.PostpaidPrice})
+	writeJSON(w, 200, map[string]any{"products": list, "stripe": c.stripeReady(), "max_days": maxPrepaidDays, "postpaid_price": c.PostpaidPrice})
 }
 
 func (a *App) hCheckout(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +56,7 @@ func (a *App) hCheckout(w http.ResponseWriter, r *http.Request) {
 		ProductID int64 `json:"product_id"`
 	}
 	readJSON(r, &in)
-	if !c.Stripe.Enabled || c.Stripe.SecretEnc == "" {
+	if !c.stripeReady() {
 		writeCode(w, 503, "pay_off", "在线支付暂未开通")
 		return
 	}
