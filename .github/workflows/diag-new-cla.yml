@@ -1,0 +1,19 @@
+# TEMPORARY: the new cla job with pull_request instead of pull_request_target, read-only. Removed before merge.
+name: diag-new-cla
+on: pull_request
+permissions:
+  contents: write
+  issues: write
+  pull-requests: read
+  statuses: write
+jobs:
+  cla:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@373c709c69115d41ff229c7e5df9f8788daa9553 # v9
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pr = (await github.rest.pulls.get({ owner, repo, pull_number: context.payload.pull_request.number })).data;
+            const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: pr.number, per_page: 100 });
+            core.info(`ok: ${commits.length} commits, authors ${[...new Set(commits.map(c => c.author && c.author.login))].join(',')}`);
