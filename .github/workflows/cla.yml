@@ -17,8 +17,8 @@ on:
 permissions:
   actions: write       # re-run the PR's cla job after a signature
   contents: write      # store signatures on the cla-signatures branch
-  issues: write        # PR comments
-  pull-requests: read
+  issues: write
+  pull-requests: write # PR comments
 
 concurrency:
   group: cla-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event_name }}
@@ -32,7 +32,8 @@ jobs:
         with:
           script: |
             const PHRASE = 'I have read the CLA Document and I hereby sign the CLA';
-            const ALLOW = ['OllamaDeckPanel'];
+            // 'claude' is the account that commits made by Claude Code sessions for the maintainer map to.
+            const ALLOW = ['OllamaDeckPanel', 'claude'];
             const BRANCH = 'cla-signatures';
             const FILE = 'signatures/cla.json';
             const MARK = '<!-- ollamadeck-cla -->';
@@ -112,6 +113,6 @@ jobs:
             const miss = missing();
             const ok = miss.length === 0 && noLogin.size === 0;
             try { await upsertComment(miss); }
-            catch (e) { if (e.status !== 403) throw e; core.info('Read-only token (PR from a fork): not commenting.'); }
+            catch (e) { if (e.status !== 403) throw e; core.info('Token cannot comment here (for example a PR from a fork); the check result still applies.'); }
             await core.summary.addRaw(commentBody(miss).replace(MARK, '')).write();
             if (!ok) core.setFailed(`CLA not signed by: ${[...miss, ...noLogin].join(', ')}. See ${docUrl}`);
