@@ -7,7 +7,9 @@ name: cla
 #     commit author has not signed. It never checks out or runs PR code.
 #     (On PRs from forks the token is read-only, so it only reports.)
 #   - issue_comment: runs from the default branch with a write token. It
-#     records a signature, then re-runs the PR's cla job so the check updates.
+#     records a signature, then posts a fresh "cla" check run on the PR head,
+#     which replaces the earlier result. (Re-running the PR's job with the
+#     GITHUB_TOKEN does not start a new run, so that is not used.)
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -15,7 +17,7 @@ on:
     types: [created]
 
 permissions:
-  actions: write       # re-run the PR's cla job after a signature
+  checks: write        # post the updated "cla" check run after a signature
   contents: write      # store signatures on the cla-signatures branch
   issues: write
   pull-requests: write # PR comments
@@ -100,12 +102,19 @@ jobs:
                 signed.add(cm.user.id);
               }
               await upsertComment(missing());
-              // Re-run the latest cla run for the PR head so the check on the PR updates.
-              const runs = (await github.rest.actions.listWorkflowRuns({
-                owner, repo, workflow_id: 'cla.yml', event: 'pull_request', head_sha: pr.head.sha, per_page: 1 })).data.workflow_runs;
-              if (runs.length && runs[0].status === 'completed') {
-                await github.rest.actions.reRunWorkflow({ owner, repo, run_id: runs[0].id });
-              }
+
+              // Post a fresh "cla" check run on the PR head; the newest run of a name wins.
+              const miss = missing();
+              const ok = miss.length === 0 && noLogin.size === 0;
+              await github.rest.checks.create({
+                owner, repo, name: 'cla', head_sha: pr.head.sha, status: 'completed',
+                conclusion: ok ? 'success' : 'failure',
+                details_url: docUrl,
+                output: {
+                  title: ok ? 'All commit authors have signed the CLA' : 'CLA not signed yet',
+                  summary: ok ? `Updated after a comment by @${cm.user.login}.` : `Not signed yet: ${[...miss, ...noLogin].join(', ')}`,
+                },
+              });
               return;
             }
 
