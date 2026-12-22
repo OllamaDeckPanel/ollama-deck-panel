@@ -1,0 +1,9 @@
+# TEMPORARY: checks whether this repository allows third-party actions. Removed before merge.
+name: diag-third-party
+on: pull_request
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: crazy-max/ghaction-dump-context@v2
