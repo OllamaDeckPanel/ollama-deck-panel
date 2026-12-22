@@ -1,24 +1,31 @@
 name: cla
-# CLA check without third-party actions (only GitHub's own actions/github-script).
-# Runs from the base branch (pull_request_target) and never checks out PR code.
+# CLA check, using only GitHub's own actions/github-script.
+#
+# GitHub blocks pull_request_target in public repositories by default since
+# 2026-12-02, so this workflow does not use it:
+#   - pull_request: the "cla" job reads the signatures and fails while any
+#     commit author has not signed. It never checks out or runs PR code.
+#     (On PRs from forks the token is read-only, so it only reports.)
+#   - issue_comment: runs from the default branch with a write token. It
+#     records a signature, then re-runs the PR's cla job so the check updates.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
   issue_comment:
     types: [created]
 
 permissions:
+  actions: write       # re-run the PR's cla job after a signature
   contents: write      # store signatures on the cla-signatures branch
   issues: write        # PR comments
   pull-requests: read
-  statuses: write      # "CLA" commit status on the PR head
 
 concurrency:
-  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event_name }}
 
 jobs:
   cla:
-    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+    if: github.event_name == 'pull_request' || (github.event.issue.pull_request && github.event.comment.user.type != 'Bot')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/github-script@373c709c69115d41ff229c7e5df9f8788daa9553 # v9
@@ -39,13 +46,11 @@ jobs:
             const authors = new Map();   // login -> id
             const noLogin = new Set();   // commit emails not linked to a GitHub account
             for (const c of commits) {
-              for (const u of [c.author, c.committer]) {
-                if (u && u.login) { if (u.login !== 'web-flow') authors.set(u.login, u.id); }
-              }
-              if (!c.author) noLogin.add(c.commit.author.email);
+              if (c.author && c.author.login) authors.set(c.author.login, c.author.id);
+              else noLogin.add(c.commit.author.email);
             }
 
-            // Load signatures.
+            // Signatures.
             let sigs = [], sha;
             try {
               const r = await github.rest.repos.getContent({ owner, repo, path: FILE, ref: BRANCH });
@@ -53,52 +58,60 @@ jobs:
               sigs = JSON.parse(Buffer.from(r.data.content, 'base64').toString('utf8'));
             } catch (e) { if (e.status !== 404) throw e; }
             const signed = new Set(sigs.map(s => s.id));
-
-            // Record a new signature.
-            const cm = context.payload.comment;
-            if (context.eventName === 'issue_comment' && cm && cm.body.trim() === PHRASE && !signed.has(cm.user.id)) {
-              sigs.push({ login: cm.user.login, id: cm.user.id, pr: num, comment_id: cm.id, signed_at: cm.created_at });
-              try {
-                await github.rest.repos.getBranch({ owner, repo, branch: BRANCH });
-              } catch (e) {
-                if (e.status !== 404) throw e;
-                const base = (await github.rest.repos.getBranch({ owner, repo, branch: context.payload.repository.default_branch })).data.commit.sha;
-                await github.rest.git.createRef({ owner, repo, ref: `refs/heads/${BRANCH}`, sha: base });
-              }
-              await github.rest.repos.createOrUpdateFileContents({
-                owner, repo, branch: BRANCH, path: FILE, sha,
-                message: `CLA signed by @${cm.user.login} in #${num}`,
-                content: Buffer.from(JSON.stringify(sigs, null, 2) + '\n').toString('base64'),
-              });
-              signed.add(cm.user.id);
-            }
-
-            const missing = [...authors].filter(([login, id]) =>
+            const missing = () => [...authors].filter(([login, id]) =>
               !signed.has(id) && !ALLOW.includes(login) && !login.endsWith('[bot]')).map(([l]) => l);
-            const ok = missing.length === 0 && noLogin.size === 0;
 
-            await github.rest.repos.createCommitStatus({
-              owner, repo, sha: pr.head.sha, context: 'CLA',
-              state: ok ? 'success' : 'failure',
-              description: ok ? 'All authors have signed the CLA' : `Waiting for: ${[...missing, ...noLogin].join(', ')}`.slice(0, 140),
-              target_url: docUrl,
-            });
-
-            // One bot comment per PR, kept up to date.
-            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: num, per_page: 100 });
-            const mine = comments.find(c => c.user.type === 'Bot' && c.body.includes(MARK));
-            let body;
-            if (ok) {
-              body = `${MARK}\nAll commit authors have signed the [CLA](${docUrl}). ✅`;
-            } else {
-              body = `${MARK}\nThank you for your contribution! Before we can merge it, every commit author must sign our [Contributor License Agreement](${docUrl}).\n\n` +
+            const commentBody = (miss) => {
+              if (miss.length === 0 && noLogin.size === 0)
+                return `${MARK}\nAll commit authors have signed the [CLA](${docUrl}). ✅`;
+              return `${MARK}\nThank you for your contribution! Before we can merge it, every commit author must sign our [Contributor License Agreement](${docUrl}).\n\n` +
                 `To sign, reply to this pull request with exactly:\n\n\`\`\`\n${PHRASE}\n\`\`\`\n\n` +
-                (missing.length ? `Not signed yet: ${missing.map(l => '@' + l).join(', ')}\n\n` : '') +
+                (miss.length ? `Not signed yet: ${miss.map(l => '@' + l).join(', ')}\n\n` : '') +
                 (noLogin.size ? `Some commits use an email that is not linked to a GitHub account (${[...noLogin].join(', ')}). Add the email to your GitHub account, or re-author the commits.\n\n` : '') +
                 'Comment `recheck` to run the check again.';
+            };
+            const upsertComment = async (miss) => {
+              const body = commentBody(miss);
+              const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: num, per_page: 100 });
+              const mine = comments.find(c => c.user.type === 'Bot' && c.body.includes(MARK));
+              if (mine) { if (mine.body !== body) await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body }); }
+              else if (miss.length || noLogin.size) await github.rest.issues.createComment({ owner, repo, issue_number: num, body });
+            };
+
+            if (context.eventName === 'issue_comment') {
+              const cm = context.payload.comment;
+              const text = cm.body.trim();
+              if (text !== PHRASE && text !== 'recheck') return;
+              if (text === PHRASE && !signed.has(cm.user.id)) {
+                sigs.push({ login: cm.user.login, id: cm.user.id, pr: num, comment_id: cm.id, signed_at: cm.created_at });
+                try {
+                  await github.rest.repos.getBranch({ owner, repo, branch: BRANCH });
+                } catch (e) {
+                  if (e.status !== 404) throw e;
+                  const base = (await github.rest.repos.getBranch({ owner, repo, branch: context.payload.repository.default_branch })).data.commit.sha;
+                  await github.rest.git.createRef({ owner, repo, ref: `refs/heads/${BRANCH}`, sha: base });
+                }
+                await github.rest.repos.createOrUpdateFileContents({
+                  owner, repo, branch: BRANCH, path: FILE, sha,
+                  message: `CLA signed by @${cm.user.login} in #${num}`,
+                  content: Buffer.from(JSON.stringify(sigs, null, 2) + '\n').toString('base64'),
+                });
+                signed.add(cm.user.id);
+              }
+              await upsertComment(missing());
+              // Re-run the latest cla run for the PR head so the check on the PR updates.
+              const runs = (await github.rest.actions.listWorkflowRuns({
+                owner, repo, workflow_id: 'cla.yml', event: 'pull_request', head_sha: pr.head.sha, per_page: 1 })).data.workflow_runs;
+              if (runs.length && runs[0].status === 'completed') {
+                await github.rest.actions.reRunWorkflow({ owner, repo, run_id: runs[0].id });
+              }
+              return;
             }
-            if (mine) {
-              if (mine.body !== body) await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
-            } else if (!ok) {
-              await github.rest.issues.createComment({ owner, repo, issue_number: num, body });
-            }
+
+            // pull_request: report, and fail while anyone has not signed.
+            const miss = missing();
+            const ok = miss.length === 0 && noLogin.size === 0;
+            try { await upsertComment(miss); }
+            catch (e) { if (e.status !== 403) throw e; core.info('Read-only token (PR from a fork): not commenting.'); }
+            await core.summary.addRaw(commentBody(miss).replace(MARK, '')).write();
+            if (!ok) core.setFailed(`CLA not signed by: ${[...miss, ...noLogin].join(', ')}. See ${docUrl}`);
