@@ -118,6 +118,8 @@ type deviceIn struct {
 	SSHCommand string `json:"ssh_command"` // optional: paste "ssh -p 12345 root@1.2.3.4 -L 8080:localhost:8080"
 }
 
+var reSSHUser = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.@\\-]{0,63}\$?$`)
+
 var reSSHCmd = regexp.MustCompile(`(?:-p\s*(\d+))|([A-Za-z0-9._-]+)@([A-Za-z0-9.:_-]+)`)
 
 // parseSSHCommand understands the connect string Vast.ai and most hosts show.
@@ -153,6 +155,9 @@ func (in *deviceIn) normalize(isNew bool) error {
 	}
 	if in.Username == "" {
 		in.Username = "root"
+	}
+	if !reSSHUser.MatchString(in.Username) {
+		return errors.New("SSH 用户名格式不对")
 	}
 	if in.OllamaPort <= 0 || in.OllamaPort > 65535 {
 		in.OllamaPort = 11434
@@ -647,12 +652,12 @@ func (a *App) hPullURL(w http.ResponseWriter, r *http.Request) {
 	}
 	script := `set -eo pipefail
 dir=$(mktemp -d /tmp/odk-gguf.XXXXXX); trap 'rm -rf "$dir"' EXIT
-echo ">>> 下载 ` + direct + `"
-curl -fL --retry 3 --progress-bar -o "$dir/model.gguf" '` + direct + `' 2>&1 | tr '\r' '\n' | awk 'NR%20==0'
+echo ">>> 下载 "` + shellQuote(direct) + `
+curl -fL --retry 3 --progress-bar -o "$dir/model.gguf" ` + shellQuote(direct) + ` 2>&1 | tr '\r' '\n' | awk 'NR%20==0'
 echo ">>> 下载完成 $(du -h "$dir/model.gguf" | cut -f1)，开始导入 Ollama"
 printf 'FROM %s/model.gguf\n' "$dir" > "$dir/Modelfile"
-OLLAMA_HOST=127.0.0.1:` + strconv.Itoa(port) + ` ollama create '` + name + `' -f "$dir/Modelfile"
-echo ">>> 完成：` + name + `"
+OLLAMA_HOST=127.0.0.1:` + strconv.Itoa(port) + ` ollama create ` + shellQuote(name) + ` -f "$dir/Modelfile"
+echo ">>> 完成："` + shellQuote(name) + `
 `
 	t := a.tasks.start("pull", "链接导入 "+name+" → "+dev.Name, func(ctx context.Context, t *Task) error {
 		return a.devices.exec(ctx, dev.ID, script, func(l string) {

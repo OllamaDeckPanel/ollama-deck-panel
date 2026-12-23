@@ -241,7 +241,7 @@ func helperImportModels(src string) error {
 			if info.Mode()&os.ModeSymlink != 0 {
 				// manifests-v2 entries are relative symlinks into blobs/
 				link, err := os.Readlink(p)
-				if err != nil || filepath.IsAbs(link) {
+				if err != nil || filepath.IsAbs(link) || !filepath.IsLocal(filepath.Join(filepath.Dir(rel), link)) {
 					return nil
 				}
 				if err := os.Symlink(link, target); err != nil {

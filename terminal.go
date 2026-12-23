@@ -231,7 +231,7 @@ func (a *App) runTerm(ws *websocket.Conn, t termTicket, cols, rows int) {
 	started := time.Now()
 	dir := filepath.Join(a.cfg.DataDir, "terminal")
 	os.MkdirAll(dir, 0o700)
-	logName := fmt.Sprintf("%s-dev%d-%s.log", started.Format("20060102-150405"), t.device, t.user.Username)
+	logName := fmt.Sprintf("%s-dev%d-%s.log", started.Format("20060102-150405"), t.device, safeName(t.user.Username))
 	lf, _ := os.OpenFile(filepath.Join(dir, logName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if lf != nil {
 		defer lf.Close()
@@ -353,7 +353,7 @@ func (a *App) hTermLog(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Disposition", "attachment; filename="+name)
+	w.Header().Set("Content-Disposition", attachment(name))
 	io.Copy(w, f)
 }
 

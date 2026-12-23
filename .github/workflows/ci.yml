@@ -16,5 +16,9 @@ jobs:
           node-version: 20
       - run: cd web && npm ci --no-audit --no-fund && npm run build
       - run: go vet ./...
+      - run: go test ./...
       - run: CGO_ENABLED=0 go build -o /tmp/ollamadeck .
       - run: bash -n scripts/install.sh
+      # the one-click update restarts and rolls back the real service, so test it on a real systemd host
+      - run: sudo env CI=true "PATH=$PATH" ./scripts/test-update.sh systemd
+      - run: sudo env CI=true "PATH=$PATH" ./scripts/test-update.sh container

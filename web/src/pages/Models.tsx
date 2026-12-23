@@ -2,6 +2,7 @@ import { LibraryTab, LibEdit, MarkBadge, MarkModal, markOf, postForce, useMarks 
 import React, { useEffect, useState } from 'react'
 import { get, post, api, fmtBytes, fmtTime, setCurrentDevice, getCurrentDevice } from '../api'
 import { Badge, Empty, ErrorBox, Field, Modal, Progress, useLoad, useToast } from '../ui'
+import { useHashTab } from '../SettingsSearch'
 import type { Me } from '../App'
 import { KindIcons } from './ModelKind'
 import { t as tr, useLang, getLang } from '../i18n'
@@ -59,7 +60,7 @@ export function Tasks({ types, onFinish }: { types?: string[]; onFinish?: () => 
 export default function Models({ me }: { me: Me }) {
   useLang()
   const isAdmin = me.role === 'admin'
-  const [tab, setTab] = useState('installed')
+  const [tab, setTab] = useHashTab(['installed', 'pull', 'library', 'create', 'import'])
   const devs = useLoad(() => (isAdmin ? get('/devices') : Promise.resolve(null)), [])
   const [dev, setDev] = useState<number>(() => { const v = Number(localStorage.getItem('odk_model_device') || 0); localStorage.removeItem('odk_model_device'); return v || getCurrentDevice() })
   useEffect(() => {
@@ -89,7 +90,7 @@ export default function Models({ me }: { me: Me }) {
       {isAdmin && cur && !cur.status?.online && <div className="alert warn small">{cur.name} 当前不在线{cur.status?.error ? '：' + cur.status.error : ''}。到「设备」页检查连接或安装 Ollama。</div>}
       {isAdmin && (
         <div className="tabs">
-          {[['installed', '已安装'], ['pull', '拉取模型'], ['library', '常用库 / 不适合记录'], ['create', '自定义模型'], ['import', '导入 GGUF']].map(([id, l]) => (
+          {([['installed', '已安装'], ['pull', '拉取模型'], ['library', '常用库 / 不适合记录'], ['create', '自定义模型'], ['import', '导入 GGUF']] as const).map(([id, l]) => (
             <button key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>{l}</button>
           ))}
         </div>

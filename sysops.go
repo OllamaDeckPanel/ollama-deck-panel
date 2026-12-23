@@ -39,6 +39,8 @@ type FileEntry struct {
 	Target  string `json:"target,omitempty"`
 }
 
+var reDigest = regexp.MustCompile(`^sha256[:-][0-9a-f]{64}$`)
+
 // paths that must never be deleted / renamed themselves
 var protectedPaths = map[string]bool{"/": true, "/bin": true, "/boot": true, "/dev": true, "/etc": true, "/home": true, "/lib": true, "/lib64": true,
 	"/proc": true, "/root": true, "/run": true, "/sbin": true, "/sys": true, "/usr": true, "/var": true, "/var/lib": true, "/var/log": true, "/opt": true, "/srv": true, "/tmp": true, "/mnt": true, "/media": true}
@@ -169,10 +171,11 @@ type fsArgs struct {
 func sysopFsDelete(paths []string) (any, error) {
 	deleted := 0
 	for _, p := range paths {
-		if err := checkWritable(p); err != nil {
+		p, err := writablePath(p)
+		if err != nil {
 			return nil, err
 		}
-		if err := os.RemoveAll(filepath.Clean(p)); err != nil {
+		if err := os.RemoveAll(p); err != nil {
 			return nil, err
 		}
 		deleted++
@@ -181,14 +184,15 @@ func sysopFsDelete(paths []string) (any, error) {
 }
 
 func sysopFsWrite(a fsArgs, r io.Reader) (any, error) {
-	if err := checkWritable(a.Path); err != nil {
+	path, err := writableTarget(a.Path)
+	if err != nil {
 		return nil, err
 	}
 	flags := os.O_CREATE | os.O_WRONLY
 	if a.Offset == 0 {
 		flags |= os.O_TRUNC
 	}
-	f, err := os.OpenFile(a.Path, flags, 0o644)
+	f, err := os.OpenFile(path, flags, 0o644)
 	if err != nil {
 		return nil, err
 	}
@@ -801,6 +805,10 @@ func sysopModelCheck(full bool) (any, error) {
 					if l.digest == "" {
 						continue
 					}
+					if !reDigest.MatchString(l.digest) {
+						mc.Bad = append(mc.Bad, clip(l.digest, 80))
+						continue
+					}
 					bp := filepath.Join(root, "blobs", strings.Replace(l.digest, ":", "-", 1))
 					fi, err := os.Stat(bp)
 					if err != nil {
@@ -905,15 +913,17 @@ func runSysop(args []string) error {
 	case "fs.delete":
 		res, err = sysopFsDelete(a.Paths)
 	case "fs.rename":
-		if err = checkWritable(a.Path); err == nil {
-			if err = checkWritable(a.To); err == nil {
-				err = os.Rename(a.Path, a.To)
+		var from, to string
+		if from, err = writablePath(a.Path); err == nil {
+			if to, err = writablePath(a.To); err == nil {
+				err = os.Rename(from, to)
 				res = map[string]any{"ok": err == nil}
 			}
 		}
 	case "fs.mkdir":
-		if err = checkWritable(a.Path); err == nil {
-			err = os.MkdirAll(a.Path, 0o755)
+		var dir string
+		if dir, err = writablePath(a.Path); err == nil {
+			err = os.MkdirAll(dir, 0o755)
 			res = map[string]any{"ok": err == nil}
 		}
 	case "fs.read": // raw bytes, not JSON

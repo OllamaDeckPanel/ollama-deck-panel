@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -624,10 +625,7 @@ func (d *DB) migrate() error {
 
 // copyAll copies every table from src (SQLite) into an empty dst (PostgreSQL).
 func copyAll(src, dst *DB) (map[string]int, error) {
-	tables := []string{"users", "settings", "device_groups", "devices", "api_keys", "sessions", "ip_rules", "request_logs",
-		"usage_daily", "audit_logs", "model_meta", "model_stats", "bench_results", "conversations", "memories", "vast_rentals", "security_events", "telegram_links",
-		"usage_user_daily", "model_marks", "model_library", "domains", "sec_baselines", "inspections", "backups", "products", "user_plans",
-		"user_identities", "email_tokens", "orders", "pay_channels", "auto_buy", "billing_accounts", "postpaid_statements", "model_licenses"}
+	tables := append(slices.Clone(backupTables), notBackedUp...)
 	var n int
 	if err := dst.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err == nil && n > 0 {
 		return nil, fmt.Errorf("目标 PostgreSQL 里已经有 %d 个用户，为避免覆盖已停止迁移", n)
