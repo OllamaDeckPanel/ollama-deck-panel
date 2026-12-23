@@ -19,3 +19,7 @@ jobs:
       - run: go test ./...
       - run: CGO_ENABLED=0 go build -o /tmp/ollamadeck .
       - run: bash -n scripts/install.sh
+      # the one-click update restarts and rolls back the real service, so test it on a real systemd host
+      - run: go test ./...
+      - run: sudo env CI=true "PATH=$PATH" ./scripts/test-update.sh systemd
+      - run: sudo env CI=true "PATH=$PATH" ./scripts/test-update.sh container

@@ -48,6 +48,7 @@ const zhCN: Record<string, string> = {
   'nav.ollama': 'Ollama 服务',
   'nav.users': '用户',
   'nav.settings': '设置',
+  'nav.updates': '系统更新',
   'nav.billing': '购买与账单',
   'nav.account': '账户',
 

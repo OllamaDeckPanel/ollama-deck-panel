@@ -48,6 +48,7 @@ const en: Record<string, string> = {
   'nav.ollama': 'Ollama',
   'nav.users': 'Users',
   'nav.settings': 'Settings',
+  'nav.updates': 'Updates',
   'nav.billing': 'Billing',
   'nav.account': 'Account',
 

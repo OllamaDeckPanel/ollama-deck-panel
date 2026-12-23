@@ -48,6 +48,7 @@ const ja: Record<string, string> = {
   'nav.ollama': 'Ollama',
   'nav.users': 'ユーザー',
   'nav.settings': '設定',
+  'nav.updates': 'アップデート',
   'nav.billing': 'お支払い',
   'nav.account': 'アカウント',
 

@@ -248,6 +248,7 @@ func serve(cfg *Config) {
 		go app.guardLoop(ctx)
 		go app.backupLoop(ctx)
 		go app.payLoop(ctx)
+		go app.updateLoop(ctx)
 		app.tgRestart()
 	}
 	if cfg.ManageOllama {

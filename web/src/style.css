@@ -50,6 +50,7 @@ button.block { width: 100%; }
 .sidebar nav a { display: flex; align-items: center; gap: 10px; padding: 9px 18px; color: #d1d5db; text-decoration: none; }
 .sidebar nav a:hover { background: rgba(255,255,255,.06); }
 .sidebar nav a.active { background: rgba(37,99,235,.25); color: #fff; border-left: 3px solid var(--primary); padding-left: 15px; }
+.nav-new { margin-left: auto; background: var(--primary); color: #fff; font-size: 11px; line-height: 1; padding: 3px 6px; border-radius: 999px; white-space: nowrap; max-width: 80px; overflow: hidden; text-overflow: ellipsis; }
 .nav-icon { width: 16px; text-align: center; opacity: .8; }
 .sidebar-foot { padding: 14px 16px; border-top: 1px solid rgba(255,255,255,.08); font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
 .sidebar-foot button.ghost { color: #d1d5db; padding-left: 0; }

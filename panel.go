@@ -166,6 +166,7 @@ func (a *App) panelHandler() http.Handler {
 	a.libRoutes(api)
 	a.modelRouteRoutes(api)
 	a.tgRoutes(api)
+	a.updateRoutes(api)
 	api("POST /panel/api/models/upload-chunk", "admin", a.hUploadChunk)
 	api("GET /panel/api/endpoints", "user", a.hEndpoints)
 	api("GET /panel/api/vast", "admin", a.hVastGet)

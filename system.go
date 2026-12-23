@@ -400,6 +400,10 @@ func runHelper(args []string) int {
 		err = runSysop(args[1:])
 	case "shell":
 		err = helperShell()
+	case "update-start":
+		err = helperUpdateStart(os.Stdin)
+	case "update-run":
+		err = helperUpdateRun()
 	case "ollama-logs":
 		err = run("journalctl", "-u", "ollama", "-n", "300", "--no-pager", "-o", "short-iso")
 	default:

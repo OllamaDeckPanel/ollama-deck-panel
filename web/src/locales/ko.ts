@@ -48,6 +48,7 @@ const ko: Record<string, string> = {
   'nav.ollama': 'Ollama',
   'nav.users': '사용자',
   'nav.settings': '설정',
+  'nav.updates': '업데이트',
   'nav.billing': '결제',
   'nav.account': '계정',
 
