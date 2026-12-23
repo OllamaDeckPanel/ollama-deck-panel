@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -37,7 +38,26 @@ func (a *App) userGroups(u *User) []int64 {
 	if u != nil {
 		a.getJSONCol(`SELECT group_order FROM users WHERE id=?`, u.ID, &g)
 	}
-	return g
+	return a.liveGroups(g)
+}
+
+// liveGroups drops device groups that were deleted after the user picked them. Otherwise someone
+// who had only picked deleted groups would match no device and see no models at all.
+func (a *App) liveGroups(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	groups, err := a.listGroups()
+	if err != nil {
+		return ids
+	}
+	var out []int64
+	for _, id := range ids {
+		if slices.ContainsFunc(groups, func(g DeviceGroup) bool { return g.ID == id }) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func (a *App) userModelOrder(u *User) []string {
@@ -59,7 +79,8 @@ func (a *App) getJSONCol(q string, id int64, v any) {
 // with measured speed and strengths. Used by chat, keys, users and the model ranking page.
 func (a *App) hModelsAll(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	entries := a.visibleModels(a.userViewer(u))
+	v := a.userViewer(u)
+	entries := a.visibleModels(v)
 	order := a.userModelOrder(u)
 	pos := map[string]int{}
 	for i, m := range order {
@@ -86,7 +107,11 @@ func (a *App) hModelsAll(w http.ResponseWriter, r *http.Request) {
 		m["user_rank"] = pos[normModel(e.Name)]
 		models = append(models, m)
 	}
-	writeJSON(w, 200, map[string]any{"models": models, "running": []any{}})
+	out := map[string]any{"models": models, "running": []any{}}
+	if len(models) == 0 && !v.admin {
+		out["empty_reason"] = a.emptyReason(v)
+	}
+	writeJSON(w, 200, out)
 }
 
 // ---------- devices ----------

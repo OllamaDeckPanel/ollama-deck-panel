@@ -1069,7 +1069,8 @@ func (a *App) commercialAllowed(uid int64, model string) bool {
 }
 
 func (a *App) hLicenses(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"licenses": a.modelLicenses(), "commercial_only": a.portal().CommercialOnly})
+	list := a.modelLicenses()
+	writeJSON(w, 200, map[string]any{"licenses": list, "commercial_only": a.portal().CommercialOnly, "unlicensed": a.unlicensedModels(list)})
 }
 
 // hLicensesPublic: model → license for the customer model catalogue.

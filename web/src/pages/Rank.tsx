@@ -83,7 +83,7 @@ function Ranking({ isAdmin }: { isAdmin: boolean }) {
             })}
           </tbody>
         </table></div>
-        {list.length === 0 && <Empty>{t('rank.no_models')}</Empty>}
+        {list.length === 0 && <Empty>{t(models.data.empty_reason ? 'models.none_' + models.data.empty_reason : 'rank.no_models')}</Empty>}
       </div>
       <div className="card">
         <h3>{t('rank.my_groups')}</h3>

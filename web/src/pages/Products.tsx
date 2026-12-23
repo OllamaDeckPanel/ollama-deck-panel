@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { get, post, put, del } from '../api'
 import { Badge, Empty, ErrorBox, Field, Modal, Progress, useLoad, useToast } from '../ui'
 import { fmtTok } from './Home'
+import { AccessModal, useAccess } from './ModelAccess'
 
 const usd = (n: number) => '$' + (n || 0).toFixed(2)
 const fmtDate = (ts: number) => ts ? new Date(ts * 1000).toLocaleDateString('zh-CN') : '长期'
@@ -11,6 +12,8 @@ export default function Products() {
   const pr = useLoad(() => get('/products'), [])
   const plans = useLoad(() => get<any[]>('/plans'), [])
   const users = useLoad(() => get<any[]>('/users'), [])
+  const access = useAccess()
+  const [why, setWhy] = useState<any>(null)
   const [edit, setEdit] = useState<any>(null)
   const [grant, setGrant] = useState<any>(null)
   const [adj, setAdj] = useState<any>(null)
@@ -37,6 +40,7 @@ export default function Products() {
             </tr>)}
           </tbody></table>)}
         <label className="small"><input type="checkbox" checked={pr.data.enforce} onChange={async e => { await post('/products/enforce', { enforce: e.target.checked }); pr.reload(); toast('已保存') }} /> 没有开通套餐的普通用户禁止调用模型（关闭时不限制；管理员始终不受限）</label>
+        <p className="muted small">商品只决定 Token 额度和有效期，不决定能用哪些模型。可用模型在「用户」页设置，也受「商用设置」里的可商用模型名单限制。</p>
       </div>
       <div className="card">
         <div className="row between"><h3>用户套餐</h3><label className="small"><input type="checkbox" checked={showEnded} onChange={e => setShowEnded(e.target.checked)} /> 显示已结束</label></div>
@@ -45,6 +49,7 @@ export default function Products() {
             {list.map(p => <tr key={p.id}>
               <td>{p.username}</td>
               <td>{p.product_name} {p.status !== 'active' ? <Badge kind="muted">已结束</Badge> : p.expired ? <Badge kind="err">已到期</Badge> : p.exhausted ? <Badge kind="err">额度用完</Badge> : p.month_limited ? <Badge kind="warn">本月用完</Badge> : <Badge kind="ok">有效</Badge>}
+                {p.status === 'active' && access.of(p.user_id)?.visible === 0 && <div className="small err-text">看不到任何模型 <button className="ghost small" onClick={() => setWhy(p)}>查看原因</button></div>}
                 {p.note && <div className="small muted">{p.note}</div>}</td>
               <td style={{ minWidth: 150 }}>{p.token_quota ? <><div className="small">{fmtTok(p.used)} / {fmtTok(p.token_quota)}</div><Progress value={Math.min(100, p.used / p.token_quota * 100)} /></> : <span className="small">{fmtTok(p.used)} / 不限</span>}</td>
               <td className="small">{fmtTok(p.used_month)}{p.monthly_quota ? ' / ' + fmtTok(p.monthly_quota) : ''}</td>
@@ -57,7 +62,8 @@ export default function Products() {
           </tbody></table></div>)}
       </div>
       {edit && <ProductEditor p={edit} onClose={ok => { setEdit(null); if (ok) pr.reload() }} />}
-      {grant && <Grant init={grant} products={products} users={users.data || []} onClose={ok => { setGrant(null); if (ok) plans.reload() }} />}
+      {grant && <Grant init={grant} products={products} users={users.data || []} onClose={ok => { setGrant(null); if (ok) { plans.reload(); access.reload() } }} />}
+      {why && access.of(why.user_id) && <AccessModal name={why.username} access={access.of(why.user_id)!} installed={access.installed} onClose={() => setWhy(null)} />}
       {adj && <Adjust p={adj} onClose={ok => { setAdj(null); if (ok) plans.reload() }} />}
     </div>
   )
