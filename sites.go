@@ -293,6 +293,25 @@ func (a *App) customerBase() string {
 	return a.portal().PublicURL
 }
 
+// adminBase is the registered admin domain for links in mails: the one in use, else the first.
+// The Host header alone is not trusted, since any IP address in it counts as the admin side.
+func (a *App) adminBase(r *http.Request) string {
+	m, err := a.sites()
+	if err != nil {
+		return ""
+	}
+	hosts, cur := m.byRole("admin"), normHost(r.Host)
+	for _, h := range hosts {
+		if h.Host == cur {
+			return h.URL
+		}
+	}
+	if len(hosts) > 0 {
+		return hosts[0].URL
+	}
+	return ""
+}
+
 // requestBase is the address the visitor is using right now.
 func requestBase(r *http.Request) string {
 	scheme := "http"

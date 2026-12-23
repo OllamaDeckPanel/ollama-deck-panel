@@ -232,6 +232,21 @@ func TestSitesPasswordReset(t *testing.T) {
 	if count() != 0 {
 		t.Fatal("the customer domain must not start an admin's reset")
 	}
+	// a forged Host never ends up in an admin's reset link
+	for host, want := range map[string]string{"6.6.6.6": "https://panel.example.com", "panel.example.com:8443": "https://panel.example.com"} {
+		r := httptest.NewRequest("POST", "/", nil)
+		r.Host = host
+		if got := app.adminBase(r); got != want {
+			t.Fatal(host, got)
+		}
+	}
+	app.setSettingJSON("sites", SiteConfig{UserHosts: []string{"app.example.com"}})
+	st, _, _ = on("6.6.6.6").do("POST", "/panel/api/auth/forgot", map[string]string{"email": "boss@example.com"})
+	want(t, "no admin domain", st, 200)
+	if count() != 0 {
+		t.Fatal("no reset link without a registered admin domain")
+	}
+	app.setSettingJSON("sites", SiteConfig{UserHosts: []string{"app.example.com"}, AdminHosts: []string{"panel.example.com"}})
 	var id int64
 	app.db.QueryRow(`SELECT id FROM users WHERE username='boss'`).Scan(&id)
 	tok := app.newEmailToken(id, "reset", "boss@example.com", time.Hour)

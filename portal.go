@@ -440,7 +440,11 @@ func (a *App) hForgot(w http.ResponseWriter, r *http.Request) {
 		}
 		base := a.baseURL(r)
 		if siteOf(r) == siteAdmin && role == "admin" {
-			base = requestBase(r)
+			if base = a.adminBase(r); base == "" { // no admin domain to link to: use "ollamadeck reset-password"
+				a.audit(&User{ID: uid, Username: email}, panelIP(r), "password_reset_skipped", email, "没有登记后台域名")
+				writeJSON(w, 200, map[string]any{"ok": true})
+				return
+			}
 		}
 		tok := a.newEmailToken(uid, "reset", email, time.Hour)
 		go a.sendTemplateMail(email, locale, "reset", base+"/#/reset?token="+url.QueryEscape(tok))
