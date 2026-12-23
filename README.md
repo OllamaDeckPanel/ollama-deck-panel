@@ -142,7 +142,14 @@ curl -fsSL https://raw.githubusercontent.com/OllamaDeckPanel/ollama-deck-panel/m
 curl -fsSL https://raw.githubusercontent.com/OllamaDeckPanel/ollama-deck-panel/main/scripts/install.sh | sudo bash -s -- --bind 127.0.0.1 --no-lan
 ```
 
-升级：重新执行同一条命令即可，数据和配置都会保留。指定版本：加 `--version v0.1.0`。
+升级：在后台「系统更新」点“一键更新”，或重新执行同一条命令，数据和配置都会保留。
+
+- 面板每 6 小时检查一次 GitHub Release，有新版本时侧边栏会显示版本号，并用 Telegram 通知管理员（可关闭）。
+- 一键更新只会更新到同一版本线的新版本，下载后校验 SHA-256；新版本启动失败时自动恢复旧版本（旧程序保留为 `/usr/local/bin/ollamadeck.prev`）。systemd 主机和没有 systemd 的容器都支持。
+- 更新时面板和 API 会中断片刻；容器模式下 Ollama 会一起重启。trycloudflare 临时地址会变。
+- 一键更新只替换程序，不改 systemd 服务文件和 sudoers。版本说明里要求重新运行安装脚本时，请用命令升级。
+
+用命令指定版本：加 `--version v0.1.0`。
 
 版本线：发布分为两条线。`main` 是自用版（标签 `vX.Y.Z`，默认）；`commercial` 是商用版（标签 `vX.Y.Z-commercial`，以 pre-release 发布）。安装时会把版本线记在 `/etc/ollamadeck/ollamadeck.env` 的 `OLLAMADECK_CHANNEL`，以后重新执行同一条命令只会更新到同一条线的最新版，不会互相覆盖。首次安装商用版、或要换线时，加 `--channel commercial`（或 `--channel main`）。没有这条记录的旧机器，按当前程序的版本号判断：带 `-commercial` 的算商用版，其余算自用版。
 

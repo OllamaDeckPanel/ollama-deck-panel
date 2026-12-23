@@ -145,6 +145,11 @@ func (a *App) alert(text string) {
 	}
 	tg.alertAt[text] = time.Now()
 	tg.mu.Unlock()
+	a.tgAdmins("OllamaDeck 预警\n" + text)
+}
+
+// tgAdmins sends text to every admin Telegram account with alerts on.
+func (a *App) tgAdmins(text string) {
 	rows, err := a.db.Query(`SELECT l.chat_id FROM telegram_links l JOIN users u ON u.id=l.user_id WHERE l.alerts=1 AND l.enabled=1 AND u.role='admin' AND u.disabled=0`)
 	if err != nil {
 		return
@@ -157,7 +162,7 @@ func (a *App) alert(text string) {
 	}
 	rows.Close()
 	for _, id := range ids {
-		go a.tgSend(id, "OllamaDeck 预警\n"+text)
+		go a.tgSend(id, text)
 	}
 }
 

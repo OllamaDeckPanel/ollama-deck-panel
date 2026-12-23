@@ -48,6 +48,7 @@ const zhTW: Record<string, string> = {
   'nav.ollama': 'Ollama 服務',
   'nav.users': '使用者',
   'nav.settings': '設定',
+  'nav.updates': '系統更新',
   'nav.billing': '購買與帳單',
   'nav.account': '帳戶',
 

@@ -12,6 +12,7 @@ import Usage from './pages/Usage'
 import OllamaPage from './pages/Ollama'
 import Users from './pages/Users'
 import Settings from './pages/Settings'
+import Updates, { newestTag } from './pages/Updates'
 import Playground from './pages/Playground'
 import Monitor from './pages/Monitor'
 import Devices from './pages/Devices'
@@ -51,6 +52,7 @@ const NAV: { id: string; label: string; admin?: boolean; icon: string }[] = [
   { id: 'ollama', label: 'Ollama 服务', admin: true, icon: '⚙' },
   { id: 'users', label: '用户', admin: true, icon: '☺' },
   { id: 'settings', label: '设置', admin: true, icon: '≡' },
+  { id: 'updates', label: '系统更新', admin: true, icon: '⬆' },
   { id: 'billing', label: '购买与账单', icon: '¤' },
   { id: 'account', label: '账户', icon: '☺' },
 ]
@@ -74,6 +76,7 @@ export default function App() {
   const [page, go] = useHash()
   const [navOpen, setNavOpen] = useState(false)
   const [account, setAccount] = useState<any>(null)
+  const [newVersion, setNewVersion] = useState('') // newest OllamaDeck release, '' = up to date
   useLang()
 
   const check = async () => {
@@ -100,6 +103,16 @@ export default function App() {
     window.addEventListener('odk-unauthorized', on)
     return () => window.removeEventListener('odk-unauthorized', on)
   }, [])
+
+  // new-version mark in the sidebar; the server itself asks GitHub every few hours
+  const watchUpdates = state === 'ready' && me?.role === 'admin'
+  useEffect(() => {
+    if (!watchUpdates) return
+    const load = () => get('/update').then(u => setNewVersion(newestTag(u))).catch(() => {})
+    load()
+    const timer = setInterval(load, 30 * 60 * 1000)
+    return () => clearInterval(timer)
+  }, [watchUpdates])
 
   // public pages that work signed in or out
   if (page.startsWith('legal/')) return <Legal kind={page.slice(6)} />
@@ -135,6 +148,7 @@ export default function App() {
     ollama: <OllamaPage />,
     users: <Users me={me} />,
     settings: <Settings />,
+    updates: <Updates onInfo={u => setNewVersion(newestTag(u))} />,
     commercial: <Commercial />,
     billing: <Billing />,
     account: <Account />,
@@ -146,7 +160,7 @@ export default function App() {
         <nav>
           {nav.map(n => (
             <a key={n.id} className={current === n.id ? 'active' : ''} href={'#/' + n.id} onClick={() => setNavOpen(false)}>
-              <span className="nav-icon">{n.icon}</span>{n.label}
+              <span className="nav-icon">{n.icon}</span>{n.label}{n.id === 'updates' && newVersion && <span className="nav-new">{newVersion}</span>}
             </a>
           ))}
         </nav>
