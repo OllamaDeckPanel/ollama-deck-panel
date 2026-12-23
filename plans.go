@@ -44,6 +44,7 @@ type UserPlan struct {
 	Status       string  `json:"status"`     // active | ended
 	Note         string  `json:"note"`
 	CreatedAt    int64   `json:"created_at"`
+	UsedBefore   int64   `json:"-"` // tokens already used on the start day, before this plan began
 	// filled when read
 	Used         int64 `json:"used"`
 	UsedMonth    int64 `json:"used_month"`
@@ -53,11 +54,11 @@ type UserPlan struct {
 	MonthLimited bool  `json:"month_limited"`
 }
 
-const planCols = `p.id,p.user_id,COALESCE(u.username,''),p.product_id,p.product_name,p.token_quota,p.monthly_quota,p.price_usd,p.starts_at,p.expires_at,p.status,p.note,p.created_at`
+const planCols = `p.id,p.user_id,COALESCE(u.username,''),p.product_id,p.product_name,p.token_quota,p.monthly_quota,p.price_usd,p.starts_at,p.expires_at,p.status,p.note,p.created_at,p.used_before`
 
 func scanPlan(row interface{ Scan(...any) error }) (*UserPlan, error) {
 	var p UserPlan
-	err := row.Scan(&p.ID, &p.UserID, &p.Username, &p.ProductID, &p.ProductName, &p.TokenQuota, &p.MonthlyQuota, &p.PriceUSD, &p.StartsAt, &p.ExpiresAt, &p.Status, &p.Note, &p.CreatedAt)
+	err := row.Scan(&p.ID, &p.UserID, &p.Username, &p.ProductID, &p.ProductName, &p.TokenQuota, &p.MonthlyQuota, &p.PriceUSD, &p.StartsAt, &p.ExpiresAt, &p.Status, &p.Note, &p.CreatedAt, &p.UsedBefore)
 	return &p, err
 }
 
@@ -70,12 +71,14 @@ func (a *App) tokensSince(uid int64, day string) int64 {
 
 func (a *App) fillPlan(p *UserPlan) {
 	now := time.Now()
-	p.Used = a.tokensSince(p.UserID, time.Unix(p.StartsAt, 0).Format("2006-01-02"))
+	// usage is kept per day, so leave out what the start day already had before the plan began
+	p.Used = max(0, a.tokensSince(p.UserID, time.Unix(p.StartsAt, 0).Format("2006-01-02"))-p.UsedBefore)
 	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.Local)
-	if month.Unix() < p.StartsAt {
-		month = time.Unix(p.StartsAt, 0)
+	if month.Unix() <= p.StartsAt {
+		p.UsedMonth = p.Used
+	} else {
+		p.UsedMonth = a.tokensSince(p.UserID, month.Format("2006-01-02"))
 	}
-	p.UsedMonth = a.tokensSince(p.UserID, month.Format("2006-01-02"))
 	if p.ExpiresAt > 0 {
 		p.Expired = now.Unix() >= p.ExpiresAt
 		p.DaysLeft = int((p.ExpiresAt - now.Unix() + 86399) / 86400)
@@ -371,8 +374,8 @@ func (a *App) grantPlan(uid int64, pr Product, mode, note string) error {
 	if pr.ValidDays > 0 {
 		exp = now.Unix() + int64(pr.ValidDays)*86400
 	}
-	_, err := a.db.Exec(`INSERT INTO user_plans(user_id,product_id,product_name,token_quota,monthly_quota,price_usd,starts_at,expires_at,status,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		uid, pr.ID, pr.Name, pr.TokenQuota, pr.MonthlyQuota, pr.PriceUSD, now.Unix(), exp, "active", strings.TrimSpace(note), now.Unix())
+	_, err := a.db.Exec(`INSERT INTO user_plans(user_id,product_id,product_name,token_quota,monthly_quota,price_usd,starts_at,expires_at,status,note,created_at,used_before) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		uid, pr.ID, pr.Name, pr.TokenQuota, pr.MonthlyQuota, pr.PriceUSD, now.Unix(), exp, "active", strings.TrimSpace(note), now.Unix(), a.tokensSince(uid, now.Format("2006-01-02")))
 	return err
 }
 

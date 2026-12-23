@@ -46,44 +46,34 @@ func (a *App) hShop(w http.ResponseWriter, r *http.Request) {
 			list = append(list, p)
 		}
 	}
-	writeJSON(w, 200, map[string]any{"products": list, "stripe": c.stripeReady(), "max_days": maxPrepaidDays, "postpaid_price": c.PostpaidPrice})
+	writeJSON(w, 200, map[string]any{"products": list, "channels": a.shopChannels(r), "max_days": maxPrepaidDays, "postpaid_price": c.PostpaidPrice})
 }
 
 func (a *App) hCheckout(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	c := a.portal()
 	var in struct {
-		ProductID int64 `json:"product_id"`
+		ProductID int64  `json:"product_id"`
+		Channel   string `json:"channel"`
+		Lang      string `json:"lang"` // the language the page is shown in
 	}
 	readJSON(r, &in)
+	if in.Channel == "" {
+		in.Channel = "stripe"
+	}
+	pr, ac := a.checkoutGuard(w, r, in.ProductID)
+	if ac == nil {
+		return
+	}
+	if l := normLocale(in.Lang); l != "" {
+		ac.Locale = l
+	}
+	if in.Channel != "stripe" {
+		a.checkoutFile(w, r, u, ac, pr, in.Channel, false)
+		return
+	}
+	c := a.portal()
 	if !c.stripeReady() {
 		writeCode(w, 503, "pay_off", "在线支付暂未开通")
-		return
-	}
-	pr, err := a.productByID(in.ProductID)
-	if err != nil || !purchasable(pr) {
-		writeCode(w, 404, "no_product", "商品不存在或不能在线购买")
-		return
-	}
-	ac, err := a.account(u.ID)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if ac.NeedsOnboarding {
-		writeCode(w, 403, "need_terms", "请先同意服务条款")
-		return
-	}
-	if ac.Email == "" || !ac.EmailVerified {
-		writeCode(w, 403, "need_verify", "请先验证邮箱")
-		return
-	}
-	if c.countryBlocked(ac.Country) || c.countryBlocked(requestCountry(r)) {
-		writeCode(w, 403, "region_blocked", "很抱歉，本服务暂不向你所在的国家或地区提供")
-		return
-	}
-	if !rateOK("checkout:"+strconv.FormatInt(u.ID, 10), 10, time.Hour) {
-		writeCode(w, 429, "rate_limited", "操作太频繁，请稍后再试")
 		return
 	}
 	now := time.Now().Unix()
@@ -98,7 +88,7 @@ func (a *App) hCheckout(w http.ResponseWriter, r *http.Request) {
 	cents := int64(math.Round(pr.PriceUSD * 100))
 	form := url.Values{
 		"mode":                                   {"payment"},
-		"success_url":                            {fmt.Sprintf("%s/#/billing?paid=%d", base, oid)},
+		"success_url":                            {fmt.Sprintf("%s/#/billing?order=%d", base, oid)},
 		"cancel_url":                             {base + "/#/billing?cancelled=1"},
 		"client_reference_id":                    {strconv.FormatInt(oid, 10)},
 		"customer_email":                         {ac.Email},
@@ -120,14 +110,42 @@ func (a *App) hCheckout(w http.ResponseWriter, r *http.Request) {
 		ID  string `json:"id"`
 		URL string `json:"url"`
 	}
-	if err := stripeCall(ctx, secret, "/v1/checkout/sessions", form, &sess); err != nil || sess.URL == "" {
+	if err := stripeCall(ctx, "POST", secret, "/v1/checkout/sessions", form, "", &sess); err != nil || sess.URL == "" {
 		a.db.Exec(`UPDATE orders SET status='failed' WHERE id=?`, oid)
 		writeCode(w, 502, "pay_failed", "创建支付失败："+fmt.Sprint(err))
 		return
 	}
-	a.db.Exec(`UPDATE orders SET provider_ref=? WHERE id=?`, sess.ID, oid)
+	pd, _ := json.Marshal(payStart{URL: sess.URL})
+	a.db.Exec(`UPDATE orders SET provider_ref=?, pay_data=? WHERE id=?`, sess.ID, string(pd), oid)
 	a.audit(u, panelIP(r), "checkout", pr.Name, map[string]any{"order": oid, "usd": pr.PriceUSD})
-	writeJSON(w, 200, map[string]any{"url": sess.URL, "order_id": oid})
+	writeJSON(w, 200, payStart{OrderID: oid, URL: sess.URL})
+}
+
+// checkoutGuard runs the checks every purchase needs; a nil account means the reply was sent.
+func (a *App) checkoutGuard(w http.ResponseWriter, r *http.Request, productID int64) (Product, *Account) {
+	u := currentUser(r)
+	c := a.portal()
+	pr, err := a.productByID(productID)
+	if err != nil || !purchasable(pr) {
+		writeCode(w, 404, "no_product", "商品不存在或不能在线购买")
+		return pr, nil
+	}
+	ac, err := a.account(u.ID)
+	switch {
+	case err != nil:
+		writeErr(w, 500, err.Error())
+	case ac.NeedsOnboarding:
+		writeCode(w, 403, "need_terms", "请先同意服务条款")
+	case ac.Email == "" || !ac.EmailVerified:
+		writeCode(w, 403, "need_verify", "请先验证邮箱")
+	case c.countryBlocked(ac.Country) || c.countryBlocked(requestCountry(r)):
+		writeCode(w, 403, "region_blocked", "很抱歉，本服务暂不向你所在的国家或地区提供")
+	case !rateOK("checkout:"+strconv.FormatInt(u.ID, 10), 10, time.Hour):
+		writeCode(w, 429, "rate_limited", "操作太频繁，请稍后再试")
+	default:
+		return pr, ac
+	}
+	return pr, nil
 }
 
 func stripeLocale(l string) string {
@@ -142,22 +160,43 @@ func stripeLocale(l string) string {
 	return "auto"
 }
 
-func stripeCall(ctx context.Context, secret, path string, form url.Values, out any) error {
-	req, _ := http.NewRequestWithContext(ctx, "POST", stripeAPI+path, strings.NewReader(form.Encode()))
+// stripeErr is an answer from Stripe (as opposed to a network problem, where the outcome is unknown).
+type stripeErr struct {
+	Status            int
+	Code, DeclineCode string
+	Message           string
+}
+
+func (e *stripeErr) Error() string { return fmt.Sprintf("Stripe HTTP %d: %s", e.Status, e.Message) }
+
+func stripeCall(ctx context.Context, method, secret, path string, form url.Values, idem string, out any) error {
+	req, _ := http.NewRequestWithContext(ctx, method, stripeAPI+path, strings.NewReader(form.Encode()))
 	req.SetBasicAuth(secret, "")
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if method == "POST" {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if idem != "" {
+		req.Header.Set("Idempotency-Key", idem)
+	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer res.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	b, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return err
+	}
 	if res.StatusCode >= 300 {
 		var e struct {
-			Error struct{ Message string } `json:"error"`
+			Error struct {
+				Message     string `json:"message"`
+				Code        string `json:"code"`
+				DeclineCode string `json:"decline_code"`
+			} `json:"error"`
 		}
 		json.Unmarshal(b, &e)
-		return fmt.Errorf("Stripe HTTP %d: %s", res.StatusCode, e.Error.Message)
+		return &stripeErr{res.StatusCode, e.Error.Code, e.Error.DeclineCode, e.Error.Message}
 	}
 	return json.Unmarshal(b, out)
 }
@@ -212,6 +251,10 @@ func (a *App) hStripeWebhook(w http.ResponseWriter, r *http.Request) {
 				PaymentStatus     string            `json:"payment_status"`
 				ClientReferenceID string            `json:"client_reference_id"`
 				AmountTotal       int64             `json:"amount_total"`
+				Mode              string            `json:"mode"`
+				Customer          string            `json:"customer"`
+				SetupIntent       string            `json:"setup_intent"`
+				AmountReceived    int64             `json:"amount_received"`
 				Metadata          map[string]string `json:"metadata"`
 			} `json:"object"`
 		} `json:"data"`
@@ -223,6 +266,14 @@ func (a *App) hStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	o := ev.Data.Object
 	switch ev.Type {
 	case "checkout.session.completed", "checkout.session.async_payment_succeeded":
+		if o.Mode == "setup" { // a card saved for automatic purchase
+			if err := a.stripeSetupDone(r.Context(), o.ID, o.Customer, o.SetupIntent); err != nil {
+				a.audit(nil, panelIP(r), "autobuy_setup_failed", o.ID, err.Error())
+				http.Error(w, "setup", 500)
+				return
+			}
+			break
+		}
 		if o.PaymentStatus != "paid" {
 			break // async methods (e.g. konbini) finish later with async_payment_succeeded
 		}
@@ -230,6 +281,24 @@ func (a *App) hStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		if err := a.fulfilOrder(oid, o.ID, o.AmountTotal); err != nil {
 			a.audit(nil, panelIP(r), "order_fulfil_failed", strconv.FormatInt(oid, 10), err.Error())
 			http.Error(w, err.Error(), 500) // Stripe retries
+			return
+		}
+	case "payment_intent.succeeded", "payment_intent.payment_failed":
+		// automatic purchases only; Checkout orders are settled by their session events
+		oid, _ := strconv.ParseInt(o.Metadata["order_id"], 10, 64)
+		var kind, status string
+		if a.db.QueryRow(`SELECT auto_kind,status FROM orders WHERE id=? AND provider='stripe'`, oid).Scan(&kind, &status) != nil || kind == "" {
+			break
+		}
+		if ev.Type == "payment_intent.payment_failed" {
+			if status == "pending" {
+				a.autoFailed(oid, "declined")
+			}
+			break
+		}
+		if err := a.fulfilOrder(oid, o.ID, o.AmountReceived); err != nil {
+			a.audit(nil, panelIP(r), "order_fulfil_failed", strconv.FormatInt(oid, 10), err.Error())
+			http.Error(w, err.Error(), 500)
 			return
 		}
 	case "checkout.session.expired", "checkout.session.async_payment_failed":
@@ -240,10 +309,9 @@ func (a *App) hStripeWebhook(w http.ResponseWriter, r *http.Request) {
 
 // fulfilOrder marks a pending order paid (once) and grants its product as a top-up.
 func (a *App) fulfilOrder(oid int64, ref string, cents int64) error {
-	var uid, pid int64
 	var amount float64
 	var status, savedRef string
-	if err := a.db.QueryRow(`SELECT user_id,product_id,amount_usd,status,provider_ref FROM orders WHERE id=?`, oid).Scan(&uid, &pid, &amount, &status, &savedRef); err != nil {
+	if err := a.db.QueryRow(`SELECT amount_usd,status,provider_ref FROM orders WHERE id=?`, oid).Scan(&amount, &status, &savedRef); err != nil {
 		return fmt.Errorf("order %d not found", oid)
 	}
 	if status == "paid" {
@@ -255,7 +323,19 @@ func (a *App) fulfilOrder(oid int64, ref string, cents int64) error {
 	if cents != int64(math.Round(amount*100)) {
 		return fmt.Errorf("order %d: amount mismatch %d", oid, cents)
 	}
-	res, err := a.db.Exec(`UPDATE orders SET status='paid', paid_at=? WHERE id=? AND status<>'paid'`, time.Now().Unix(), oid)
+	return a.grantOrder(oid)
+}
+
+// grantOrder marks an order paid (exactly once) and grants its product. The caller has already
+// checked the payment.
+func (a *App) grantOrder(oid int64) error {
+	var uid, pid int64
+	var amount float64
+	var name, kind, before string
+	if err := a.db.QueryRow(`SELECT user_id,product_id,amount_usd,product_name,auto_kind,status FROM orders WHERE id=?`, oid).Scan(&uid, &pid, &amount, &name, &kind, &before); err != nil {
+		return fmt.Errorf("order %d not found", oid)
+	}
+	res, err := a.db.Exec(`UPDATE orders SET status='paid', paid_at=?, pay_data='' WHERE id=? AND status IN ('pending','failed')`, time.Now().Unix(), oid)
 	if err != nil {
 		return err
 	}
@@ -265,14 +345,22 @@ func (a *App) fulfilOrder(oid int64, ref string, cents int64) error {
 	pr, err := a.productByID(pid)
 	if err != nil {
 		// product deleted after checkout: grant from the order snapshot
-		pr = Product{ID: pid, PriceUSD: amount}
-		a.db.QueryRow(`SELECT product_name FROM orders WHERE id=?`, oid).Scan(&pr.Name)
+		pr = Product{ID: pid, Name: name, PriceUSD: amount}
 	}
 	if pr.ValidDays <= 0 || pr.ValidDays > maxPrepaidDays {
 		pr.ValidDays = maxPrepaidDays
 	}
-	if err := a.grantPlan(uid, pr, "purchase", fmt.Sprintf("订单 #%d", oid)); err != nil {
+	mode := "purchase"
+	if cur := a.currentPlan(uid); kind == "expiry" && (cur == nil || cur.ExpiresAt > 0 && cur.ExpiresAt < time.Now().Unix()+2*3600) {
+		// a renewal starts a fresh plan: old credits still expire on their own date
+		mode = "replace"
+	}
+	if err := a.grantPlan(uid, pr, mode, fmt.Sprintf("订单 #%d", oid)); err != nil {
+		a.db.Exec(`UPDATE orders SET status=?, paid_at=0 WHERE id=?`, before, oid) // let the gateway's retry grant it
 		return err
+	}
+	if kind != "" {
+		a.autoPaid(uid, oid)
 	}
 	a.audit(&User{ID: uid}, "", "order_paid", strconv.FormatInt(oid, 10), map[string]any{"usd": amount})
 	return nil
@@ -288,10 +376,16 @@ type Order struct {
 	Country     string  `json:"country"`
 	CreatedAt   int64   `json:"created_at"`
 	PaidAt      int64   `json:"paid_at"`
+	Provider    string  `json:"provider"`
+	PayNo       string  `json:"pay_no"`
+	PayAmount   string  `json:"pay_amount"` // in the channel's currency, e.g. "1480 JPY"
+	Auto        string  `json:"auto"`       // "" | expiry | low
+	// how to continue an unpaid order (the customer's own list only)
+	Pay json.RawMessage `json:"pay,omitempty"`
 }
 
 func (a *App) orders(uid int64) []Order {
-	q := `SELECT id,user_id,username,product_name,amount_usd,status,country,created_at,paid_at FROM orders`
+	q := `SELECT id,user_id,username,product_name,amount_usd,status,country,created_at,paid_at,provider,pay_no,pay_currency,pay_minor,auto_kind,pay_data FROM orders`
 	args := []any{}
 	if uid > 0 {
 		q += ` WHERE user_id=? AND status<>'failed'`
@@ -305,7 +399,15 @@ func (a *App) orders(uid int64) []Order {
 	defer rows.Close()
 	for rows.Next() {
 		var o Order
-		rows.Scan(&o.ID, &o.UserID, &o.Username, &o.ProductName, &o.AmountUSD, &o.Status, &o.Country, &o.CreatedAt, &o.PaidAt)
+		var cur, data string
+		var minor int64
+		rows.Scan(&o.ID, &o.UserID, &o.Username, &o.ProductName, &o.AmountUSD, &o.Status, &o.Country, &o.CreatedAt, &o.PaidAt, &o.Provider, &o.PayNo, &cur, &minor, &o.Auto, &data)
+		if cur != "" {
+			o.PayAmount = fmtMinor(minor, currencyDecimals(cur)) + " " + cur
+		}
+		if uid > 0 && o.Status == "pending" && data != "" && time.Now().Unix()-o.CreatedAt < payLinkTTL(data) {
+			o.Pay = json.RawMessage(data)
+		}
 		out = append(out, o)
 	}
 	return out
