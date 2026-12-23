@@ -3,7 +3,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -371,6 +373,25 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 			out = hb
 		}
 		served := false
+		finish := func() {
+			// an answer cut off half way: the caller pays for what was sent, unless the device failed
+			if l.status < 400 && atomic.LoadInt32(&usage.broken) == 1 && r.Context().Err() == nil {
+				l.status, l.errMsg = 502, "设备在回答中途断开"
+			} else if usage.estimate(reqBody) {
+				l.errMsg = hangupNote
+			}
+			l.promptTok, l.complTok = atomic.LoadInt64(&usage.prompt), atomic.LoadInt64(&usage.completion)
+			if l.status == 0 {
+				l.status = 200
+			}
+			go a.writeReqLog(l)
+		}
+		completed := false
+		defer func() { // the proxy panics when an answer is cut off; log it, then let the panic go on
+			if !completed {
+				finish()
+			}
+		}()
 		for i, pick := range cands {
 			dev := pick.dev
 			c, err := a.devices.client(dev.ID)
@@ -459,11 +480,8 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 			l.status, l.errMsg = 502, "没有能连接的设备"
 			openAIError(out, 502, "upstream_error", "模型所在设备暂时不可用，请稍后重试")
 		}
-		l.promptTok, l.complTok = atomic.LoadInt64(&usage.prompt), atomic.LoadInt64(&usage.completion)
-		if l.status == 0 {
-			l.status = 200
-		}
-		go a.writeReqLog(l)
+		completed = true
+		finish()
 	})
 }
 
@@ -572,7 +590,69 @@ func filterModelList(resp *http.Response, allowed ...[]string) error {
 
 // ---------- token usage sniffing ----------
 
-type usageCounter struct{ prompt, completion int64 }
+type usageCounter struct {
+	prompt, completion int64
+	chunks             int64 // streamed pieces of the answer, about one token each
+	broken             int32 // the device failed while answering
+}
+
+const hangupNote = "客户端中途断开，用量按已输出的内容估算"
+
+// estimate fills in the counts of an answer that was cut off: Ollama only reports them in the
+// last chunk. Nothing is charged when the device never sent any part of the answer.
+func (u *usageCounter) estimate(body map[string]any) bool {
+	n := atomic.LoadInt64(&u.chunks)
+	if n == 0 || atomic.LoadInt64(&u.prompt)+atomic.LoadInt64(&u.completion) > 0 {
+		return false
+	}
+	atomic.StoreInt64(&u.completion, n)
+	atomic.StoreInt64(&u.prompt, estimatePromptTokens(body))
+	return true
+}
+
+// estimatePromptTokens: about 4 ASCII characters or 1.5 other characters per token; images are not counted.
+func estimatePromptTokens(body map[string]any) int64 {
+	var ascii, other float64
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case string:
+			for _, r := range x {
+				if r < 128 {
+					ascii++
+				} else {
+					other++
+				}
+			}
+		case []any:
+			for _, y := range x {
+				walk(y)
+			}
+		case []map[string]any:
+			for _, y := range x {
+				walk(y)
+			}
+		case map[string]any:
+			for k, y := range x {
+				if k != "images" && k != "image_url" && k != "role" && k != "type" {
+					walk(y)
+				}
+			}
+		}
+	}
+	for _, k := range []string{"messages", "prompt", "system", "suffix", "tools"} {
+		walk(body[k])
+	}
+	return int64(ascii/4 + other/1.5)
+}
+
+// answerChunk recognises a streamed piece of an answer (OpenAI or Ollama format).
+func answerChunk(payload []byte, sse bool) bool {
+	if sse {
+		return bytes.Contains(payload, []byte(`"choices":[{`))
+	}
+	return bytes.Contains(payload, []byte(`"done":false`))
+}
 
 // usageReader passes the upstream body through line by line, extracting token counts from
 // Ollama native (prompt_eval_count/eval_count) and OpenAI-style ("usage") payloads.
@@ -604,6 +684,9 @@ func (ur *usageReader) Read(p []byte) (int, error) {
 				ur.partial = nil
 			}
 		} else if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				atomic.StoreInt32(&ur.u.broken, 1)
+			}
 			return 0, err
 		}
 	}
@@ -648,6 +731,9 @@ func (ur *usageReader) processLine(line []byte) {
 	if bytes.HasPrefix(t, []byte("data:")) {
 		payload = bytes.TrimSpace(t[5:])
 		isSSE = true
+	}
+	if answerChunk(payload, isSSE) {
+		atomic.AddInt64(&ur.u.chunks, 1)
 	}
 	if len(payload) > 0 && payload[0] == '{' && (bytes.Contains(payload, []byte(`"usage"`)) || bytes.Contains(payload, []byte(`"eval_count"`)) || bytes.Contains(payload, []byte(`"prompt_eval_count"`))) {
 		var m struct {

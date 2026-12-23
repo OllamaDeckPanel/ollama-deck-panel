@@ -61,6 +61,7 @@ func (a *App) recordUserUsage(x userUsage) {
 type ndjsonUsage struct {
 	line          []byte
 	prompt, compl int64
+	chunks        int64
 	errMsg        string
 }
 
@@ -80,6 +81,9 @@ func (n *ndjsonUsage) feed(b []byte) {
 }
 
 func (n *ndjsonUsage) parse(l []byte) {
+	if answerChunk(l, false) {
+		n.chunks++
+	}
 	if !bytes.Contains(l, []byte(`"done":true`)) && !bytes.Contains(l, []byte(`"error"`)) {
 		return
 	}

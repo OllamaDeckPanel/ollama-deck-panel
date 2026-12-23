@@ -1362,6 +1362,9 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		nu.flush()
 		if r.Context().Err() != nil && nu.errMsg == "" {
 			nu.errMsg = "用户中断"
+			if est := (usageCounter{prompt: nu.prompt, completion: nu.compl, chunks: nu.chunks}); est.estimate(body) {
+				nu.prompt, nu.compl, nu.errMsg = est.prompt, est.completion, "用户中断，用量按已输出的内容估算"
+			}
 		}
 		a.recordUserUsage(userUsage{user: u, source: "web", model: logModel, upstream: upstream, device: used.dev.ID, ip: panelIP(r), path: "/api/chat",
 			status: status, start: start, prompt: nu.prompt, complete: nu.compl, errMsg: nu.errMsg})
