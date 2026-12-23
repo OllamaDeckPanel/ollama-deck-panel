@@ -21,7 +21,7 @@ export default function Backup() {
   return (
     <div className="card">
       <h3>数据库备份（Cloudflare R2）</h3>
-      <p className="small muted">把所有数据（用户、密钥、设备、设置、对话、审计日志，以及解密这些数据用的主密钥）打包、压缩，再用你设置的密码加密（AES-256-GCM）后上传。R2 上只有密文，丢了密码就无法恢复。SQLite 和 PostgreSQL 都可以用，也能跨数据库恢复。</p>
+      <p className="small muted">把所有数据（用户、密钥、设备、设置、对话、审计日志、套餐、订单、支付渠道、自动购买、第三方登录绑定、企业账户，以及解密这些数据用的主密钥）打包、压缩，再用你设置的密码加密（AES-256-GCM）后上传。R2 上只有密文，丢了密码就无法恢复。SQLite 和 PostgreSQL 都可以用，也能跨数据库恢复。</p>
       <div className="grid2">
         <Field label="Endpoint" hint="R2 → 概述 → S3 API，形如 https://<账户ID>.r2.cloudflarestorage.com"><input value={s.endpoint} onChange={e => setS({ ...s, endpoint: e.target.value })} placeholder="https://xxxx.r2.cloudflarestorage.com" /></Field>
         <Field label="Bucket"><input value={s.bucket} onChange={e => setS({ ...s, bucket: e.target.value })} /></Field>
@@ -75,9 +75,10 @@ function Restore({ objKey, onClose }: { objKey: string; onClose: () => void }) {
     <Modal title="从备份恢复" onClose={onClose}>
       {needTotp ? <TotpGate reason="恢复或导出备份" onDone={() => { setNeedTotp(false); go() }} /> : done ? <>
         <div className="alert ok">{done.message}</div>
+        {done.notes?.map((n: string) => <div key={n} className="alert warn small">{n}</div>)}
         <button onClick={() => location.reload()}>重新登录</button>
       </> : <>
-        <div className="alert warn small">会用 <code>{objKey}</code> 覆盖当前所有数据（用户、密钥、设备、设置……）。恢复前会自动把当前数据再备份一份到 R2，可以随时恢复回来。</div>
+        <div className="alert warn small">会用 <code>{objKey}</code> 覆盖当前所有数据（用户、密钥、设备、设置、套餐、订单……）。恢复前会自动把当前数据再备份一份到 R2，可以随时恢复回来。</div>
         <Field label="备份加密密码" hint="留空使用已保存的密码"><input type="password" value={pass} onChange={e => setPass(e.target.value)} /></Field>
         <Field label="输入 RESTORE 确认"><input value={confirmTxt} onChange={e => setConfirm(e.target.value)} /></Field>
         {err && <div className="alert err">{err}</div>}
