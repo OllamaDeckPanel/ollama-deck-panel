@@ -20,9 +20,10 @@ func TestIsUpdate(t *testing.T) {
 		{"v0.10.0", "0.9.9", true},
 		{"v0.10.0", "0.10.0", false},
 		{"v0.9.0", "0.10.0", false},
-		{"v0.11.0-commercial", "0.10.0", false}, // never cross channels
-		{"v0.11.0", "0.10.0-commercial", false},
-		{"v0.11.0-commercial", "0.10.0-commercial", true},
+		{"v0.12.0", "0.11.0-commercial", true}, // the former commercial edition moves to the only one
+		{"v0.11.0", "0.11.0-commercial", false},
+		{"v0.12.0-commercial", "0.11.0", false}, // never the other way round
+		{"v0.12.0-commercial", "0.11.0-commercial", false},
 		{"v0.11.0-rc1", "0.10.0", false},
 		{"v0.11.0/../../x", "0.10.0", false},
 		{"0.11.0", "0.10.0", false},
@@ -93,7 +94,7 @@ func TestUpdateCheckAndApply(t *testing.T) {
 		t.Errorf("release without files: %d", code)
 	}
 	if code, _, _ := admin.do("POST", "/panel/api/update/apply", map[string]string{"tag": "v99.1.0-commercial"}); code != 400 {
-		t.Errorf("other channel: %d", code)
+		t.Errorf("former commercial edition: %d", code)
 	}
 }
 

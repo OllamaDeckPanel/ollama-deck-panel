@@ -6,7 +6,7 @@ import Markdown from './Markdown'
 type Release = { tag: string; published_at: string; url: string; notes: string; ready: boolean }
 type Status = { state: 'running' | 'success' | 'failed' | 'rolled_back'; step: string; progress: number; from: string; to: string; error?: string; log: string[] | null; started_at: number; finished_at?: number }
 type Info = {
-  version: string; channel: 'main' | 'commercial'; container: boolean
+  version: string; container: boolean
   check: { checked_at: number; error: string; newer: Release[] | null }
   settings: { auto_check: boolean; notify: boolean }
   status: Status | null; running_tasks: number; quick_panel: boolean
@@ -55,7 +55,7 @@ export default function Updates({ onInfo }: { onInfo: (u: Info) => void }) {
       <div className="card">
         <div className="row between wrap">
           <div>
-            <h3 style={{ marginBottom: 6 }}>OllamaDeck v{d.version} <Badge kind="muted">{d.channel === 'commercial' ? '商用版' : '正式版'}</Badge></h3>
+            <h3 style={{ marginBottom: 6 }}>OllamaDeck v{d.version}</h3>
             <div className="small muted">
               {latest ? <>有新版本 <b>{latest.tag}</b>，发布于 {pubDate(latest.published_at)}</>
                 : d.check.checked_at && !d.check.error ? '已是最新版本' : '还没有检查结果'}

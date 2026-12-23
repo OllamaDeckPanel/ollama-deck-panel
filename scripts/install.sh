@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 # OllamaDeck installer for Ubuntu 22.04+ / Debian 12+ (amd64 / arm64). Works on CPU-only machines,
 # and inside Docker containers without systemd (e.g. Vast.ai instances) - "container mode".
-# One-liner (downloads the latest GitHub Release of this machine's channel):
+# One-liner (downloads the latest GitHub Release):
 #   curl -fsSL https://raw.githubusercontent.com/OllamaDeckPanel/ollama-deck-panel/main/scripts/install.sh | sudo bash
-# Channels: main (tags vX.Y.Z, the default) and commercial (tags vX.Y.Z-commercial, pre-releases).
-# The channel is saved in /etc/ollamadeck/ollamadeck.env (OLLAMADECK_CHANNEL), so re-running the same
-# one-liner later updates within the same channel. Switch with --channel main|commercial.
+# Re-run the same one-liner to update; data and settings are kept.
 #   curl -fsSL .../install.sh | sudo bash -s -- --port 9090 --no-lan
 # Or run inside an extracted release folder:
 #   sudo ./install.sh [--port 9090] [--bind 0.0.0.0] [--lan-port 8081 | --no-lan]
@@ -23,7 +21,7 @@ SKIP_OLLAMA=0
 SKIP_CF=0
 PROXY=""
 ODK_VERSION="latest"
-CHANNEL=""     # main | commercial; empty = keep this machine's channel (main on a fresh install)
+CHANNEL=""     # former editions, ignored
 REPO="${OLLAMADECK_REPO:-OllamaDeckPanel/ollama-deck-panel}"
 UNINSTALL=0
 PURGE=0
@@ -67,34 +65,20 @@ while [ $# -gt 0 ]; do
     --manager) MANAGER=1; SKIP_OLLAMA=1; shift ;;
     --sqlite) DB_MODE=sqlite; shift ;;
     --postgres) DB_MODE=postgres; DB_URL="$2"; shift 2 ;;
-    -h|--help) echo "用法: install.sh [--manager] [--sqlite | --postgres URL] [--port N] [--bind ADDR] [--lan-port N|--no-lan] [--skip-ollama] [--skip-cloudflared] [--proxy URL] [--channel main|commercial] [--version vX.Y.Z[-commercial]] [--no-quick-tunnel] [--container] [--uninstall [--purge]]"; exit 0 ;;
+    -h|--help) echo "用法: install.sh [--manager] [--sqlite | --postgres URL] [--port N] [--bind ADDR] [--lan-port N|--no-lan] [--skip-ollama] [--skip-cloudflared] [--proxy URL] [--version vX.Y.Z] [--no-quick-tunnel] [--container] [--uninstall [--purge]]"; exit 0 ;;
     *) die "未知参数: $1" ;;
   esac
 done
 
 [ "$(id -u)" -eq 0 ] || die "请用 root 运行：sudo $0 $*"
 
-# ---------- release channel ----------
-# A version string ending in -commercial belongs to the commercial channel, anything else to main.
-channel_of() { case "$1" in *-commercial) echo commercial ;; *) echo main ;; esac; }
-case "$CHANNEL" in ""|main|commercial) ;; *) die "--channel 只能是 main 或 commercial" ;; esac
-SAVED_CHANNEL=""
-if [ -f "$ETC/ollamadeck.env" ]; then
-  SAVED_CHANNEL=$(sed -n 's/^OLLAMADECK_CHANNEL=//p' "$ETC/ollamadeck.env" | tail -1)
-fi
-if [ -z "$SAVED_CHANNEL" ] && [ -x "$BIN" ]; then
-  # installed before channels existed: go by the installed version
-  SAVED_CHANNEL=$(channel_of "$("$BIN" version 2>/dev/null || true)")
+# There is one edition now. Machines that ran the former commercial edition (vX.Y.Z-commercial) move to
+# it with a plain re-run; --channel is still accepted so that old install commands keep working.
+if [ -n "$CHANNEL" ]; then
+  c_yellow "提示：正式版和商用版已合并成一个版本，--channel 不再需要，已忽略。"
 fi
 if [ "$ODK_VERSION" != latest ]; then
   case "$ODK_VERSION" in v*) ;; *) ODK_VERSION="v$ODK_VERSION" ;; esac
-  VCH=$(channel_of "$ODK_VERSION")
-  [ -n "$CHANNEL" ] && [ "$CHANNEL" != "$VCH" ] && die "--version $ODK_VERSION 属于 $VCH 版本线，与 --channel $CHANNEL 不一致"
-  CHANNEL=$VCH
-fi
-CHANNEL=${CHANNEL:-${SAVED_CHANNEL:-main}}
-if [ -n "$SAVED_CHANNEL" ] && [ "$SAVED_CHANNEL" != "$CHANNEL" ]; then
-  c_yellow "注意：这台机器原来是 $SAVED_CHANNEL 版本线，这次将切换到 $CHANNEL。"
 fi
 
 # systemd host, or a container without systemd (Docker / Vast.ai / RunPod ...)
@@ -183,15 +167,10 @@ if [ -n "$HERE" ] && [ -f "$HERE/ollamadeck-linux-$ARCH" ]; then
 else
   command -v curl >/dev/null || { apt-get update -q && apt-get install -y -q curl ca-certificates; }
   if [ "$ODK_VERSION" = "latest" ]; then
-    # newest release of this channel (the API lists newest first; drafts are not visible)
-    if [ "$CHANNEL" = commercial ]; then PAT='^v[0-9]+\.[0-9]+\.[0-9]+-commercial$'; else PAT='^v[0-9]+\.[0-9]+\.[0-9]+$'; fi
+    # newest vX.Y.Z release (the API lists newest first; drafts are not visible)
     TAG=$(curl -fsSL --retry 3 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/releases?per_page=50" 2>/dev/null \
-      | grep -oE '"tag_name": *"[^"]+"' | sed -E 's/.*"([^"]+)"$/\1/' | grep -E "$PAT" | head -1 || true)
-    if [ -n "$TAG" ]; then
-      ODK_VERSION=$TAG
-    elif [ "$CHANNEL" = commercial ]; then
-      die "没有找到商用版（*-commercial）的 Release。请用 --version vX.Y.Z-commercial 指定版本，或检查能否访问 api.github.com"
-    fi
+      | grep -oE '"tag_name": *"[^"]+"' | sed -E 's/.*"([^"]+)"$/\1/' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+    if [ -n "$TAG" ]; then ODK_VERSION=$TAG; fi
   fi
   if [ "$ODK_VERSION" = "latest" ]; then
     BASE="https://github.com/$REPO/releases/latest/download"
@@ -275,9 +254,7 @@ set_env() { # set_env KEY VALUE: add or replace a line in the env file
   if grep -q "^$1=" "$ETC/ollamadeck.env"; then sed -i "s|^$1=.*|$1=$2|" "$ETC/ollamadeck.env"; else echo "$1=$2" >> "$ETC/ollamadeck.env"; fi
 }
 if [ "$MODE" = container ]; then set_env OLLAMADECK_MANAGE_OLLAMA 1; else set_env OLLAMADECK_MANAGE_OLLAMA 0; fi
-# remember the release channel so a later plain re-run updates within it
-INSTALLED_CHANNEL=$(channel_of "$("$BIN" version 2>/dev/null || true)")
-set_env OLLAMADECK_CHANNEL "$INSTALLED_CHANNEL"
+sed -i '/^OLLAMADECK_CHANNEL=/d' "$ETC/ollamadeck.env" # written while there were two editions
 # open a temporary trycloudflare.com URL for the panel on first start (can be turned off in the panel)
 if [ "$QUICK" -eq 1 ]; then set_env OLLAMADECK_QUICK_TUNNEL 1; else set_env OLLAMADECK_QUICK_TUNNEL 0; fi
 # manager-only install (separate VPS): no local Ollama, models run on remote devices
@@ -450,7 +427,7 @@ echo
 c_green "======================================================"
 c_green " OllamaDeck 安装完成"
 c_green "======================================================"
-echo " 版本: $("$BIN" version)（$INSTALLED_CHANNEL 版本线）。以后更新重新运行同一条安装命令即可，会留在这个版本线。"
+echo " 版本: $("$BIN" version)。以后更新：在后台「系统更新」点一键更新，或重新运行同一条安装命令。"
 if [ -n "$QUICK_URL" ]; then
   c_green " 临时面板地址（Cloudflare，无需开放端口）:"
   echo "   $QUICK_URL${CODE:+/?code=$CODE}"
