@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"strings"
@@ -239,12 +240,12 @@ func (a *App) hEmbedTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "参数错误")
 		return
 	}
-	if !modelAllowed(u.AllowedModels, in.Model) {
+	picks, rt, perr := a.pickModel(a.userViewer(u), in.Model)
+	if errors.Is(perr, errModelForbidden) {
 		writeErr(w, 403, "你没有权限使用这个模型")
 		return
 	}
-	devs, _ := a.route(in.Model, a.userGroups(u))
-	if len(devs) == 0 {
+	if len(picks) == 0 {
 		writeErr(w, 404, "没有在线设备上有这个模型")
 		return
 	}
@@ -252,31 +253,28 @@ func (a *App) hEmbedTest(w http.ResponseWriter, r *http.Request) {
 		Embeddings      [][]float64 `json:"embeddings"`
 		PromptEvalCount int64       `json:"prompt_eval_count"`
 	}
-	var lastErr error
-	var used *Device
 	start := time.Now()
-	for _, d := range devs {
-		c, err := a.devices.client(d.ID)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if lastErr = c.doLong(r.Context(), "POST", "/api/embed", map[string]any{"model": in.Model, "input": in.Input}, &res); lastErr == nil {
-			used = d
-			break
+	used, lastErr := a.callModel(picks, func(c *OllamaClient, p modelPick) error {
+		return c.doLong(r.Context(), "POST", "/api/embed", map[string]any{"model": p.model, "input": in.Input}, &res)
+	})
+	logModel, upstream := in.Model, ""
+	if rt != nil {
+		logModel = rt.Name
+		if used != nil {
+			upstream = used.model
 		}
 	}
 	if used == nil {
-		msg := "调用失败"
-		if lastErr != nil {
-			msg = lastErr.Error()
+		msg := lastErr.Error()
+		if rt != nil && rt.RealNames == realBlock && !u.isAdmin() {
+			msg = "模型 " + rt.Name + " 暂时不可用，请稍后重试"
 		}
-		a.recordUserUsage(userUsage{user: u, source: "web", model: in.Model, ip: panelIP(r), path: "/api/embed", status: 502, start: start, errMsg: msg})
+		a.recordUserUsage(userUsage{user: u, source: "web", model: logModel, route: rt != nil, ip: panelIP(r), path: "/api/embed", status: 502, start: start, errMsg: msg})
 		writeErr(w, 502, msg)
 		return
 	}
-	a.recordUserUsage(userUsage{user: u, source: "web", model: in.Model, device: used.ID, ip: panelIP(r), path: "/api/embed", start: start, prompt: res.PromptEvalCount})
-	out := map[string]any{"device": used.Name, "ms": time.Since(start).Milliseconds(), "count": len(res.Embeddings)}
+	a.recordUserUsage(userUsage{user: u, source: "web", model: logModel, upstream: upstream, device: used.dev.ID, ip: panelIP(r), path: "/api/embed", start: start, prompt: res.PromptEvalCount})
+	out := map[string]any{"device": used.dev.Name, "ms": time.Since(start).Milliseconds(), "count": len(res.Embeddings)}
 	if len(res.Embeddings) > 0 {
 		out["dims"] = len(res.Embeddings[0])
 		prev := res.Embeddings[0]

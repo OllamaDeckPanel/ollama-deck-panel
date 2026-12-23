@@ -416,6 +416,117 @@ CREATE TABLE IF NOT EXISTS backups(
   status TEXT NOT NULL,
   error TEXT NOT NULL DEFAULT '',
   trigger_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS user_identities(
+  id {{ID}},
+  user_id {{INT}} NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  created_at {{INT}} NOT NULL,
+  UNIQUE(provider, subject)
+);
+CREATE TABLE IF NOT EXISTS email_tokens(
+  token_hash TEXT PRIMARY KEY,
+  user_id {{INT}} NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  purpose TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  expires_at {{INT}} NOT NULL,
+  created_at {{INT}} NOT NULL
+);
+CREATE TABLE IF NOT EXISTS orders(
+  id {{ID}},
+  user_id {{INT}} NOT NULL,
+  username TEXT NOT NULL DEFAULT '',
+  product_id {{INT}} NOT NULL,
+  product_name TEXT NOT NULL,
+  amount_usd {{REAL}} NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  provider TEXT NOT NULL DEFAULT 'stripe',
+  provider_ref TEXT NOT NULL DEFAULT '',
+  country TEXT NOT NULL DEFAULT '',
+  ip TEXT NOT NULL DEFAULT '',
+  created_at {{INT}} NOT NULL,
+  paid_at {{INT}} NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at);
+CREATE TABLE IF NOT EXISTS pay_channels(
+  id {{ID}},
+  slug TEXT NOT NULL UNIQUE,
+  file TEXT NOT NULL,
+  enabled {{INT}} NOT NULL DEFAULT 0,
+  display_name TEXT NOT NULL DEFAULT '',
+  rate {{REAL}} NOT NULL DEFAULT 0,
+  min_usd {{REAL}} NOT NULL DEFAULT 0,
+  max_usd {{REAL}} NOT NULL DEFAULT 0,
+  sort {{INT}} NOT NULL DEFAULT 0,
+  params TEXT NOT NULL DEFAULT '{}',
+  created_at {{INT}} NOT NULL,
+  updated_at {{INT}} NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS auto_buy(
+  id {{ID}},
+  user_id {{INT}} NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'off',
+  channel TEXT NOT NULL DEFAULT '',
+  product_id {{INT}} NOT NULL DEFAULT 0,
+  terms TEXT NOT NULL DEFAULT '',
+  on_expiry {{INT}} NOT NULL DEFAULT 0,
+  on_low {{INT}} NOT NULL DEFAULT 0,
+  threshold_pct {{INT}} NOT NULL DEFAULT 10,
+  cap_usd {{REAL}} NOT NULL DEFAULT 0,
+  token_enc TEXT NOT NULL DEFAULT '',
+  token_label TEXT NOT NULL DEFAULT '',
+  setup_ref TEXT NOT NULL DEFAULT '',
+  consent_at {{INT}} NOT NULL DEFAULT 0,
+  fails {{INT}} NOT NULL DEFAULT 0,
+  next_try {{INT}} NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  noticed {{INT}} NOT NULL DEFAULT 0,
+  updated_at {{INT}} NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS billing_accounts(
+  id {{ID}},
+  user_id {{INT}} NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  company TEXT NOT NULL,
+  country TEXT NOT NULL,
+  address TEXT NOT NULL DEFAULT '',
+  invoice_no TEXT NOT NULL DEFAULT '',
+  contact TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  website TEXT NOT NULL DEFAULT '',
+  use_case TEXT NOT NULL DEFAULT '',
+  monthly_volume TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  credit_limit_usd {{REAL}} NOT NULL DEFAULT 0,
+  price_per_mtok {{REAL}} NOT NULL DEFAULT 0,
+  review_note TEXT NOT NULL DEFAULT '',
+  reviewed_by TEXT NOT NULL DEFAULT '',
+  reviewed_at {{INT}} NOT NULL DEFAULT 0,
+  created_at {{INT}} NOT NULL,
+  updated_at {{INT}} NOT NULL
+);
+CREATE TABLE IF NOT EXISTS postpaid_statements(
+  id {{ID}},
+  account_id {{INT}} NOT NULL REFERENCES billing_accounts(id) ON DELETE CASCADE,
+  month TEXT NOT NULL,
+  tokens {{INT}} NOT NULL DEFAULT 0,
+  amount_usd {{REAL}} NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'issued',
+  created_at {{INT}} NOT NULL,
+  paid_at {{INT}} NOT NULL DEFAULT 0,
+  UNIQUE(account_id, month)
+);
+CREATE TABLE IF NOT EXISTS model_licenses(
+  id {{ID}},
+  pattern TEXT NOT NULL UNIQUE,
+  license TEXT NOT NULL DEFAULT '',
+  commercial_ok {{INT}} NOT NULL DEFAULT 0,
+  url TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_at {{INT}} NOT NULL
 )
 `
 
@@ -453,7 +564,32 @@ var migrations = []struct{ table, col, def string }{
 	{"audit_logs", "prev_hash", "TEXT NOT NULL DEFAULT ''"},
 	{"audit_logs", "hash", "TEXT NOT NULL DEFAULT ''"},
 	{"devices", "ssh_hardened", "{{INT}} NOT NULL DEFAULT 0"},
+	// v0.9: self-service customers
+	{"users", "email", "TEXT NOT NULL DEFAULT ''"},
+	{"users", "email_verified", "{{INT}} NOT NULL DEFAULT 0"},
+	{"users", "display_name", "TEXT NOT NULL DEFAULT ''"},
+	{"users", "locale", "TEXT NOT NULL DEFAULT ''"},
+	{"users", "country", "TEXT NOT NULL DEFAULT ''"},
+	{"users", "signup_source", "TEXT NOT NULL DEFAULT ''"},
+	{"users", "terms_version", "TEXT NOT NULL DEFAULT ''"},
+	{"users", "terms_at", "{{INT}} NOT NULL DEFAULT 0"},
+	{"users", "marketing_ok", "{{INT}} NOT NULL DEFAULT 0"},
+	// v0.10: payment files and automatic purchase
+	{"orders", "pay_no", "TEXT NOT NULL DEFAULT ''"},
+	{"orders", "pay_currency", "TEXT NOT NULL DEFAULT ''"},
+	{"orders", "pay_minor", "{{INT}} NOT NULL DEFAULT 0"},
+	{"orders", "pay_data", "TEXT NOT NULL DEFAULT ''"},
+	{"orders", "auto_kind", "TEXT NOT NULL DEFAULT ''"},
+	{"orders", "save_method", "{{INT}} NOT NULL DEFAULT 0"},
+	{"orders", "checks", "{{INT}} NOT NULL DEFAULT 0"},
+	{"orders", "checked_at", "{{INT}} NOT NULL DEFAULT 0"},
+	{"user_plans", "used_before", "{{INT}} NOT NULL DEFAULT 0"},
+	// v0.10: the real model behind a route name
+	{"request_logs", "upstream_model", "TEXT NOT NULL DEFAULT ''"},
 }
+
+// indexes on columns added by migrations
+const postMigrate = `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email<>''`
 
 func (d *DB) fill(s string) string {
 	if d.pg {
@@ -480,6 +616,9 @@ func (d *DB) migrate() error {
 			return fmt.Errorf("migrate %s.%s: %w", m.table, m.col, err)
 		}
 	}
+	if _, err := d.DB.Exec(postMigrate); err != nil {
+		return fmt.Errorf("migrate index: %w", err)
+	}
 	return nil
 }
 
@@ -487,7 +626,8 @@ func (d *DB) migrate() error {
 func copyAll(src, dst *DB) (map[string]int, error) {
 	tables := []string{"users", "settings", "device_groups", "devices", "api_keys", "sessions", "ip_rules", "request_logs",
 		"usage_daily", "audit_logs", "model_meta", "model_stats", "bench_results", "conversations", "memories", "vast_rentals", "security_events", "telegram_links",
-		"usage_user_daily", "model_marks", "model_library", "domains", "sec_baselines", "inspections", "backups", "products", "user_plans"}
+		"usage_user_daily", "model_marks", "model_library", "domains", "sec_baselines", "inspections", "backups", "products", "user_plans",
+		"user_identities", "email_tokens", "orders", "pay_channels", "auto_buy", "billing_accounts", "postpaid_statements", "model_licenses"}
 	var n int
 	if err := dst.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err == nil && n > 0 {
 		return nil, fmt.Errorf("目标 PostgreSQL 里已经有 %d 个用户，为避免覆盖已停止迁移", n)
@@ -532,7 +672,7 @@ func copyAll(src, dst *DB) (map[string]int, error) {
 		}
 		rows.Close()
 		// move the sequence past copied ids
-		if t != "settings" && t != "sessions" && t != "usage_daily" && t != "usage_user_daily" && t != "model_meta" && t != "model_stats" {
+		if t != "settings" && t != "sessions" && t != "email_tokens" && t != "usage_daily" && t != "usage_user_daily" && t != "model_meta" && t != "model_stats" {
 			tx.Exec("SELECT setval(pg_get_serial_sequence('" + t + "','id'), COALESCE((SELECT MAX(id) FROM " + t + "),0)+1, false)")
 		}
 	}

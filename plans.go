@@ -44,6 +44,7 @@ type UserPlan struct {
 	Status       string  `json:"status"`     // active | ended
 	Note         string  `json:"note"`
 	CreatedAt    int64   `json:"created_at"`
+	UsedBefore   int64   `json:"-"` // tokens already used on the start day, before this plan began
 	// filled when read
 	Used         int64 `json:"used"`
 	UsedMonth    int64 `json:"used_month"`
@@ -53,11 +54,11 @@ type UserPlan struct {
 	MonthLimited bool  `json:"month_limited"`
 }
 
-const planCols = `p.id,p.user_id,COALESCE(u.username,''),p.product_id,p.product_name,p.token_quota,p.monthly_quota,p.price_usd,p.starts_at,p.expires_at,p.status,p.note,p.created_at`
+const planCols = `p.id,p.user_id,COALESCE(u.username,''),p.product_id,p.product_name,p.token_quota,p.monthly_quota,p.price_usd,p.starts_at,p.expires_at,p.status,p.note,p.created_at,p.used_before`
 
 func scanPlan(row interface{ Scan(...any) error }) (*UserPlan, error) {
 	var p UserPlan
-	err := row.Scan(&p.ID, &p.UserID, &p.Username, &p.ProductID, &p.ProductName, &p.TokenQuota, &p.MonthlyQuota, &p.PriceUSD, &p.StartsAt, &p.ExpiresAt, &p.Status, &p.Note, &p.CreatedAt)
+	err := row.Scan(&p.ID, &p.UserID, &p.Username, &p.ProductID, &p.ProductName, &p.TokenQuota, &p.MonthlyQuota, &p.PriceUSD, &p.StartsAt, &p.ExpiresAt, &p.Status, &p.Note, &p.CreatedAt, &p.UsedBefore)
 	return &p, err
 }
 
@@ -70,12 +71,14 @@ func (a *App) tokensSince(uid int64, day string) int64 {
 
 func (a *App) fillPlan(p *UserPlan) {
 	now := time.Now()
-	p.Used = a.tokensSince(p.UserID, time.Unix(p.StartsAt, 0).Format("2006-01-02"))
+	// usage is kept per day, so leave out what the start day already had before the plan began
+	p.Used = max(0, a.tokensSince(p.UserID, time.Unix(p.StartsAt, 0).Format("2006-01-02"))-p.UsedBefore)
 	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.Local)
-	if month.Unix() < p.StartsAt {
-		month = time.Unix(p.StartsAt, 0)
+	if month.Unix() <= p.StartsAt {
+		p.UsedMonth = p.Used
+	} else {
+		p.UsedMonth = a.tokensSince(p.UserID, month.Format("2006-01-02"))
 	}
-	p.UsedMonth = a.tokensSince(p.UserID, month.Format("2006-01-02"))
 	if p.ExpiresAt > 0 {
 		p.Expired = now.Unix() >= p.ExpiresAt
 		p.DaysLeft = int((p.ExpiresAt - now.Unix() + 86399) / 86400)
@@ -135,10 +138,20 @@ func (a *App) planAllows(uid int64) error {
 	var role string
 	a.db.QueryRow(`SELECT role FROM users WHERE id=?`, uid).Scan(&role)
 	if role != "admin" {
-		p := a.currentPlan(uid)
+		err = a.accountGate(uid)
+		var p *UserPlan
+		postpaid := false
+		if err == nil {
+			postpaid, err = a.postpaidAllows(uid)
+		}
+		if err == nil && !postpaid {
+			p = a.currentPlan(uid)
+		}
 		switch {
+		case err != nil || postpaid:
 		case p == nil:
-			if a.getSetting("plans_enforce") == "1" {
+			// self-registered customers always need a plan or an approved postpaid account
+			if a.getSetting("plans_enforce") == "1" || a.isCustomer(uid) {
 				err = errPlanNone
 			}
 		case p.Expired:
@@ -156,7 +169,10 @@ func (a *App) planAllows(uid int64) error {
 }
 
 func planStatus(err error) int {
-	if err == errPlanNone || err == errPlanExpired {
+	if err == errEmailUnverified || err == errTermsNeeded || err == errPostpaidSuspended {
+		return 403
+	}
+	if err == errPlanNone || err == errPlanExpired || err == errPostpaidLimit {
 		return 402
 	}
 	return 429
@@ -295,9 +311,8 @@ func (a *App) hPlanGrant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	var pr Product
-	if err := a.db.QueryRow(`SELECT id,name,token_quota,monthly_quota,valid_days,price_usd FROM products WHERE id=?`, in.ProductID).
-		Scan(&pr.ID, &pr.Name, &pr.TokenQuota, &pr.MonthlyQuota, &pr.ValidDays, &pr.PriceUSD); err != nil {
+	pr, err := a.productByID(in.ProductID)
+	if err != nil {
 		writeErr(w, 404, "商品不存在")
 		return
 	}
@@ -305,16 +320,40 @@ func (a *App) hPlanGrant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "用户不存在")
 		return
 	}
+	if err := a.grantPlan(in.UserID, pr, in.Mode, in.Note); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	invalidatePlanCache(in.UserID)
+	a.audit(currentUser(r), panelIP(r), "plan_grant", strconv.FormatInt(in.UserID, 10), in)
+	writeJSON(w, 200, a.currentPlan(in.UserID))
+}
+
+func (a *App) productByID(id int64) (Product, error) {
+	var pr Product
+	err := a.db.QueryRow(`SELECT id,name,description,token_quota,monthly_quota,valid_days,price_usd,enabled FROM products WHERE id=?`, id).
+		Scan(&pr.ID, &pr.Name, &pr.Description, &pr.TokenQuota, &pr.MonthlyQuota, &pr.ValidDays, &pr.PriceUSD, &pr.Enabled)
+	return pr, err
+}
+
+// grantPlan gives a product to a user.
+//   - replace: ends the current plan and starts a new one
+//   - renew: adds the product's days and quota on top of the current plan (keeps used tokens)
+//   - purchase: a paid top-up; adds the quota, and the expiry becomes the later of the current
+//     one and now + the product's days, so credits are never valid longer than the product says
+func (a *App) grantPlan(uid int64, pr Product, mode, note string) error {
 	now := time.Now()
-	cur := a.currentPlan(in.UserID)
-	if in.Mode == "renew" && cur != nil {
+	cur := a.currentPlan(uid)
+	defer invalidatePlanCache(uid)
+	if cur != nil && (mode == "renew" || (mode == "purchase" && !cur.Expired)) {
 		exp := cur.ExpiresAt
 		if pr.ValidDays > 0 {
-			base := exp
-			if base < now.Unix() {
-				base = now.Unix()
+			if mode == "renew" {
+				base := max(exp, now.Unix())
+				exp = base + int64(pr.ValidDays)*86400
+			} else if exp > 0 {
+				exp = max(exp, now.Unix()+int64(pr.ValidDays)*86400)
 			}
-			exp = base + int64(pr.ValidDays)*86400
 		} else {
 			exp = 0
 		}
@@ -324,24 +363,20 @@ func (a *App) hPlanGrant(w http.ResponseWriter, r *http.Request) {
 		} else {
 			quota = 0
 		}
-		note := strings.TrimSpace(cur.Note + " | 续费 " + pr.Name + " " + now.Format("2006-01-02"))
-		a.db.Exec(`UPDATE user_plans SET expires_at=?, token_quota=?, monthly_quota=?, price_usd=price_usd+?, note=? WHERE id=?`,
-			exp, quota, max(cur.MonthlyQuota, pr.MonthlyQuota), pr.PriceUSD, note, cur.ID)
-	} else {
-		a.db.Exec(`UPDATE user_plans SET status='ended' WHERE user_id=? AND status='active'`, in.UserID)
-		exp := int64(0)
-		if pr.ValidDays > 0 {
-			exp = now.Unix() + int64(pr.ValidDays)*86400
-		}
-		if _, err := a.db.Exec(`INSERT INTO user_plans(user_id,product_id,product_name,token_quota,monthly_quota,price_usd,starts_at,expires_at,status,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			in.UserID, pr.ID, pr.Name, pr.TokenQuota, pr.MonthlyQuota, pr.PriceUSD, now.Unix(), exp, "active", strings.TrimSpace(in.Note), now.Unix()); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		label := map[string]string{"renew": "续费", "purchase": "购买"}[mode]
+		n := strings.TrimSpace(cur.Note + " | " + label + " " + pr.Name + " " + now.Format("2006-01-02") + " " + strings.TrimSpace(note))
+		_, err := a.db.Exec(`UPDATE user_plans SET expires_at=?, token_quota=?, monthly_quota=?, price_usd=price_usd+?, note=? WHERE id=?`,
+			exp, quota, max(cur.MonthlyQuota, pr.MonthlyQuota), pr.PriceUSD, n, cur.ID)
+		return err
 	}
-	invalidatePlanCache(in.UserID)
-	a.audit(currentUser(r), panelIP(r), "plan_grant", strconv.FormatInt(in.UserID, 10), in)
-	writeJSON(w, 200, a.currentPlan(in.UserID))
+	a.db.Exec(`UPDATE user_plans SET status='ended' WHERE user_id=? AND status='active'`, uid)
+	exp := int64(0)
+	if pr.ValidDays > 0 {
+		exp = now.Unix() + int64(pr.ValidDays)*86400
+	}
+	_, err := a.db.Exec(`INSERT INTO user_plans(user_id,product_id,product_name,token_quota,monthly_quota,price_usd,starts_at,expires_at,status,note,created_at,used_before) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		uid, pr.ID, pr.Name, pr.TokenQuota, pr.MonthlyQuota, pr.PriceUSD, now.Unix(), exp, "active", strings.TrimSpace(note), now.Unix(), a.tokensSince(uid, now.Format("2006-01-02")))
+	return err
 }
 
 // hPlanUpdate lets the admin adjust a plan by hand (expiry, quotas, note) or end it.
@@ -414,8 +449,35 @@ func (a *App) hMyHome(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := a.planAllows(u.ID); err != nil {
 		out["blocked"] = err.Error()
+		out["blocked_code"] = planErrCode(err)
+	}
+	if b := a.billingAccount(u.ID); b != nil && (b.Status == "approved" || b.Status == "suspended") {
+		out["postpaid"] = b
 	}
 	writeJSON(w, 200, out)
+}
+
+// planErrCode names a planAllows error for the translated customer pages.
+func planErrCode(err error) string {
+	switch err {
+	case errPlanNone:
+		return "plan_none"
+	case errPlanExpired:
+		return "plan_expired"
+	case errPlanExhausted:
+		return "plan_exhausted"
+	case errPlanMonth:
+		return "plan_month"
+	case errEmailUnverified:
+		return "need_verify"
+	case errTermsNeeded:
+		return "need_terms"
+	case errPostpaidLimit:
+		return "postpaid_limit"
+	case errPostpaidSuspended:
+		return "postpaid_suspended"
+	}
+	return ""
 }
 
 func fmtTokens(n int64) string {

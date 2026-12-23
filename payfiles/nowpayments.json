@@ -1,0 +1,45 @@
+{
+  "format": "ollamadeck-payment/1",
+  "id": "nowpayments",
+  "name": { "en": "Cryptocurrency (NOWPayments)", "ja": "暗号資産（NOWPayments）", "zh-CN": "加密货币（NOWPayments）", "zh-TW": "加密貨幣（NOWPayments）", "ko": "암호화폐 (NOWPayments)" },
+  "description": { "zh-CN": "以美元计价，客户用加密货币付款。只有状态为 finished 才开通，部分付款不会开通。" },
+  "version": "1.0.0",
+  "homepage": "https://nowpayments.io/",
+  "currency": "USD",
+  "amount_unit": "decimal",
+  "hosts": ["api.nowpayments.io"],
+  "params": [
+    { "key": "api_key", "label": "API key", "type": "secret", "required": true },
+    { "key": "ipn_secret", "label": "IPN secret key", "type": "secret", "required": true }
+  ],
+  "create": {
+    "type": "request",
+    "method": "POST",
+    "url": "https://api.nowpayments.io/v1/invoice",
+    "headers": { "x-api-key": "{{param.api_key}}" },
+    "body_type": "json",
+    "body": {
+      "price_amount": { "$number": "{{order.amount}}" },
+      "price_currency": "{{order.currency_lower}}",
+      "order_id": "{{order.no}}",
+      "order_description": "{{order.product}}",
+      "ipn_callback_url": "{{notify_url}}",
+      "success_url": "{{return_url}}",
+      "cancel_url": "{{cancel_url}}"
+    },
+    "result": { "pay_url": "invoice_url", "ref": "id", "error": "message" }
+  },
+  "notify": {
+    "method": "POST",
+    "format": "json",
+    "verify": { "algorithm": "hmac-sha512", "source": "sorted_json", "key": "{{param.ipn_secret}}", "header": "x-nowpayments-sig" },
+    "result": {
+      "order": "order_id",
+      "amount": "price_amount",
+      "currency": "price_currency",
+      "ref": "payment_id",
+      "paid": { "path": "payment_status", "in": ["finished"] },
+      "failed": { "path": "payment_status", "in": ["failed", "expired"] }
+    }
+  }
+}

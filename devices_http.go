@@ -59,7 +59,7 @@ func (a *App) getJSONCol(q string, id int64, v any) {
 // with measured speed and strengths. Used by chat, keys, users and the model ranking page.
 func (a *App) hModelsAll(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	entries := a.allModels(a.userGroups(u))
+	entries := a.visibleModels(a.userViewer(u))
 	order := a.userModelOrder(u)
 	pos := map[string]int{}
 	for i, m := range order {
@@ -67,12 +67,13 @@ func (a *App) hModelsAll(w http.ResponseWriter, r *http.Request) {
 	}
 	models := []map[string]any{}
 	for _, e := range entries {
-		if u != nil && !modelAllowed(u.AllowedModels, e.Name) {
-			continue
-		}
 		m := map[string]any{}
 		for k, v := range e.Raw {
 			m[k] = v
+		}
+		m["kinds"], m["icon"] = e.Kinds, e.Icon
+		if e.Route {
+			m["route"], m["title"], m["description"] = true, e.Title, e.Description
 		}
 		m["capabilities"] = e.Capabilities
 		m["devices"] = e.Devices

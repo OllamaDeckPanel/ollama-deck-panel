@@ -2,19 +2,21 @@ import { useEffect, useState } from 'react'
 import { get, put, post, del, fmtBytes, fmtTime } from '../api'
 import { Badge, Empty, ErrorBox, Field, Modal, useLoad, useToast } from '../ui'
 import type { Me } from '../App'
+import { KindIcons } from './ModelKind'
 import { Tasks } from './Models'
 import { canChat } from './Playground'
+import { t, has, useLang } from '../i18n'
 
-const CAP: Record<string, string> = { completion: '对话', vision: '看图', tools: '工具', thinking: '思考', embedding: '向量', insert: '补全' }
 
 export default function Rank({ me }: { me: Me }) {
+  useLang()
   const isAdmin = me.role === 'admin'
   const [tab, setTab] = useState('rank')
   return (
     <div>
-      <h1>模型排行</h1>
+      <h1>{t('rank.title')}</h1>
       {isAdmin && <div className="tabs">
-        {[['rank', '排行与偏好'], ['bench', '自动测试']].map(([id, l]) => <button key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>{l}</button>)}
+        {[['rank', t('rank.tab_rank')], ['bench', t('rank.tab_bench')]].map(([id, l]) => <button key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>{l}</button>)}
       </div>}
       {tab === 'rank' ? <Ranking isAdmin={isAdmin} /> : <Bench />}
     </div>
@@ -43,16 +45,16 @@ function Ranking({ isAdmin }: { isAdmin: boolean }) {
   const toggleOrder = (n: string) => { setOrder(order.includes(n) ? order.filter(x => x !== n) : [...order, n]); setDirty(true) }
   const toggleGroup = (id: number) => { setGroups(groups.includes(id) ? groups.filter(x => x !== id) : [...groups, id]); setDirty(true) }
   const moveGroup = (id: number, d: number) => { const o = [...groups]; const i = o.indexOf(id), j = i + d; if (j < 0 || j >= o.length) return; [o[i], o[j]] = [o[j], o[i]]; setGroups(o); setDirty(true) }
-  const save = async () => { try { await put('/prefs', { model_order: order, group_order: groups }); toast('已保存，之后的调用按这个顺序'); setDirty(false); models.reload() } catch (e: any) { toast(e.message, 'err') } }
+  const save = async () => { try { await put('/prefs', { model_order: order, group_order: groups }); toast(t('rank.saved')); setDirty(false); models.reload() } catch (e: any) { toast(e.message, 'err') } }
   const allGroups: any[] = prefs.data.groups
   const best = Math.max(1, ...list.map(m => m.tps || 0))
   const sorted = [...order.filter(n => list.some(m => m.name === n)).map(n => list.find(m => m.name === n)), ...list.filter(m => !order.includes(m.name))]
   return (
     <>
       <div className="card">
-        <p className="small">速度来自自动测试和实际调用（tokens/秒，越高越快）。<b>综合分 = 速度 × 权重</b>，调用 <code>model: "auto"</code> 时按你的顺序优先，没设置就按综合分选择；同一个模型在多台设备上时，会发到速度最快、当前最空闲的那台。</p>
+        <p className="small">{t('rank.intro')}</p>
         <div className="table-wrap"><table>
-          <thead><tr><th>我的顺序</th><th>模型</th><th>速度</th><th>擅长</th><th>能力</th><th>设备</th><th>权重</th><th>综合分</th>{isAdmin && <th></th>}</tr></thead>
+          <thead><tr><th>{t('rank.my_order')}</th><th>{t('rank.model')}</th><th>{t('rank.speed')}</th><th>{t('rank.strengths')}</th><th>{t('rank.caps')}</th><th>{t('rank.devices')}</th><th>{t('rank.weight')}</th><th>{t('rank.score')}</th>{isAdmin && <th></th>}</tr></thead>
           <tbody>
             {sorted.map((m: any) => {
               const i = inOrder(m.name)
@@ -62,37 +64,37 @@ function Ranking({ isAdmin }: { isAdmin: boolean }) {
                     <label><input type="checkbox" checked={i >= 0} onChange={() => toggleOrder(m.name)} /> {i >= 0 ? i + 1 : ''}</label>
                     {i >= 0 && <><button className="ghost small" onClick={() => move(m.name, -1)}>↑</button><button className="ghost small" onClick={() => move(m.name, 1)}>↓</button></>}
                   </td>
-                  <td><b>{m.name}</b><div className="muted small">{m.details?.parameter_size} · {m.details?.quantization_level} · {fmtBytes(m.size)}</div></td>
+                  <td>{m.icon ? m.icon + ' ' : <KindIcons kinds={m.kinds} />}<b>{m.title || m.name}</b>{m.title && <> <code>{m.name}</code></>}{m.description && <div className="muted small">{m.description}</div>}{m.details?.parameter_size && <div className="muted small">{m.details.parameter_size} · {m.details.quantization_level} · {fmtBytes(m.size)}</div>}</td>
                   <td style={{ minWidth: 140 }}>
                     {m.tps > 0 ? <>
-                      <div className="small"><b>{m.tps.toFixed(1)}</b> tokens/秒{m.ttft_ms ? <span className="muted"> · 首字 {(m.ttft_ms / 1000).toFixed(1)}s</span> : null}</div>
+                      <div className="small"><b>{m.tps.toFixed(1)}</b> {t('rank.tps')}{m.ttft_ms ? <span className="muted">{t('rank.ttft', { s: (m.ttft_ms / 1000).toFixed(1) })}</span> : null}</div>
                       <div className="bar"><div style={{ width: (m.tps / best) * 100 + '%', background: 'var(--primary)' }} /></div>
-                    </> : <span className="muted small">未测试</span>}
+                    </> : <span className="muted small">{t('rank.untested')}</span>}
                   </td>
                   <td className="small">{m.strengths}</td>
-                  <td className="small">{(m.capabilities || []).map((c: string) => <span key={c} className="badge muted" style={{ marginRight: 3 }}>{CAP[c] || c}</span>)}</td>
+                  <td className="small">{(m.capabilities || []).map((c: string) => <span key={c} className="badge muted" style={{ marginRight: 3 }}>{has('cap.' + c) ? t('cap.' + c) : c}</span>)}</td>
                   <td className="small">{(m.devices || []).map((d: any) => <div key={d.id}>{d.name}{d.group ? <span className="muted"> · {d.group}</span> : ''}{d.tps ? <span className="muted"> · {d.tps.toFixed(1)}/s</span> : ''}</div>)}</td>
                   <td>{m.weight}</td>
                   <td><b>{m.score ? m.score.toFixed(1) : '-'}</b></td>
-                  {isAdmin && <td><button className="ghost small" onClick={() => setMeta({ model: m.name, weight: m.weight, strengths: m.strengths })}>设置</button></td>}
+                  {isAdmin && <td><button className="ghost small" onClick={() => setMeta({ model: m.name, weight: m.weight, strengths: m.strengths })}>{t('rank.settings')}</button></td>}
                 </tr>
               )
             })}
           </tbody>
         </table></div>
-        {list.length === 0 && <Empty>没有可用的模型（你的设备组里可能没有在线设备）</Empty>}
+        {list.length === 0 && <Empty>{t('rank.no_models')}</Empty>}
       </div>
       <div className="card">
-        <h3>我的设备组</h3>
-        <p className="muted small">不选 = 使用所有设备。选了之后，你在面板里的对话和你所有 API 密钥的调用，只会发到这些组里的设备，并按这里的顺序优先。</p>
-        {allGroups.length === 0 ? <p className="muted small">管理员还没有创建设备组。</p> : (
+        <h3>{t('rank.my_groups')}</h3>
+        <p className="muted small">{t('rank.groups_hint')}</p>
+        {allGroups.length === 0 ? <p className="muted small">{t('rank.no_groups')}</p> : (
           <div className="checks">
             {[...groups.map(id => allGroups.find(g => g.id === id)).filter(Boolean), ...allGroups.filter(g => !groups.includes(g.id))].map((g: any) => {
               const i = groups.indexOf(g.id)
               return (
                 <div key={g.id} className="row gap-s">
                   <label><input type="checkbox" checked={i >= 0} onChange={() => toggleGroup(g.id)} /> {i >= 0 ? `${i + 1}. ` : ''}{g.name}</label>
-                  <span className="muted small">{g.devices} 台{g.description ? ' · ' + g.description : ''}</span>
+                  <span className="muted small">{t('rank.n_devices', { n: g.devices })}{g.description ? ' · ' + g.description : ''}</span>
                   {i >= 0 && <><button className="ghost small" onClick={() => moveGroup(g.id, -1)}>↑</button><button className="ghost small" onClick={() => moveGroup(g.id, 1)}>↓</button></>}
                 </div>
               )
@@ -100,7 +102,7 @@ function Ranking({ isAdmin }: { isAdmin: boolean }) {
           </div>
         )}
       </div>
-      <div className="sticky-save"><button className="primary" disabled={!dirty} onClick={save}>保存我的顺序和设备组</button></div>
+      <div className="sticky-save"><button className="primary" disabled={!dirty} onClick={save}>{t('rank.save')}</button></div>
       {meta && <Modal title={'设置 ' + meta.model} onClose={() => setMeta(null)}>
         <Field label="权重" hint="默认 1。综合分 = 速度 × 权重；想让质量更好但更慢的大模型排前面，就把它的权重调高（例如 3）"><input type="number" step="0.1" min="0.1" value={meta.weight} onChange={e => setMeta({ ...meta, weight: e.target.value })} /></Field>
         <Field label="擅长的工作内容" hint="显示给所有用户，例如：中文写作、编程、看图 OCR、长文总结"><input value={meta.strengths} onChange={e => setMeta({ ...meta, strengths: e.target.value })} /></Field>
@@ -154,7 +156,7 @@ function Bench() {
       <Tasks types={['bench']} onFinish={res.reload} />
       <div className="card">
         <h3>选择要测试的模型</h3>
-        <ModelPicker models={all.data?.models || []} value={pick} onChange={setPick} />
+        <ModelPicker models={(all.data?.models || []).filter((m: any) => !m.route)} value={pick} onChange={setPick} />
         <div className="row gap-s wrap" style={{ marginTop: 8 }}>
           <button className="primary" disabled={!pick.length} onClick={async () => { try { await post('/bench/run', { models: pick }); toast(`已开始测试 ${pick.length} 个模型`) } catch (e: any) { toast(e.message, 'err') } }}>测试选中的 {pick.length} 个模型</button>
           <button onClick={async () => { if (!confirm('测试所有在线设备上的全部对话模型？CPU 机器上可能要很久。')) return; try { await post('/bench/run', {}); toast('已开始测试，所有在线设备上的对话模型都会跑一遍') } catch (e: any) { toast(e.message, 'err') } }}>测试全部模型</button>

@@ -1,3 +1,4 @@
+import { t } from './i18n'
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 
 // ---------- toast ----------
@@ -69,13 +70,13 @@ export function Copy({ text, label }: { text: string; label?: string }) {
   const toast = useToast()
   return (
     <button className="ghost small" onClick={() => {
-      const done = () => toast('已复制')
+      const done = () => toast(t('chat.copied'))
       if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done)
       else {
         const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select()
         document.execCommand('copy'); ta.remove(); done()
       }
-    }}>{label || '复制'}</button>
+    }}>{label || t('chat.copy')}</button>
   )
 }
 

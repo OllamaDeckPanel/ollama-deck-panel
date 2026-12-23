@@ -57,7 +57,7 @@ func (a *App) hCreateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(in.IPWhitelist) == 0 && a.getSetting("allow_key_without_ip") != "1" {
-		writeErr(w, 400, "请至少填写一个允许调用的 IP（可以填多个，每行一个 IP 或网段）。网关只接受白名单内的请求")
+		writeCode(w, 400, "need_ip", "请至少填写一个允许调用的 IP（可以填多个，每行一个 IP 或网段）。网关只接受白名单内的请求")
 		return
 	}
 	// creating a key always needs a fresh Google Authenticator code
@@ -66,7 +66,7 @@ func (a *App) hCreateKey(w http.ResponseWriter, r *http.Request) {
 		if err == errTOTPNeedSetup {
 			code = 428
 		}
-		writeJSON(w, code, map[string]any{"error": err.Error(), "need_totp": true, "totp_enabled": err != errTOTPNeedSetup})
+		writeJSON(w, code, map[string]any{"error": err.Error(), "code": totpErrCode(err), "need_totp": true, "totp_enabled": err != errTOTPNeedSetup})
 		return
 	}
 	owner := u.ID
@@ -160,7 +160,7 @@ func (a *App) hRevealKey(w http.ResponseWriter, r *http.Request) {
 	}
 	readJSON(r, &in)
 	if err := a.verifyTOTP(r, u, in.Code); err != nil {
-		writeErr(w, 400, err.Error())
+		writeCode(w, 400, totpErrCode(err), err.Error())
 		return
 	}
 	var enc string
@@ -238,7 +238,7 @@ func (a *App) hRequestLogs(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	q := `SELECT id,ts,COALESCE(key_name,''),COALESCE(client_ip,''),COALESCE(entry,''),method,path,COALESCE(model,''),status,latency_ms,prompt_tokens,completion_tokens,COALESCE(error,'') FROM request_logs`
+	q := `SELECT id,ts,COALESCE(key_name,''),COALESCE(client_ip,''),COALESCE(entry,''),method,path,COALESCE(model,''),status,latency_ms,prompt_tokens,completion_tokens,COALESCE(error,''),COALESCE(upstream_model,''),COALESCE(device_id,0) FROM request_logs`
 	var args []any
 	var conds []string
 	if !u.isAdmin() {
@@ -259,13 +259,24 @@ func (a *App) hRequestLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
+	devName := map[int64]string{}
+	if u.isAdmin() {
+		devs, _ := a.devices.list()
+		for _, d := range devs {
+			devName[d.ID] = d.Name
+		}
+	}
 	out := []map[string]any{}
 	for rows.Next() {
-		var id, ts, status, lat, p, c int64
-		var key, ip, entry, method, path, model, e string
-		rows.Scan(&id, &ts, &key, &ip, &entry, &method, &path, &model, &status, &lat, &p, &c, &e)
-		out = append(out, map[string]any{"id": id, "ts": ts, "key": key, "ip": ip, "entry": entry, "method": method, "path": path,
-			"model": model, "status": status, "latency_ms": lat, "prompt_tokens": p, "completion_tokens": c, "error": e})
+		var id, ts, status, lat, p, c, dev int64
+		var key, ip, entry, method, path, model, e, upstream string
+		rows.Scan(&id, &ts, &key, &ip, &entry, &method, &path, &model, &status, &lat, &p, &c, &e, &upstream, &dev)
+		row := map[string]any{"id": id, "ts": ts, "key": key, "ip": ip, "entry": entry, "method": method, "path": path,
+			"model": model, "status": status, "latency_ms": lat, "prompt_tokens": p, "completion_tokens": c, "error": e}
+		if u.isAdmin() { // where the gateway sent it; users only see the name they called
+			row["upstream"], row["device"] = upstream, devName[dev]
+		}
+		out = append(out, row)
 	}
 	writeJSON(w, 200, out)
 }
@@ -329,9 +340,13 @@ func (a *App) hCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "用户名不能为空，密码至少 8 位")
 		return
 	}
-	if _, err := a.db.Exec(`INSERT INTO users(username,password_hash,role,created_at,system_prompt,allowed_models) VALUES(?,?,?,?,?,?)`, in.Username, hashPassword(in.Password), in.Role, time.Now().Unix(), strings.TrimSpace(in.SystemPrompt), jsonStr(cleanModels(in.AllowedModels))); err != nil {
+	id, err := a.db.Insert(`INSERT INTO users(username,password_hash,role,created_at,system_prompt,allowed_models) VALUES(?,?,?,?,?,?)`, in.Username, hashPassword(in.Password), in.Role, time.Now().Unix(), strings.TrimSpace(in.SystemPrompt), jsonStr(cleanModels(in.AllowedModels)))
+	if err != nil {
 		writeErr(w, 400, "创建失败（用户名可能已存在）")
 		return
+	}
+	if in.Role == "user" && a.portal().TrialAdminUsers {
+		a.grantTrial(id)
 	}
 	a.audit(currentUser(r), panelIP(r), "user_create", in.Username, map[string]string{"role": in.Role})
 	writeJSON(w, 200, map[string]any{"ok": true})

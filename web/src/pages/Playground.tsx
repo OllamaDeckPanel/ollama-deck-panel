@@ -1,8 +1,10 @@
+import { t } from '../i18n'
 import { useEffect, useRef, useState } from 'react'
 import { get, post, put, del, fmtTime } from '../api'
 import { Badge, Empty, ErrorBox, Modal, useLoad, useToast } from '../ui'
 import Markdown from './Markdown'
 import type { Me } from '../App'
+import { KINDS, kindIcon, modelIcon } from './ModelKind'
 
 // images: full-size base64 (no data: prefix) sent to the model; thumbs: small data URLs for display
 type Msg = { role: 'user' | 'assistant' | 'system'; content: string; thinking?: string; stats?: string; images?: string[]; thumbs?: string[]; note?: string }
@@ -83,8 +85,6 @@ export function canChat(m: any) {
   return !/(^|[-_/:])(embed|embedding|bge|minilm)/i.test(m.name)
 }
 
-const CAP: Record<string, string> = { completion: '文字对话', vision: '看图', tools: '工具调用', thinking: '思考', embedding: '向量', insert: '补全', image: '生成图片' }
-
 export default function Playground({ me }: { me: Me }) {
   const toast = useToast()
   const models = useLoad(() => get('/models/all'), [])
@@ -93,6 +93,7 @@ export default function Playground({ me }: { me: Me }) {
   if (mem && mem.uid !== me.id) mem = null
   const [mode, setMode] = useState<'chat' | 'embed'>('chat')
   const [model, setModel] = useState<string>(saved.model || '')
+  const [kind, setKind] = useState('')
   const [system, setSystem] = useState<string>(saved.system || '')
   const [think, setThink] = useState<string>(saved.think || 'default')
   const [convId, setConvIdRaw] = useState<number>(mem?.convId || 0)
@@ -120,10 +121,19 @@ export default function Playground({ me }: { me: Me }) {
   const all = models.data?.models || []
   const list = all.filter(canChat)
   const embedModels = all.filter((x: any) => !canChat(x))
-  const m = list.find((x: any) => x.name === model) ? model : list[0]?.name || ''
+  // 'auto' lets the server choose by content; it is also the default when there is a choice
+  const auto = list.length > 1 && (model === 'auto' || !list.find((x: any) => x.name === model))
+  const m = auto ? 'auto' : list.find((x: any) => x.name === model) ? model : list[0]?.name || ''
+  const kinds = KINDS.map(k => k[0]).filter(k => list.some((x: any) => x.kinds?.includes(k)))
+  const shown = kind && kinds.includes(kind) ? list.filter((x: any) => x.kinds?.includes(kind)) : list
+  const pickKind = (k: string) => {
+    setKind(k)
+    const l = list.filter((x: any) => !k || x.kinds?.includes(k))
+    if (k && l.length && !l.find((x: any) => x.name === m)) setModel(l[0].name)
+  }
   const cur = list.find((x: any) => x.name === m)
-  const vision = isVision(cur)
   const visionModels = list.filter(isVision).map((x: any) => x.name)
+  const vision = auto ? visionModels.length > 0 : isVision(cur)
 
   const addFiles = async (files: FileList | File[] | null) => {
     if (!files) return
@@ -139,7 +149,7 @@ export default function Playground({ me }: { me: Me }) {
     } catch (e: any) { setErr(e.message) } finally { setReading(false); if (fileRef.current) fileRef.current.value = '' }
   }
 
-  useEffect(() => { persist(me.id, { model: m, system, think, frames }) }, [m, system, think, frames])
+  useEffect(() => { if (list.length) persist(me.id, { model: m, system, think, frames }) }, [m, system, think, frames])
   useEffect(() => { chatRef.current?.scrollTo(0, chatRef.current.scrollHeight) }, [msgs])
   useEffect(() => () => abortRef.current?.abort(), [])
 
@@ -153,7 +163,7 @@ export default function Playground({ me }: { me: Me }) {
   }
   const newConv = () => { if (busy) return; setMsgs([]); setConvId(0); setAtts([]); setErr('') }
   const saveConv = async (all: Msg[], id: number) => {
-    const body = { title: (all.find(x => x.role === 'user')?.content || '新对话').slice(0, 40), model: m, messages: all.map(x => ({ ...x, images: undefined })) }
+    const body = { title: (all.find(x => x.role === 'user')?.content || t('chat.untitled')).slice(0, 40), model: m, messages: all.map(x => ({ ...x, images: undefined })) }
     try {
       if (id) await put(`/chat/conversations/${id}`, body)
       else { const r = await post('/chat/conversations', body); setConvId(r.id); id = r.id }
@@ -164,9 +174,9 @@ export default function Playground({ me }: { me: Me }) {
 
   const send = async () => {
     if ((!input.trim() && !atts.length) || !m || busy || reading) return
-    if (atts.length && !vision) { setErr(`模型 ${m} 不支持看图。请换一个视觉模型${visionModels.length ? '：' + visionModels.join('、') : '（例如 qwen2.5vl、gemma3、llava、minicpm-v）'}`); return }
+    if (atts.length && !vision) { setErr(t('chat.need_vision', { m: auto ? t('chat.auto') : m, list: visionModels.length ? ': ' + visionModels.join(', ') : ' (qwen2.5vl, gemma3, llava, minicpm-v…)' })); return }
     const notes = atts.filter(a => a.note).map(a => a.note)
-    const text = input.trim() || (atts.some(a => a.kind === 'video') ? '描述一下这个视频的内容。' : '描述一下这张图片。')
+    const text = input.trim() || (atts.some(a => a.kind === 'video') ? t('chat.describe_video') : t('chat.describe_image'))
     const userMsg: Msg = { role: 'user', content: text }
     if (atts.length) {
       userMsg.images = atts.flatMap(a => a.images)
@@ -180,7 +190,7 @@ export default function Playground({ me }: { me: Me }) {
     abortRef.current = ac
     const started = performance.now()
     let firstTok = 0
-    let content = '', thinking = '', device = ''
+    let content = '', thinking = '', device = '', used = m
     let final: Msg[] = history
     try {
       const payload = (system ? [{ role: 'system', content: system }] : []).concat(history.map(({ role, content, images, note }) => {
@@ -199,6 +209,7 @@ export default function Playground({ me }: { me: Me }) {
         throw new Error(msg)
       }
       device = decodeURIComponent(res.headers.get('X-OllamaDeck-Device') || '')
+      used = decodeURIComponent(res.headers.get('X-OllamaDeck-Model') || '') || m
       const reader = res.body.getReader()
       const dec = new TextDecoder()
       let buf = ''
@@ -225,14 +236,14 @@ export default function Playground({ me }: { me: Me }) {
       let stats = ''
       if (fin) {
         const tps = fin.eval_count && fin.eval_duration ? (fin.eval_count / (fin.eval_duration / 1e9)).toFixed(1) : '-'
-        const load = fin.load_duration > 1e9 ? ` · 加载模型 ${(fin.load_duration / 1e9).toFixed(1)}s` : ''
-        stats = `${m}${device ? ' @ ' + device : ''} · 首字 ${((firstTok - started) / 1000).toFixed(1)}s · 共 ${((performance.now() - started) / 1000).toFixed(1)}s · 输出 ${fin.eval_count || 0} tokens · ${tps} tokens/秒${load}`
+        const load = fin.load_duration > 1e9 ? t('chat.load', { s: (fin.load_duration / 1e9).toFixed(1) }) : ''
+        stats = `${used}${device ? ' @ ' + device : ''} · ` + t('chat.stats', { a: ((firstTok - started) / 1000).toFixed(1), b: ((performance.now() - started) / 1000).toFixed(1), n: fin.eval_count || 0, tps }) + load
       }
       final = [...history, { role: 'assistant', content, thinking, stats }]
       setMsgs(final)
     } catch (e: any) {
       if (e.name === 'AbortError') {
-        final = [...history, { role: 'assistant', content: content + (content ? '\n\n' : '') + '（已停止）', thinking }]
+        final = [...history, { role: 'assistant', content: content + (content ? '\n\n' : '') + t('chat.stopped'), thinking }]
       } else {
         setErr(e.message)
         final = content || thinking ? [...history, { role: 'assistant', content, thinking }] : history
@@ -246,79 +257,85 @@ export default function Playground({ me }: { me: Me }) {
   }
 
   const remember = async (text: string) => {
-    try { await post('/chat/memories', { content: text.slice(0, 500) }); toast('已加入我的记忆') } catch (e: any) { toast(e.message, 'err') }
+    try { await post('/chat/memories', { content: text.slice(0, 500) }); toast(t('chat.remembered')) } catch (e: any) { toast(e.message, 'err') }
   }
   const copyText = (t: string) => navigator.clipboard && window.isSecureContext ? navigator.clipboard.writeText(t) : Promise.resolve((() => { const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove() })())
-  const opt = (x: any) => `${x.name}${x.tps ? ` · ${x.tps.toFixed(1)} tok/s` : ''}${x.strengths ? ' · ' + x.strengths : ''}`
+  const opt = (x: any) => `${modelIcon(x)} ${x.title ? `${x.title}（${x.name}）` : x.name}${x.tps ? ` · ${x.tps.toFixed(1)} tok/s` : ''}${x.strengths ? ' · ' + x.strengths : ''}`
 
   return (
     <div>
-      <div className="row between wrap"><h1>对话</h1>
+      <div className="row between wrap"><h1>{t('chat.title')}</h1>
         <div className="seg">
-          <button className={mode === 'chat' ? 'active' : ''} onClick={() => setMode('chat')}>对话</button>
-          <button className={mode === 'embed' ? 'active' : ''} onClick={() => setMode('embed')}>向量测试{embedModels.length ? `（${embedModels.length}）` : ''}</button>
+          <button className={mode === 'chat' ? 'active' : ''} onClick={() => setMode('chat')}>{t('chat.title')}</button>
+          <button className={mode === 'embed' ? 'active' : ''} onClick={() => setMode('embed')}>{t('chat.tab_embed')}{embedModels.length ? `（${embedModels.length}）` : ''}</button>
         </div>
       </div>
       {mode === 'embed' ? <EmbedTest models={embedModels} /> : (
       <div className="chat-layout">
         <div className="card">
-          <button className="primary block" disabled={busy} onClick={newConv}>＋ 新对话</button>
+          <button className="primary block" disabled={busy} onClick={newConv}>{t('chat.new')}</button>
           <div className="chat-list" style={{ marginTop: 8 }}>
-            {(convs.data || []).length === 0 && <span className="muted small">对话会自动保存到你的账号，换浏览器也能看到。</span>}
+            {(convs.data || []).length === 0 && <span className="muted small">{t('chat.saved_note')}</span>}
             {(convs.data || []).map((c: any) => (
               <a key={c.id} href="#/chat" className={c.id === convId ? 'active' : ''} onClick={e => { e.preventDefault(); openConv(c.id) }} title={fmtTime(c.updated_at)}>
-                <span className="t">{c.title || '新对话'}</span>
-                <button className="ghost small" onClick={async e => { e.stopPropagation(); e.preventDefault(); if (confirm('删除这个对话？')) { await del('/chat/conversations/' + c.id); if (c.id === convId) newConv(); convs.reload() } }}>×</button>
+                <span className="t">{c.title || t('chat.untitled')}</span>
+                <button className="ghost small" onClick={async e => { e.stopPropagation(); e.preventDefault(); if (confirm(t('chat.delete_confirm'))) { await del('/chat/conversations/' + c.id); if (c.id === convId) newConv(); convs.reload() } }}>×</button>
               </a>
             ))}
           </div>
-          <button className="ghost small block" style={{ marginTop: 8 }} onClick={() => setShowMem(true)}>我的画像与记忆</button>
+          <button className="ghost small block" style={{ marginTop: 8 }} onClick={() => setShowMem(true)}>{t('chat.memory')}</button>
         </div>
         <div className="card chat-main">
           <div className="chat-top">
             <select className="model-pick" value={m} onChange={e => setModel(e.target.value)} disabled={busy}>
-              {list.length === 0 && <option value="">没有可对话的模型</option>}
-              {list.map((x: any) => <option key={x.name} value={x.name}>{opt(x)}</option>)}
+              {list.length === 0 && <option value="">{t('chat.no_models')}</option>}
+              {list.length > 1 && (!kind || auto) && <option value="auto">✨ {t('chat.auto')}</option>}
+              {shown.map((x: any) => <option key={x.name} value={x.name}>{opt(x)}</option>)}
             </select>
+            {kinds.length > 1 && <span className="row gap-s">
+              <button className={'ghost small' + (!kind ? ' active' : '')} aria-pressed={!kind} disabled={busy} onClick={() => pickKind('')}>{t('chat.all_kinds')}</button>
+              {kinds.map(k => <button key={k} className={'ghost small' + (kind === k ? ' active' : '')} aria-pressed={kind === k} aria-label={t('kind.' + k)} title={t('kind.' + k)} disabled={busy} onClick={() => pickKind(kind === k ? '' : k)}>{kindIcon(k)}</button>)}
+            </span>}
             {cur && <span className="row gap-s small">
-              {(cur.capabilities?.length ? cur.capabilities : ['completion']).filter((c: string) => c !== 'completion').map((c: string) => <span key={c} className={'badge ' + (c === 'vision' ? 'ok' : 'muted')}>{CAP[c] || c}</span>)}
+              {cur.devices?.length > 1 && <span className="badge ok">{t('chat.n_devices', { n: cur.devices.length })}</span>}
               {cur.tps > 0 && <span className="badge info">{cur.tps.toFixed(1)} tok/s</span>}
             </span>}
             <span style={{ flex: 1 }} />
-            <button className={'ghost small' + (showOpts ? ' active' : '')} onClick={() => setShowOpts(!showOpts)}>⚙ 设置</button>
+            <button className={'ghost small' + (showOpts ? ' active' : '')} onClick={() => setShowOpts(!showOpts)}>{t('chat.settings')}</button>
           </div>
           {showOpts && <div className="chat-opts">
             <div className="row gap-s wrap">
-              <select value={think} onChange={e => setThink(e.target.value)} title="对 qwen3、deepseek-r1 等推理模型有效">
-                <option value="default">思考：模型默认</option>
-                <option value="on">思考：开</option>
-                <option value="off">思考：关（更快）</option>
+              <select value={think} onChange={e => setThink(e.target.value)} title={t('chat.think_hint')}>
+                <option value="default">{t('chat.think_default')}</option>
+                <option value="on">{t('chat.think_on')}</option>
+                <option value="off">{t('chat.think_off')}</option>
               </select>
-              <span className="small muted">视频抽帧</span>
-              <select value={frames} onChange={e => setFrames(+e.target.value)}>{[4, 6, 8, 12].map(n => <option key={n} value={n}>{n} 帧</option>)}</select>
-              <button className="ghost small" onClick={models.reload}>刷新模型</button>
+              <span className="small muted">{t('chat.frames_label')}</span>
+              <select value={frames} onChange={e => setFrames(+e.target.value)}>{[4, 6, 8, 12].map(n => <option key={n} value={n}>{t('chat.frames', { n })}</option>)}</select>
+              <button className="ghost small" onClick={models.reload}>{t('chat.reload_models')}</button>
             </div>
-            <textarea rows={2} placeholder="系统提示词（可选），例如：你是一名资深 Go 工程师，回答简洁" value={system} onChange={e => setSystem(e.target.value)} />
+            <textarea rows={2} placeholder={t('chat.system_ph')} value={system} onChange={e => setSystem(e.target.value)} />
             <div className="small muted">
-              {cur?.strengths && <div>擅长：{cur.strengths}</div>}
-              {!vision && <div>当前模型只能处理文字{visionModels.length ? `，发图片请换：${visionModels.join('、')}` : ''}。</div>}
-              {embedModels.length > 0 && <div>{embedModels.map((x: any) => x.name).join('、')} 是向量模型，不能对话，可在右上角「向量测试」试用。</div>}
-              {me.system_prompt && <div>管理员为你的账号设置了预设提示词，会自动附加在系统提示词后面。</div>}
-              <div>请求会自动发到有这个模型、速度最快且空闲的设备；对话用量计入你的套餐。视频会在浏览器里均匀截取几帧发给视觉模型。</div>
+              {auto && <div>{t('chat.auto_note')}</div>}
+              {cur?.strengths && <div>{t('chat.strengths', { s: cur.strengths })}</div>}
+              {!vision && <div>{visionModels.length ? t('chat.text_only_switch', { m: visionModels.join(', ') }) : t('chat.text_only')}</div>}
+              {embedModels.length > 0 && <div>{t('chat.embed_note', { m: embedModels.map((x: any) => x.name).join(', ') })}</div>}
+              {me.system_prompt && <div>{t('chat.preset_note')}</div>}
+              <div>{t('chat.routing_note')}</div>
             </div>
           </div>}
           <div className="chat" ref={chatRef}>
             {msgs.length === 0 && <div className="chat-empty">
-              <div className="chat-hello">有什么可以帮你？</div>
+              <div className="chat-hello">{t('chat.hello')}</div>
               {list.length ? <div className="chips">
-                {['用三句话解释什么是大语言模型', '帮我写一封请假邮件', '把下面这段话翻译成英文：', '写一个 Python 函数判断素数'].map(t => <button key={t} className="chip" onClick={() => setInput(t)}>{t}</button>)}
-              </div> : <p className="muted">还没有可对话的模型，先去 <a href="#/models">模型</a> 页拉取一个</p>}
+                {['chat.ex1', 'chat.ex2', 'chat.ex3', 'chat.ex4'].map(k => t(k)).map(s => <button key={s} className="chip" onClick={() => setInput(s)}>{s}</button>)}
+              </div> : <p className="muted">{t('chat.no_models_hint')}{me.role === 'admin' && <> <a href="#/models">→</a></>}</p>}
             </div>}
             {msgs.map((x, i) => (
               <div key={i} className={'msg ' + x.role}>
                 {x.role === 'assistant' && <div className="avatar">AI</div>}
                 <div className="msg-body">
-                  {x.thinking && <details className="thinking" open={busy && i === msgs.length - 1 && !x.content}><summary>思考过程</summary><div>{x.thinking}</div></details>}
+                  {x.thinking && <details className="thinking" open={busy && i === msgs.length - 1 && !x.content}><summary>{t('chat.thinking')}</summary><div>{x.thinking}</div></details>}
                   {x.thumbs && x.thumbs.length > 0 && <div className="thumbs">{x.thumbs.map((t, k) => <img key={k} src={t} onClick={() => setPreview(t)} />)}</div>}
                   {(x.content || x.role === 'user' || !x.thinking) && (
                     x.role === 'assistant'
@@ -326,11 +343,11 @@ export default function Playground({ me }: { me: Me }) {
                       : x.content ? <div className="bubble user">{x.content}</div> : null
                   )}
                   {x.note && <div className="muted small">{x.note}</div>}
-                  {x.images === undefined && x.thumbs && x.thumbs.length > 0 && x.role === 'user' && !busy && <div className="muted small">（历史对话里的原图不再保留，继续追问需要重新上传）</div>}
+                  {x.images === undefined && x.thumbs && x.thumbs.length > 0 && x.role === 'user' && !busy && <div className="muted small">{t('chat.old_images')}</div>}
                   {!(busy && i === msgs.length - 1) && <div className="msg-actions">
                     {x.stats && <span>{x.stats}</span>}
-                    {x.content && <button className="ghost small" onClick={() => copyText(x.content).then(() => toast('已复制'))}>复制</button>}
-                    {x.role === 'user' && <button className="ghost small" onClick={() => remember(x.content)}>记住这条</button>}
+                    {x.content && <button className="ghost small" onClick={() => copyText(x.content).then(() => toast(t('chat.copied')))}>{t('chat.copy')}</button>}
+                    {x.role === 'user' && <button className="ghost small" onClick={() => remember(x.content)}>{t('chat.remember')}</button>}
                   </div>}
                 </div>
               </div>
@@ -342,22 +359,22 @@ export default function Playground({ me }: { me: Me }) {
               {atts.map((a, k) => (
                 <div key={k} className="attach">
                   <img src={a.thumbs[0]} />
-                  <span className="small">{a.kind === 'video' ? `🎞 ${a.images.length} 帧` : '🖼'} {a.name}</span>
+                  <span className="small">{a.kind === 'video' ? t('chat.frames_count', { n: a.images.length }) : '🖼'} {a.name}</span>
                   <button className="ghost small" onClick={() => setAtts(atts.filter((_, j) => j !== k))}>×</button>
                 </div>
               ))}
-              {reading && <span className="muted small">正在读取…</span>}
+              {reading && <span className="muted small">{t('chat.reading')}</span>}
             </div>}
             <textarea ref={taRef} rows={1} value={input} onChange={e => setInput(e.target.value)}
               onPaste={e => { const fs = Array.from(e.clipboardData.files || []); if (fs.length) { e.preventDefault(); addFiles(fs) } }}
               onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }}
-              placeholder={m ? `给 ${m} 发消息（Enter 发送，Shift+Enter 换行）` : '先选择模型'} />
+              placeholder={m ? t('chat.input_ph', { m: auto ? t('chat.auto') : cur?.title || m }) : t('chat.pick_model')} />
             <div className="composer-row">
               <input ref={fileRef} type="file" accept="image/*,video/*" multiple hidden onChange={e => addFiles(e.target.files)} />
-              <button className="icon-btn" title={vision ? '添加图片或视频（也可以直接粘贴或拖进来）' : '当前模型不支持看图'} disabled={busy || reading || !vision} onClick={() => fileRef.current?.click()}>📎</button>
+              <button className="icon-btn" title={vision ? t('chat.attach') : t('chat.no_vision')} disabled={busy || reading || !vision} onClick={() => fileRef.current?.click()}>📎</button>
               <span style={{ flex: 1 }} />
-              {busy ? <button className="send-btn stop" title="停止" onClick={() => abortRef.current?.abort()}>■</button>
-                : <button className="send-btn" title="发送" disabled={!m || reading || (!input.trim() && !atts.length)} onClick={send}>↑</button>}
+              {busy ? <button className="send-btn stop" title={t('chat.stop')} onClick={() => abortRef.current?.abort()}>■</button>
+                : <button className="send-btn" title={t('chat.send')} disabled={!m || reading || (!input.trim() && !atts.length)} onClick={send}>↑</button>}
             </div>
           </div>
           {preview && <div className="lightbox" onClick={() => setPreview(null)}><img src={preview} /></div>}
@@ -375,18 +392,18 @@ function MemoryPanel({ onClose }: { onClose: () => void }) {
   const [add, setAdd] = useState('')
   const p = profile ?? d.data?.profile ?? ''
   return (
-    <Modal title="我的画像与记忆" onClose={onClose} wide>
-      <p className="small">这些内容只属于你的账号，每次在「对话」里提问时会自动作为背景信息发给模型；其他用户（包括管理员的对话）看不到、也不会用到。通过 API 密钥调用时不附加。</p>
-      <h4>用户画像</h4>
-      <textarea rows={4} value={p} onChange={e => setProfile(e.target.value)} placeholder="例如：我是后端工程师，常用 Go 和 PostgreSQL；回答请用简体中文，先给结论。" />
-      <button className="small" onClick={async () => { try { await put('/chat/profile', { profile: p }); toast('已保存') } catch (e: any) { toast(e.message, 'err') } }}>保存画像</button>
-      <h4>记忆（{d.data?.memories?.length || 0}/100）</h4>
+    <Modal title={t('chat.memory')} onClose={onClose} wide>
+      <p className="small">{t('chat.mem_desc')}</p>
+      <h4>{t('chat.profile')}</h4>
+      <textarea rows={4} value={p} onChange={e => setProfile(e.target.value)} placeholder={t('chat.profile_ph')} />
+      <button className="small" onClick={async () => { try { await put('/chat/profile', { profile: p }); toast(t('common.saved')) } catch (e: any) { toast(e.message, 'err') } }}>{t('chat.save_profile')}</button>
+      <h4>{t('chat.memories', { n: d.data?.memories?.length || 0 })}</h4>
       <ul className="mem-list">
-        {(d.data?.memories || []).map((x: any) => <li key={x.id}><span>{x.content}</span><button className="ghost small danger" onClick={async () => { await del('/chat/memories/' + x.id); d.reload() }}>删除</button></li>)}
+        {(d.data?.memories || []).map((x: any) => <li key={x.id}><span>{x.content}</span><button className="ghost small danger" onClick={async () => { await del('/chat/memories/' + x.id); d.reload() }}>{t('chat.delete')}</button></li>)}
       </ul>
       <div className="row gap-s">
-        <input value={add} onChange={e => setAdd(e.target.value)} placeholder="添加一条记忆，例如：我的项目叫 OllamaDeck" />
-        <button disabled={!add.trim()} onClick={async () => { try { await post('/chat/memories', { content: add }); setAdd(''); d.reload() } catch (e: any) { toast(e.message, 'err') } }}>添加</button>
+        <input value={add} onChange={e => setAdd(e.target.value)} placeholder={t('chat.add_mem_ph')} />
+        <button disabled={!add.trim()} onClick={async () => { try { await post('/chat/memories', { content: add }); setAdd(''); d.reload() } catch (e: any) { toast(e.message, 'err') } }}>{t('chat.add')}</button>
       </div>
     </Modal>
   )
@@ -407,7 +424,7 @@ function EmbedTest({ models }: { models: any[] }) {
   return (
     <div className="card">
       <p className="small">向量模型（embedding）把一段文字转成一串数字（向量），意思相近的文字向量也相近。它们用在知识库检索、相似度搜索、去重等场景，<b>不能对话</b>。在 Open WebUI 等客户端里把它设成“嵌入模型”，或调用 <code>/v1/embeddings</code>、<code>/api/embed</code> 接口使用。</p>
-      <select value={model} onChange={e => setModel(e.target.value)}>{models.map((x: any) => <option key={x.name} value={x.name}>{x.name}</option>)}</select>
+      <select value={model} onChange={e => setModel(e.target.value)}>{models.map((x: any) => <option key={x.name} value={x.name}>{x.title || x.name}</option>)}</select>
       <div className="grid-2" style={{ marginTop: 8 }}>
         <textarea rows={3} value={a} onChange={e => setA(e.target.value)} placeholder="文字 1" />
         <textarea rows={3} value={b} onChange={e => setB(e.target.value)} placeholder="文字 2（可选，用来算相似度）" />

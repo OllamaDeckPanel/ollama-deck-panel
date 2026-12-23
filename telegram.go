@@ -21,7 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -440,11 +439,14 @@ func (a *App) tgHandle(u tgUpdate) {
 		return
 	case "/models":
 		var b strings.Builder
-		for _, e := range a.allModels(a.userGroups(user)) {
-			if !modelAllowed(user.AllowedModels, e.Name) || !entryCanChat(e) {
+		for _, e := range a.visibleModels(a.userViewer(user)) {
+			if !entryCanChat(e) {
 				continue
 			}
 			fmt.Fprintf(&b, "• %s", e.Name)
+			if e.Title != "" {
+				b.WriteString("（" + e.Title + "）")
+			}
 			if e.TPS > 0 {
 				fmt.Fprintf(&b, " · %.1f tok/s", e.TPS)
 			}
@@ -461,7 +463,7 @@ func (a *App) tgHandle(u tgUpdate) {
 	case "/model":
 		if arg == "" || strings.EqualFold(arg, "auto") {
 			arg = ""
-		} else if !modelAllowed(user.AllowedModels, arg) {
+		} else if a.checkModel(a.userViewer(user), arg) != nil {
 			reply("你没有使用这个模型的权限。")
 			return
 		}
@@ -551,7 +553,7 @@ func (a *App) tgChat(link *tgLink, user *User, text string, msgID int64, sender 
 		return
 	}
 	model := link.Model
-	key := &APIKey{UserGroupOrder: a.userGroups(user), UserModelOrder: a.userModelOrder(user), UserAllowedModels: user.AllowedModels}
+	key := &APIKey{UserID: user.ID, UserGroupOrder: a.userGroups(user), UserModelOrder: a.userModelOrder(user), UserAllowedModels: user.AllowedModels}
 	if model == "" {
 		model = a.pickAutoModel(key, true)
 	}
@@ -579,8 +581,8 @@ func (a *App) tgChat(link *tgLink, user *User, text string, msgID int64, sender 
 	if strings.TrimSpace(link.Prompt) != "" {
 		msgs = appendSystemPrompt(msgs, link.Prompt)
 	}
-	devs, _ := a.route(model, key.UserGroupOrder)
-	if len(devs) == 0 {
+	picks, rt, _ := a.pickModel(a.userViewer(user), model)
+	if len(picks) == 0 {
 		send("没有在线设备上有模型 " + model)
 		return
 	}
@@ -608,32 +610,29 @@ func (a *App) tgChat(link *tgLink, user *User, text string, msgID int64, sender 
 		EvalDuration    int64 `json:"eval_duration"`
 		PromptEvalCount int64 `json:"prompt_eval_count"`
 	}
-	var lastErr error
-	var used *Device
 	start := time.Now()
-	for _, d := range devs {
-		c, err := a.devices.client(d.ID)
-		if err != nil {
-			lastErr = err
-			continue
-		}
+	used, lastErr := a.callModel(picks, func(c *OllamaClient, p modelPick) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-		inf := a.devices.inflightPtr(d.ID)
-		atomic.AddInt64(inf, 1)
-		lastErr = c.doLong(ctx, "POST", "/api/chat", map[string]any{"model": model, "messages": msgs, "stream": false, "think": false}, &res)
-		atomic.AddInt64(inf, -1)
-		cancel()
-		if lastErr == nil {
-			used = d
-			break
+		defer cancel()
+		return c.doLong(ctx, "POST", "/api/chat", map[string]any{"model": p.model, "messages": msgs, "stream": false, "think": false}, &res)
+	})
+	upstream := ""
+	if rt != nil {
+		model = rt.Name
+		if used != nil {
+			upstream = used.model
 		}
 	}
 	if used == nil {
-		send("❌ 调用失败: " + fmt.Sprint(lastErr))
-		a.recordUserUsage(userUsage{user: user, source: "telegram", model: model, ip: "telegram", path: "/api/chat", status: 502, start: start, errMsg: fmt.Sprint(lastErr)})
+		if rt != nil && user.Role != "admin" {
+			send("❌ 模型 " + model + " 暂时不可用，请稍后重试")
+		} else {
+			send("❌ 调用失败: " + fmt.Sprint(lastErr))
+		}
+		a.recordUserUsage(userUsage{user: user, source: "telegram", model: model, route: rt != nil, ip: "telegram", path: "/api/chat", status: 502, start: start, errMsg: fmt.Sprint(lastErr)})
 		return
 	}
-	a.recordUserUsage(userUsage{user: user, source: "telegram", model: model, device: used.ID, ip: "telegram", path: "/api/chat", start: start, prompt: res.PromptEvalCount, complete: res.EvalCount})
+	a.recordUserUsage(userUsage{user: user, source: "telegram", model: model, upstream: upstream, device: used.dev.ID, ip: "telegram", path: "/api/chat", start: start, prompt: res.PromptEvalCount, complete: res.EvalCount})
 	answer := strings.TrimSpace(res.Message.Content)
 	if answer == "" {
 		answer = "（模型没有返回内容）"
@@ -645,7 +644,7 @@ func (a *App) tgChat(link *tgLink, user *User, text string, msgID int64, sender 
 	tg.mu.Lock()
 	tg.history[chat] = hist
 	tg.mu.Unlock()
-	foot := "\n\n— " + model + " @ " + used.Name
+	foot := "\n\n— " + model + " @ " + used.dev.Name
 	if res.EvalDuration > 0 {
 		foot += fmt.Sprintf(" · %.1f tok/s", float64(res.EvalCount)/(float64(res.EvalDuration)/1e9))
 	}

@@ -3,7 +3,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -74,6 +76,7 @@ type reqLog struct {
 	complTok  int64
 	errMsg    string
 	device    int64
+	upstream  string // real model when model is a route name
 }
 
 func (a *App) writeReqLog(l *reqLog) {
@@ -86,8 +89,8 @@ func (a *App) writeReqLog(l *reqLog) {
 		keyName = "(局域网免 Key)"
 	}
 	lat := time.Since(l.ts).Milliseconds()
-	_, err := a.db.Exec(`INSERT INTO request_logs(ts,api_key_id,key_name,client_ip,entry,method,path,model,status,latency_ms,prompt_tokens,completion_tokens,error,device_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		l.ts.Unix(), keyID, keyName, l.ip, l.entry, l.method, l.path, l.model, l.status, lat, l.promptTok, l.complTok, l.errMsg, l.device)
+	_, err := a.db.Exec(`INSERT INTO request_logs(ts,api_key_id,key_name,client_ip,entry,method,path,model,status,latency_ms,prompt_tokens,completion_tokens,error,device_id,upstream_model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		l.ts.Unix(), keyID, keyName, l.ip, l.entry, l.method, l.path, l.model, l.status, lat, l.promptTok, l.complTok, l.errMsg, l.device, l.upstream)
 	if err != nil {
 		log.Printf("request log: %v", err)
 	}
@@ -217,6 +220,8 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 		}
 		// 4. model permission (read JSON body)
 		injectedUsage := false
+		viewer := a.keyViewer(key)
+		var reqBody map[string]any // parsed JSON body, nil when there is none
 		hbk := hbNone
 		var bodyBytes []byte
 		if r.Body != nil && r.Method == http.MethodPost && !strings.HasPrefix(r.URL.Path, "/api/blobs/") {
@@ -237,7 +242,7 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 					model, _ = m["name"].(string)
 				}
 				if strings.EqualFold(model, "auto") && scope != "models:write" {
-					model = a.pickAutoModel(key, scope == "inference")
+					model = a.pickAuto(viewer, key, scope == "inference")
 					if model == "" {
 						fail(404, "model_not_found", "model=auto：没有可用的模型")
 						return
@@ -251,14 +256,21 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 				}
 				l.model = model
 				hbk = heartbeatKind(r.URL.Path, m)
-				if key != nil && model != "" && !modelAllowed(key.AllowedModels, model) {
-					fail(403, "permission_denied", "此 Key 不允许使用模型 "+model)
+				if model != "" && scope != "models:write" {
+					switch err := a.checkModel(viewer, model); err {
+					case nil:
+					case errModelForbidden:
+						fail(403, "permission_denied", "此 Key 或所属用户不允许使用模型 "+model)
+						return
+					default:
+						fail(404, "model_not_found", "没有在线设备上有模型 "+model)
+						return
+					}
+				} else if model != "" && !a.mayUse(viewer, model, "") {
+					fail(403, "permission_denied", "此 Key 或所属用户不允许使用模型 "+model)
 					return
 				}
-				if key != nil && model != "" && !modelAllowed(key.UserAllowedModels, model) {
-					fail(403, "permission_denied", "此 Key 所属用户不允许使用模型 "+model)
-					return
-				}
+				reqBody = m
 				changed := forceRewrite
 				if key != nil {
 					if p := key.presetPrompt(); p != "" && applyPresetPrompt(r.URL.Path, m, p) {
@@ -282,12 +294,6 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 			bodyBytes = body
 			r.ContentLength = int64(len(body))
 			r.Header.Set("Content-Length", strconv.Itoa(len(body)))
-		} else if strings.HasPrefix(r.URL.Path, "/v1/models/") && key != nil {
-			m := strings.TrimPrefix(r.URL.Path, "/v1/models/")
-			if !modelAllowed(key.AllowedModels, m) || !modelAllowed(key.UserAllowedModels, m) {
-				fail(404, "not_found", "模型不存在: "+m)
-				return
-			}
 		}
 		// 5. rate limit
 		limitID := int64(0)
@@ -302,21 +308,51 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 		}
 		defer release()
 
-		var groups []int64
-		if key != nil && !a.cfg.Edge { // an edge only has its own device
-			groups = key.UserGroupOrder
-		}
+		groups := viewer.groups
 		// model lists are answered by the gateway itself: the union of all devices the caller may use
 		if r.Method == http.MethodGet && (r.URL.Path == "/v1/models" || r.URL.Path == "/api/tags") {
-			a.gatewayModelList(w, r.URL.Path, key, groups)
+			a.gatewayModelList(w, r.URL.Path, viewer)
+			l.status = 200
+			go a.writeReqLog(l)
+			return
+		}
+
+		if name := strings.TrimPrefix(r.URL.Path, "/v1/models/"); name != r.URL.Path {
+			for _, e := range a.visibleModels(viewer) {
+				if normModel(e.Name) == normModel(name) {
+					w.Header().Set("Content-Type", "application/json")
+					json.NewEncoder(w).Encode(openAIModel(e))
+					l.status, l.model = 200, e.Name
+					go a.writeReqLog(l)
+					return
+				}
+			}
+			fail(404, "model_not_found", "模型不存在: "+name)
+			return
+		}
+		if r.URL.Path == "/api/ps" && !viewer.admin { // would name real models of one device
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"models":[]}`))
 			l.status = 200
 			go a.writeReqLog(l)
 			return
 		}
 
 		// 6. pick devices: those that have the model, in the user's group order, fastest first
-		cands, err := a.route(l.model, groups)
-		if err != nil || len(cands) == 0 {
+		var cands []modelPick
+		var rt *ModelRoute
+		if scope == "models:write" { // manages real models only
+			devs, _ := a.route(l.model, groups)
+			for _, d := range devs {
+				cands = append(cands, modelPick{d, l.model})
+			}
+		} else {
+			cands, rt, _ = a.pickModel(viewer, l.model)
+		}
+		if rt != nil {
+			l.model = rt.Name
+		}
+		if len(cands) == 0 {
 			msg := "没有在线的设备"
 			if l.model != "" {
 				msg = "没有在线设备上有模型 " + l.model + "（检查模型名，或到面板「设备」页查看设备状态）"
@@ -336,14 +372,46 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 			defer hb.done()
 			out = hb
 		}
-		for i, dev := range cands {
+		served := false
+		finish := func() {
+			// an answer cut off half way: the caller pays for what was sent, unless the device failed
+			if l.status < 400 && atomic.LoadInt32(&usage.broken) == 1 && r.Context().Err() == nil {
+				l.status, l.errMsg = 502, "设备在回答中途断开"
+			} else if usage.estimate(reqBody) {
+				l.errMsg = hangupNote
+			}
+			l.promptTok, l.complTok = atomic.LoadInt64(&usage.prompt), atomic.LoadInt64(&usage.completion)
+			if l.status == 0 {
+				l.status = 200
+			}
+			go a.writeReqLog(l)
+		}
+		completed := false
+		defer func() { // the proxy panics when an answer is cut off; log it, then let the panic go on
+			if !completed {
+				finish()
+			}
+		}()
+		for i, pick := range cands {
+			dev := pick.dev
 			c, err := a.devices.client(dev.ID)
 			if err != nil {
 				continue
 			}
 			target, _ := url.Parse(c.base)
 			if len(bodyBytes) > 0 || r.Method == http.MethodPost {
-				r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+				b := bodyBytes
+				if rt != nil && reqBody != nil {
+					b = withModel(reqBody, pick.model)
+				}
+				r.Body = io.NopCloser(bytes.NewReader(b))
+				r.ContentLength = int64(len(b))
+				r.Header.Set("Content-Length", strconv.Itoa(len(b)))
+			}
+			var ren *renamer
+			if rt != nil {
+				ren = newRenamer(pick.model, rt.Name)
+				l.upstream = pick.model
 			}
 			unreachable := false
 			last := i == len(cands)-1
@@ -362,15 +430,34 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 				},
 				FlushInterval: -1,
 				ModifyResponse: func(resp *http.Response) error {
+					if !last && scope != "models:write" && tryNext(resp.StatusCode) {
+						a.cool.fail(dev.ID, pick.model)
+						return errTryNext // nothing sent to the caller yet
+					}
+					if resp.StatusCode < 400 {
+						a.cool.ok(dev.ID, pick.model)
+					}
 					resp.Header.Del("Access-Control-Allow-Origin")
 					resp.Header.Set("X-OllamaDeck-Device", strconv.FormatInt(dev.ID, 10))
 					l.status = resp.StatusCode
-					resp.Body = &usageReader{rc: resp.Body, u: &usage, dropUsageOnly: injectedUsage}
+					if ren != nil {
+						if r.URL.Path == "/api/show" && resp.StatusCode == 200 && rt.RealNames == realBlock && !viewer.admin {
+							return publicShow(resp)
+						}
+						ren.fail = resp.StatusCode >= 400
+						resp.Header.Del("Content-Length") // the name may have another length
+						resp.ContentLength = -1
+					}
+					resp.Body = &usageReader{rc: resp.Body, u: &usage, dropUsageOnly: injectedUsage, ren: ren}
 					return nil
 				},
 				ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+					if r.Context().Err() == nil && err != errTryNext {
+						a.cool.fail(dev.ID, "")
+					}
 					if !last && r.Context().Err() == nil {
 						unreachable = true // nothing written yet: try the next device
+						logPickFailure(pick, err)
 						return
 					}
 					l.status, l.errMsg = 502, "设备 "+dev.Name+" 不可用: "+err.Error()
@@ -379,32 +466,28 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 			}
 			l.device = dev.ID
 			inf := a.devices.inflightPtr(dev.ID)
-			atomic.AddInt64(inf, 1)
-			proxy.ServeHTTP(out, r)
-			atomic.AddInt64(inf, -1)
+			func() {
+				atomic.AddInt64(inf, 1)
+				defer atomic.AddInt64(inf, -1) // also when the caller hangs up (the proxy panics then)
+				proxy.ServeHTTP(out, r)
+			}()
 			if !unreachable {
+				served = true
 				break
 			}
-			log.Printf("gateway: device %s unreachable, trying next", dev.Name)
 		}
-		l.promptTok, l.complTok = atomic.LoadInt64(&usage.prompt), atomic.LoadInt64(&usage.completion)
-		if l.status == 0 {
-			l.status = 200
+		if !served {
+			l.status, l.errMsg = 502, "没有能连接的设备"
+			openAIError(out, 502, "upstream_error", "模型所在设备暂时不可用，请稍后重试")
 		}
-		go a.writeReqLog(l)
+		completed = true
+		finish()
 	})
 }
 
 // gatewayModelList answers /v1/models and /api/tags from the device caches, filtered by the key.
-func (a *App) gatewayModelList(w http.ResponseWriter, path string, key *APIKey, groups []int64) {
-	entries := a.allModels(groups)
-	var keep []*ModelEntry
-	for _, e := range entries {
-		if key != nil && (!modelAllowed(key.AllowedModels, e.Name) || !modelAllowed(key.UserAllowedModels, e.Name)) {
-			continue
-		}
-		keep = append(keep, e)
-	}
+func (a *App) gatewayModelList(w http.ResponseWriter, path string, v modelViewer) {
+	keep := a.visibleModels(v)
 	w.Header().Set("Content-Type", "application/json")
 	if path == "/api/tags" {
 		models := []map[string]any{}
@@ -416,23 +499,23 @@ func (a *App) gatewayModelList(w http.ResponseWriter, path string, key *APIKey, 
 	}
 	data := []map[string]any{{"id": "auto", "object": "model", "created": 0, "owned_by": "ollamadeck"}}
 	for _, e := range keep {
-		data = append(data, map[string]any{"id": e.Name, "object": "model", "created": 0, "owned_by": "ollamadeck"})
+		data = append(data, openAIModel(e))
 	}
 	json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
 }
 
 // pickAutoModel resolves the virtual model "auto": the user's own order first, then the best score.
 func (a *App) pickAutoModel(key *APIKey, needChat bool) string {
-	var groups []int64
+	return a.pickAuto(a.keyViewer(key), key, needChat)
+}
+
+func (a *App) pickAuto(v modelViewer, key *APIKey, needChat bool) string {
 	var order []string
 	if key != nil {
-		groups, order = key.UserGroupOrder, key.UserModelOrder
+		order = key.UserModelOrder
 	}
-	entries := a.allModels(groups)
+	entries := a.visibleModels(v)
 	ok := func(e *ModelEntry) bool {
-		if key != nil && (!modelAllowed(key.AllowedModels, e.Name) || !modelAllowed(key.UserAllowedModels, e.Name)) {
-			return false
-		}
 		if needChat {
 			for _, c := range e.Capabilities {
 				if c == "completion" {
@@ -507,7 +590,69 @@ func filterModelList(resp *http.Response, allowed ...[]string) error {
 
 // ---------- token usage sniffing ----------
 
-type usageCounter struct{ prompt, completion int64 }
+type usageCounter struct {
+	prompt, completion int64
+	chunks             int64 // streamed pieces of the answer, about one token each
+	broken             int32 // the device failed while answering
+}
+
+const hangupNote = "客户端中途断开，用量按已输出的内容估算"
+
+// estimate fills in the counts of an answer that was cut off: Ollama only reports them in the
+// last chunk. Nothing is charged when the device never sent any part of the answer.
+func (u *usageCounter) estimate(body map[string]any) bool {
+	n := atomic.LoadInt64(&u.chunks)
+	if n == 0 || atomic.LoadInt64(&u.prompt)+atomic.LoadInt64(&u.completion) > 0 {
+		return false
+	}
+	atomic.StoreInt64(&u.completion, n)
+	atomic.StoreInt64(&u.prompt, estimatePromptTokens(body))
+	return true
+}
+
+// estimatePromptTokens: about 4 ASCII characters or 1.5 other characters per token; images are not counted.
+func estimatePromptTokens(body map[string]any) int64 {
+	var ascii, other float64
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case string:
+			for _, r := range x {
+				if r < 128 {
+					ascii++
+				} else {
+					other++
+				}
+			}
+		case []any:
+			for _, y := range x {
+				walk(y)
+			}
+		case []map[string]any:
+			for _, y := range x {
+				walk(y)
+			}
+		case map[string]any:
+			for k, y := range x {
+				if k != "images" && k != "image_url" && k != "role" && k != "type" {
+					walk(y)
+				}
+			}
+		}
+	}
+	for _, k := range []string{"messages", "prompt", "system", "suffix", "tools"} {
+		walk(body[k])
+	}
+	return int64(ascii/4 + other/1.5)
+}
+
+// answerChunk recognises a streamed piece of an answer (OpenAI or Ollama format).
+func answerChunk(payload []byte, sse bool) bool {
+	if sse {
+		return bytes.Contains(payload, []byte(`"choices":[{`))
+	}
+	return bytes.Contains(payload, []byte(`"done":false`))
+}
 
 // usageReader passes the upstream body through line by line, extracting token counts from
 // Ollama native (prompt_eval_count/eval_count) and OpenAI-style ("usage") payloads.
@@ -520,6 +665,7 @@ type usageReader struct {
 	out           bytes.Buffer
 	eof           bool
 	passthrough   bool
+	ren           *renamer // set when the caller used a route name
 }
 
 const maxLine = 4 << 20
@@ -538,6 +684,9 @@ func (ur *usageReader) Read(p []byte) (int, error) {
 				ur.partial = nil
 			}
 		} else if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				atomic.StoreInt32(&ur.u.broken, 1)
+			}
 			return 0, err
 		}
 	}
@@ -562,7 +711,11 @@ func (ur *usageReader) feed(b []byte) {
 		ur.processLine(line)
 		ur.partial = ur.partial[i+1:]
 	}
-	if len(ur.partial) > maxLine { // huge non-line body (e.g. embeddings): stop parsing
+	limit := maxLine
+	if ur.ren != nil {
+		limit = 64 << 20 // the model name may come last
+	}
+	if len(ur.partial) > limit { // huge non-line body (e.g. embeddings): stop parsing
 		ur.out.Write(ur.partial)
 		ur.partial = nil
 		ur.passthrough = true
@@ -578,6 +731,9 @@ func (ur *usageReader) processLine(line []byte) {
 	if bytes.HasPrefix(t, []byte("data:")) {
 		payload = bytes.TrimSpace(t[5:])
 		isSSE = true
+	}
+	if answerChunk(payload, isSSE) {
+		atomic.AddInt64(&ur.u.chunks, 1)
 	}
 	if len(payload) > 0 && payload[0] == '{' && (bytes.Contains(payload, []byte(`"usage"`)) || bytes.Contains(payload, []byte(`"eval_count"`)) || bytes.Contains(payload, []byte(`"prompt_eval_count"`))) {
 		var m struct {
@@ -605,7 +761,7 @@ func (ur *usageReader) processLine(line []byte) {
 			}
 		}
 	}
-	ur.out.Write(line)
+	ur.out.Write(ur.ren.line(line))
 }
 
 func (ur *usageReader) Close() error { return ur.rc.Close() }
