@@ -1,0 +1,99 @@
+{
+  "format": "ollamadeck-payment/1",
+  "id": "komoju",
+  "name": { "ja": "KOMOJU（カード・コンビニ・PayPay など）", "en": "KOMOJU (cards, konbini, PayPay and more)", "zh-CN": "KOMOJU（信用卡、便利店、PayPay 等）", "zh-TW": "KOMOJU（信用卡、便利商店、PayPay 等）", "ko": "KOMOJU (카드, 편의점, PayPay 등)" },
+  "description": { "zh-CN": "日本支付服务商，日元收款。支持保存信用卡后自动购买。" },
+  "version": "1.0.0",
+  "homepage": "https://docs.komoju.com/",
+  "currency": "JPY",
+  "amount_unit": "minor",
+  "hosts": ["komoju.com"],
+  "params": [
+    { "key": "secret_key", "label": "Secret key（sk_…）", "type": "secret", "required": true },
+    { "key": "webhook_secret", "label": "Webhook secret token", "type": "secret", "required": true, "hint": "在 KOMOJU 后台新建 Webhook 时自己填写的 Secret Token。事件勾选 payment.captured、payment.failed、payment.expired、payment.cancelled" }
+  ],
+  "create": {
+    "type": "request",
+    "method": "POST",
+    "url": "https://komoju.com/api/v1/sessions",
+    "basic_auth": { "username": "{{param.secret_key}}" },
+    "body_type": "json",
+    "body": {
+      "mode": "payment",
+      "amount": { "$number": "{{order.amount_minor}}" },
+      "currency": "{{order.currency}}",
+      "return_url": "{{return_url}}",
+      "email": "{{user.email}}",
+      "payment_data": { "external_order_num": "{{order.no}}" }
+    },
+    "result": { "pay_url": "session_url", "ref": "id", "error": "error.message" }
+  },
+  "create_save": {
+    "type": "request",
+    "method": "POST",
+    "url": "https://komoju.com/api/v1/sessions",
+    "basic_auth": { "username": "{{param.secret_key}}" },
+    "body_type": "json",
+    "body": {
+      "mode": "customer_payment",
+      "amount": { "$number": "{{order.amount_minor}}" },
+      "currency": "{{order.currency}}",
+      "return_url": "{{return_url}}",
+      "email": "{{user.email}}",
+      "payment_types": ["credit_card"],
+      "payment_data": { "external_order_num": "{{order.no}}" }
+    },
+    "result": { "pay_url": "session_url", "ref": "id", "error": "error.message" }
+  },
+  "notify": {
+    "method": "POST",
+    "format": "json",
+    "verify": { "algorithm": "hmac-sha256", "source": "raw", "key": "{{param.webhook_secret}}", "header": "X-Komoju-Signature" },
+    "result": {
+      "order": "data.external_order_num",
+      "amount": "data.total",
+      "currency": "data.currency",
+      "ref": "data.id",
+      "paid": { "path": "data.status", "in": ["captured"] },
+      "failed": { "path": "data.status", "in": ["failed", "expired", "cancelled"] },
+      "token": "data.customer"
+    }
+  },
+  "query": {
+    "method": "GET",
+    "url": "https://komoju.com/api/v1/payments",
+    "query": { "external_order_num": "{{order.no}}" },
+    "basic_auth": { "username": "{{param.secret_key}}" },
+    "result": {
+      "order": "data.0.external_order_num",
+      "amount": "data.0.total",
+      "currency": "data.0.currency",
+      "ref": "data.0.id",
+      "paid": { "path": "data.0.status", "in": ["captured"] },
+      "failed": { "path": "data.0.status", "in": ["failed", "expired", "cancelled"] },
+      "token": "data.0.customer"
+    }
+  },
+  "charge": {
+    "method": "POST",
+    "url": "https://komoju.com/api/v1/payments",
+    "basic_auth": { "username": "{{param.secret_key}}" },
+    "body_type": "json",
+    "body": {
+      "amount": { "$number": "{{order.amount_minor}}" },
+      "currency": "{{order.currency}}",
+      "customer": "{{saved.token}}",
+      "external_order_num": "{{order.no}}",
+      "description": "{{order.product}}"
+    },
+    "result": {
+      "order": "external_order_num",
+      "amount": "total",
+      "currency": "currency",
+      "ref": "id",
+      "paid": { "path": "status", "in": ["captured"] },
+      "failed": { "path": "status", "in": ["failed", "expired", "cancelled"] },
+      "error": "error.message"
+    }
+  }
+}

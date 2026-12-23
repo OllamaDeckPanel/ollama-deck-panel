@@ -329,9 +329,13 @@ func (a *App) hCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "用户名不能为空，密码至少 8 位")
 		return
 	}
-	if _, err := a.db.Exec(`INSERT INTO users(username,password_hash,role,created_at,system_prompt,allowed_models) VALUES(?,?,?,?,?,?)`, in.Username, hashPassword(in.Password), in.Role, time.Now().Unix(), strings.TrimSpace(in.SystemPrompt), jsonStr(cleanModels(in.AllowedModels))); err != nil {
+	id, err := a.db.Insert(`INSERT INTO users(username,password_hash,role,created_at,system_prompt,allowed_models) VALUES(?,?,?,?,?,?)`, in.Username, hashPassword(in.Password), in.Role, time.Now().Unix(), strings.TrimSpace(in.SystemPrompt), jsonStr(cleanModels(in.AllowedModels)))
+	if err != nil {
 		writeErr(w, 400, "创建失败（用户名可能已存在）")
 		return
+	}
+	if in.Role == "user" && a.portal().TrialAdminUsers {
+		a.grantTrial(id)
 	}
 	a.audit(currentUser(r), panelIP(r), "user_create", in.Username, map[string]string{"role": in.Role})
 	writeJSON(w, 200, map[string]any{"ok": true})

@@ -291,3 +291,5 @@ a.button:hover { border-color: var(--primary); text-decoration: none; }
 .row > button, .row > a.button { white-space: nowrap; flex-shrink: 0; }
 .sidebar-foot .row { flex-wrap: wrap; }
 .sidebar-foot button { white-space: nowrap; }
+.pay-option { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; padding: 12px 14px; margin: 6px 0; text-align: left; }
+.pay-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }

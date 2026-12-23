@@ -1,0 +1,23 @@
+{
+  "format": "ollamadeck-payment/1",
+  "id": "bank-transfer",
+  "name": { "zh-CN": "银行转账", "zh-TW": "銀行轉帳", "en": "Bank transfer", "ja": "銀行振込", "ko": "계좌 이체" },
+  "description": { "zh-CN": "客户按说明转账，管理员收到款后在「订单」里点“标记已付款”才开通。" },
+  "version": "1.0.0",
+  "currency": "{{param.currency}}",
+  "params": [
+    { "key": "currency", "label": "收款货币", "type": "select", "required": true, "default": "JPY",
+      "options": [ { "value": "JPY", "label": "日元 JPY" }, { "value": "USD", "label": "美元 USD" }, { "value": "EUR", "label": "欧元 EUR" } ] },
+    { "key": "account", "label": "收款账户信息", "type": "textarea", "required": true, "hint": "银行、支行、账号、户名，会原样显示给客户" }
+  ],
+  "create": {
+    "type": "manual",
+    "instructions": {
+      "ja": "次の口座に {{order.amount}} {{order.currency}} をお振り込みください。\n\n{{param.account}}\n\n振込名義の前に注文番号 {{order.id}} をご記入ください。入金確認後にクレジットを追加します。振込手数料はお客様のご負担となります。",
+      "en": "Please transfer {{order.amount}} {{order.currency}} to this account.\n\n{{param.account}}\n\nPut order number {{order.id}} in the payment reference. Credits are added once we have confirmed the payment.",
+      "zh-CN": "请转账 {{order.amount}} {{order.currency}} 到以下账户。\n\n{{param.account}}\n\n转账备注请写订单号 {{order.id}}。我们确认到账后开通额度。",
+      "zh-TW": "請轉帳 {{order.amount}} {{order.currency}} 到以下帳戶。\n\n{{param.account}}\n\n轉帳備註請寫訂單號 {{order.id}}。我們確認入帳後開通額度。",
+      "ko": "다음 계좌로 {{order.amount}} {{order.currency}}를 이체해 주세요.\n\n{{param.account}}\n\n이체 메모에 주문 번호 {{order.id}}를 적어 주세요. 입금이 확인되면 크레딧을 추가합니다."
+    }
+  }
+}

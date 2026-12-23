@@ -4,10 +4,11 @@ import { get, post, put, del, fmtTime } from '../api'
 import { Badge, Copy, Empty, ErrorBox, Field, Modal, useLoad, useToast } from '../ui'
 import { countryName } from '../i18n'
 import { fmtTok } from './Home'
+import PayFiles from './PayFiles'
 
 const usd = (n: number) => '$' + (n || 0).toFixed(2)
 const TABS = [
-  ['settings', '基本设置'], ['login', '登录方式'], ['pay', '支付与邮件'], ['b2b', '企业审核'], ['orders', '订单'],
+  ['settings', '基本设置'], ['login', '登录方式'], ['pay', 'Stripe 与邮件'], ['channels', '支付渠道'], ['b2b', '企业审核'], ['orders', '订单'],
   ['statements', '月结账单'], ['licenses', '商用模型'], ['customers', '客户'], ['legal', '法律文本'],
 ] as const
 
@@ -18,6 +19,7 @@ export default function Commercial() {
       <h1>商用设置</h1>
       <div className="tabs">{TABS.map(([k, l]) => <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>{l}</button>)}</div>
       {(tab === 'settings' || tab === 'login' || tab === 'pay') && <PortalSettings part={tab} />}
+      {tab === 'channels' && <PayFiles />}
       {tab === 'b2b' && <B2B />}
       {tab === 'orders' && <Orders />}
       {tab === 'statements' && <Statements />}
@@ -35,7 +37,8 @@ function PortalSettings({ part }: { part: string }) {
   const [c, setC] = useState<any>(null)
   const [err, setErr] = useState('')
   const [testTo, setTestTo] = useState('')
-  useEffect(() => { if (data) setC({ ...data, blocked_text: (data.blocked_countries || []).join(' ') }) }, [data])
+  const [trialMode, setTrialMode] = useState('none')
+  useEffect(() => { if (data) setC({ ...data, blocked_text: (data.blocked_countries || []).join(' ') }); if (data) setTrialMode(data.trial_tokens > 0 ? 'tokens' : data.trial_product_id > 0 ? 'product' : 'none') }, [data])
   if (!c) return <ErrorBox error={error} />
   const set = (path: string, v: any) => {
     const n = structuredClone(c); const ks = path.split('.'); let o = n
@@ -80,11 +83,20 @@ function PortalSettings({ part }: { part: string }) {
           <input value={c.blocked_text} onChange={e => set('blocked_text', e.target.value)} />
         </Field>
         <Field label="条款版本" hint="修改法律文本后把版本号加 1，已注册的客户下次登录时需要重新同意。"><input value={c.terms_version} onChange={e => set('terms_version', e.target.value)} style={{ width: 120 }} /></Field>
-        <Field label="注册赠送" hint="邮箱验证通过后自动开通的商品（只送一次）。">
-          <select value={c.trial_product_id || 0} onChange={e => set('trial_product_id', +e.target.value)}>
-            <option value={0}>不赠送</option>{(products.data?.products || []).map((p: any) => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </select>
-        </Field>
+        <div className="sub-card">
+          <b>新用户测试额度</b>
+          <div className="small muted">自助注册的用户在邮箱验证通过后自动到账，每个用户只送一次。改动只影响之后的新用户。</div>
+          <label className="small">赠送方式 <select value={trialMode} onChange={e => { const m = e.target.value; setTrialMode(m); setC({ ...c, trial_tokens: m === 'tokens' ? (c.trial_tokens || 100000) : 0, trial_days: c.trial_days || 30, trial_product_id: m === 'product' ? (products.data?.products?.[0]?.id || 0) : 0 }) }}>
+            <option value="none">不赠送</option><option value="tokens">指定 Token 数量</option><option value="product">赠送一个商品</option></select></label>
+          {trialMode === 'tokens' && <div className="grid2">
+            <Field label="赠送数量（Token）" hint={`${fmtTok(c.trial_tokens)} tokens（输入和输出合计）`}><input type="number" min={1} step={10000} value={c.trial_tokens || ''} onChange={e => set('trial_tokens', Math.round(+e.target.value))} /></Field>
+            <Field label="有效期（天）" hint="1–180 天，到期未用完作废"><input type="number" min={1} max={180} value={c.trial_days || ''} onChange={e => set('trial_days', Math.round(+e.target.value))} /></Field>
+          </div>}
+          {trialMode === 'product' && <select value={c.trial_product_id || 0} onChange={e => set('trial_product_id', +e.target.value)}>
+            {!products.data?.products?.length && <option value={0}>还没有商品</option>}{(products.data?.products || []).map((p: any) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>}
+          {trialMode !== 'none' && <label className="check-line"><input type="checkbox" checked={!!c.trial_admin_users} onChange={e => set('trial_admin_users', e.target.checked)} /><span>管理员在「用户」里手动新建的普通用户也赠送（注意：送了额度的用户用完或到期后就不能再调用，直到开通套餐）</span></label>}
+        </div>
         <label className="check-line"><input type="checkbox" checked={c.commercial_only} onChange={e => set('commercial_only', e.target.checked)} /><span><b>只向普通用户开放可商用模型</b>：只有在“商用模型”里标记为可商用的模型才会出现在用户的模型列表、对话和 API 里（管理员不受限）。</span></label>
         <Field label="月结默认单价（美元 / 100 万 tokens）" hint="审核通过的企业账户没有单独设置单价时用这个。"><input type="number" min={0} step="0.01" value={c.postpaid_price} onChange={e => set('postpaid_price', +e.target.value)} style={{ width: 160 }} /></Field>
       </div>}
@@ -106,7 +118,12 @@ function PortalSettings({ part }: { part: string }) {
             {secret(c.stripe_secret, 'stripe_secret_new', 'Secret key（sk_live_… 或 sk_test_…，建议用受限密钥）')}
             {secret(c.stripe_webhook, 'stripe_webhook_new', 'Webhook signing secret（whsec_…）')}
           </div>
-          <div className="small">Webhook 地址：<code>{c.webhook_url}</code> <Copy text={c.webhook_url} /> · 事件选 <code>checkout.session.completed</code>、<code>checkout.session.async_payment_succeeded</code>、<code>checkout.session.async_payment_failed</code>、<code>checkout.session.expired</code></div>
+          <div className="small">Webhook 地址：<code>{c.webhook_url}</code> <Copy text={c.webhook_url} /> · 事件选 <code>checkout.session.completed</code>、<code>checkout.session.async_payment_succeeded</code>、<code>checkout.session.async_payment_failed</code>、<code>checkout.session.expired</code>；开放自动购买时再加 <code>payment_intent.succeeded</code>、<code>payment_intent.payment_failed</code></div>
+        </div>
+        <div className="card">
+          <h3>自动购买 {data.auto_buy ? <Badge kind="ok">已开放</Badge> : <Badge kind="muted">未开放</Badge>}</h3>
+          <label className="check-line"><input type="checkbox" checked={!!c.auto_buy} onChange={e => set('auto_buy', e.target.checked)} /><span>允许客户开启自动购买（到期自动续费、额度快用完自动充值）</span></label>
+          <p className="muted small">默认关闭。只有客户自己选好商品、时机和每月上限，勾选同意并保存支付方式后才会扣款。商品的价格或额度改变后会自动暂停，等客户重新同意。支持 Stripe（信用卡），以及写了 charge 的支付文件。开放前请先在法律文本里写明自动扣款的条件和取消方法，并配置好邮件，否则客户收不到扣款通知。关闭这个开关会停止所有自动扣款。Stripe 用受限密钥时，需要 Checkout Sessions、PaymentIntents、PaymentMethods 的写权限和 SetupIntents 的读权限。</p>
         </div>
         <div className="card">
           <h3>邮件（SMTP） {live([!data.smtp?.host && '服务器', !data.smtp?.from && '发件人'], true)}</h3>
@@ -178,10 +195,10 @@ function Orders() {
   const paid = data.filter(o => o.status === 'paid')
   return (
     <div className="card">
-      <p className="muted small">已支付 {paid.length} 单，共 {usd(paid.reduce((s, o) => s + o.amount_usd, 0))}。退款请在 Stripe 后台操作，再到“商品套餐”里调整或结束对应的用户套餐。</p>
+      <p className="muted small">已支付 {paid.length} 单，共 {usd(paid.reduce((s, o) => s + o.amount_usd, 0))}。退款请在对应的支付平台后台操作，再到“商品套餐”里调整或结束对应的用户套餐。</p>
       {data.length === 0 ? <Empty>还没有订单</Empty> :
-        <div className="table-wrap"><table><thead><tr><th>#</th><th>用户</th><th>商品</th><th>金额</th><th>国家</th><th>状态</th><th>时间</th><th></th></tr></thead><tbody>
-          {data.map(o => <tr key={o.id}><td>{o.id}</td><td className="small">{o.username}</td><td>{o.product_name}</td><td>{usd(o.amount_usd)}</td><td>{o.country}</td>
+        <div className="table-wrap"><table><thead><tr><th>#</th><th>用户</th><th>商品</th><th>金额</th><th>支付方式</th><th>国家</th><th>状态</th><th>时间</th><th></th></tr></thead><tbody>
+          {data.map(o => <tr key={o.id}><td>{o.id}</td><td className="small">{o.username}</td><td>{o.product_name}</td><td>{usd(o.amount_usd)}{o.pay_amount && <div className="small muted">{o.pay_amount}</div>}</td><td className="small">{o.provider.replace(/^file:/, '')}{o.auto && <> <Badge kind="info">{o.auto === 'expiry' ? '自动续费' : '自动充值'}</Badge></>}{o.pay_no && <div className="muted">{o.pay_no}</div>}</td><td>{o.country}</td>
             <td><Badge kind={kind[o.status]}>{label[o.status] || o.status}</Badge></td><td className="small">{fmtTime(o.paid_at || o.created_at)}</td>
             <td>{o.status === 'pending' && <button className="small ghost" onClick={async () => {
               if (!confirm(`确认已收到订单 #${o.id} 的款项（${usd(o.amount_usd)}）？会立即给用户开通。`)) return

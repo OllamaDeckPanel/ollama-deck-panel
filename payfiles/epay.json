@@ -1,0 +1,58 @@
+{
+  "format": "ollamadeck-payment/1",
+  "id": "epay",
+  "name": { "zh-CN": "支付宝 / 微信支付", "zh-TW": "支付寶 / 微信支付", "en": "Alipay / WeChat Pay", "ja": "Alipay / WeChat Pay", "ko": "Alipay / WeChat Pay" },
+  "description": { "zh-CN": "易支付协议 V1（MD5 签名）。适用于兼容该协议的网关。请选择有支付牌照或正规授权的服务商。" },
+  "version": "1.0.0",
+  "currency": "CNY",
+  "amount_unit": "decimal",
+  "params": [
+    { "key": "gateway", "label": "网关地址", "type": "url", "required": true, "hint": "例如 https://pay.example.com ，不带 submit.php" },
+    { "key": "pid", "label": "商户 ID（pid）", "type": "text", "required": true },
+    { "key": "key", "label": "商户密钥（key）", "type": "secret", "required": true },
+    { "key": "type", "label": "支付方式", "type": "select", "hint": "选“由客户在收银台选择”时不传 type",
+      "options": [
+        { "value": "", "label": "由客户在收银台选择" },
+        { "value": "alipay", "label": "支付宝" },
+        { "value": "wxpay", "label": "微信支付" }
+      ] }
+  ],
+  "create": {
+    "type": "form",
+    "url": "{{param.gateway}}/submit.php",
+    "body": {
+      "pid": "{{param.pid}}",
+      "type": "{{param.type}}",
+      "out_trade_no": "{{order.no}}",
+      "notify_url": "{{notify_url}}",
+      "return_url": "{{return_url}}",
+      "name": "{{order.product}}",
+      "money": "{{order.amount}}",
+      "sign_type": "MD5"
+    },
+    "sign": { "algorithm": "md5", "source": "sorted", "exclude": ["sign_type"], "suffix": "{{param.key}}", "field": "sign" }
+  },
+  "notify": {
+    "method": "GET",
+    "format": "query",
+    "verify": { "algorithm": "md5", "source": "sorted", "exclude": ["sign_type"], "suffix": "{{param.key}}", "field": "sign" },
+    "result": {
+      "order": "out_trade_no",
+      "amount": "money",
+      "ref": "trade_no",
+      "paid": { "path": "trade_status", "in": ["TRADE_SUCCESS"] }
+    },
+    "reply": { "body": "success" }
+  },
+  "query": {
+    "method": "GET",
+    "url": "{{param.gateway}}/api.php",
+    "query": { "act": "order", "pid": "{{param.pid}}", "key": "{{param.key}}", "out_trade_no": "{{order.no}}" },
+    "result": {
+      "order": "out_trade_no",
+      "amount": "money",
+      "ref": "trade_no",
+      "paid": { "path": "status", "in": ["1"] }
+    }
+  }
+}

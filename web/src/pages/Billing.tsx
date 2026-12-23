@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import qrcode from 'qrcode-generator'
 import { get, post } from '../api'
-import { Badge, Empty, ErrorBox, Field, useLoad, useToast } from '../ui'
+import { Badge, Empty, ErrorBox, Field, Modal, useLoad, useToast } from '../ui'
 import { t, useLang, CountrySelect, countryName, errText, getLang } from '../i18n'
 import { fmtTok } from './Home'
 import { hashParams, LegalLinks, usePortal } from './Auth'
@@ -8,30 +9,55 @@ import { hashParams, LegalLinks, usePortal } from './Auth'
 export const usd = (n: number) => new Intl.NumberFormat(getLang(), { style: 'currency', currency: 'USD' }).format(n || 0)
 const fmtDate = (ts: number) => ts ? new Date(ts * 1000).toLocaleDateString(getLang()) : '-'
 
+// money in a channel's own currency, rounded the same way the server does
+const inCurrency = (c: any, price: number) => new Intl.NumberFormat(getLang(), { style: 'currency', currency: c.currency, minimumFractionDigits: c.decimals, maximumFractionDigits: c.decimals }).format(Math.round(price * c.rate * 10 ** c.decimals) / 10 ** c.decimals)
+const channelName = (c: any) => c.id === 'stripe' ? t('pay.stripe') : c.name
+const fits = (c: any, price: number) => price >= (c.min_usd || 0) && (!c.max_usd || price <= c.max_usd)
+
 export default function Billing() {
-  useLang()
-  const shop = useLoad(() => get('/billing/shop'), [])
+  const lang = useLang()
+  const shop = useLoad(() => get('/billing/shop?lang=' + lang), [lang])
   const orders = useLoad(() => get<any[]>('/billing/orders'), [], 0)
   const acct = useLoad(() => get('/account'), [])
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(0)
+  const [choose, setChoose] = useState<any>(null)
+  const [pay, setPay] = useState<any>(null)
   const q = hashParams()
+  const watch = Number(q.get('order') || 0) || pay?.order_id || 0
   const verified = acct.data && (!acct.data.source || acct.data.email_verified)
-  const buy = async (id: number) => {
-    setErr(''); setBusy(id)
-    try { const r = await post('/billing/checkout', { product_id: id }); location.href = r.url } catch (e) { setErr(errText(e)); setBusy(0) }
+  const channels: any[] = shop.data?.channels || []
+  // open a payment page, or show a QR code / instructions here
+  const start = (p: any) => {
+    if (p.form && p.url) {
+      const f = document.createElement('form')
+      f.method = 'POST'; f.action = p.url
+      for (const k in p.form) { const i = document.createElement('input'); i.type = 'hidden'; i.name = k; i.value = p.form[k]; f.appendChild(i) }
+      document.body.appendChild(f); f.submit()
+    } else if (p.url) location.href = p.url
+    else { setPay(p); setBusy(0); orders.reload() }
+  }
+  const buy = async (product: any, channel: string) => {
+    setErr(''); setBusy(product.id); setChoose(null)
+    try { start(await post('/billing/checkout', { product_id: product.id, channel, lang })) } catch (e) { setErr(errText(e)); setBusy(0) }
+  }
+  const pick = (p: any) => {
+    const ok = channels.filter(c => fits(c, p.price_usd))
+    if (ok.length === 1 && ok[0].currency === 'USD') buy(p, ok[0].id)
+    else setChoose({ product: p, list: ok })
   }
   return (
     <div>
       <h1>{t('billing.title')}</h1>
-      {q.get('paid') && <div className="alert ok">{t('billing.paid_notice')}</div>}
+      {watch > 0 && !pay?.instructions && <OrderWatch id={watch} onDone={() => { orders.reload(); setPay(null) }} />}
+      {q.get('auto') && <div className="alert ok">{t('auto.saved_notice')}</div>}
       {q.get('cancelled') && <div className="alert info">{t('billing.cancelled_notice')}</div>}
       {acct.data && !verified && <div className="alert warn">{t('billing.verify_first')}</div>}
       <ErrorBox error={err || shop.error} />
       <div className="card">
         <h3>{t('billing.buy_title')}</h3>
         <p className="muted small">{t('billing.buy_desc')}</p>
-        {shop.data && !shop.data.stripe && <div className="alert info">{t('billing.pay_off')}</div>}
+        {shop.data && !channels.length && <div className="alert info">{t('billing.pay_off')}</div>}
         {shop.data && (shop.data.products.length === 0 ? <Empty>{t('billing.no_products')}</Empty> :
           <div className="shop-grid">
             {shop.data.products.map((p: any) => <div key={p.id} className="shop-item">
@@ -43,21 +69,119 @@ export default function Billing() {
                 {p.monthly_quota > 0 && <li>{t('billing.monthly', { n: fmtTok(p.monthly_quota) })}</li>}
                 <li>{t('billing.valid_for', { n: p.valid_days })}</li>
               </ul>
-              <button className="primary block" disabled={!shop.data.stripe || !verified || busy > 0} onClick={() => buy(p.id)}>{busy === p.id ? t('billing.redirecting') : t('billing.buy')}</button>
+              <button className="primary block" disabled={!channels.length || !verified || busy > 0} onClick={() => pick(p)}>{busy === p.id ? t('billing.redirecting') : t('billing.buy')}</button>
             </div>)}
           </div>)}
         <div className="small muted billing-legal">{t('billing.legal_links')} <LegalLinks /></div>
       </div>
+      {shop.data && <AutoBuy shop={shop.data} verified={!!verified} start={start} />}
       <div className="card">
         <h3>{t('billing.orders')}</h3>
         {!orders.data?.length ? <Empty>{t('billing.no_orders')}</Empty> :
-          <div className="table-wrap"><table><thead><tr><th>{t('billing.order')}</th><th>{t('billing.product')}</th><th>{t('common.amount')}</th><th>{t('common.status')}</th><th>{t('common.date')}</th></tr></thead><tbody>
-            {orders.data.map(o => <tr key={o.id}><td>#{o.id}</td><td>{o.product_name}</td><td>{usd(o.amount_usd)}</td>
+          <div className="table-wrap"><table><thead><tr><th>{t('billing.order')}</th><th>{t('billing.product')}</th><th>{t('common.amount')}</th><th>{t('common.status')}</th><th>{t('common.date')}</th><th></th></tr></thead><tbody>
+            {orders.data.map(o => <tr key={o.id}><td>#{o.id}</td><td>{o.product_name}{o.auto && <> <Badge kind="info">{t('pay.auto_' + o.auto)}</Badge></>}</td>
+              <td>{usd(o.amount_usd)}{o.pay_amount && !o.pay_amount.endsWith(' USD') && <div className="small muted">{o.pay_amount}</div>}</td>
               <td><Badge kind={o.status === 'paid' ? 'ok' : o.status === 'pending' ? 'warn' : 'muted'}>{t('billing.st_' + o.status)}</Badge></td>
-              <td>{fmtDate(o.paid_at || o.created_at)}</td></tr>)}
+              <td>{fmtDate(o.paid_at || o.created_at)}</td>
+              <td>{o.pay && <button className="small" onClick={() => start({ ...o.pay, order_id: o.id })}>{t('pay.resume')}</button>}</td></tr>)}
           </tbody></table></div>}
       </div>
       <Postpaid verified={!!verified} />
+      {choose && <Modal title={t('pay.choose')} onClose={() => setChoose(null)}>
+        <div><b>{choose.product.name}</b> · {usd(choose.product.price_usd)}</div>
+        {choose.list.length === 0 && <div className="alert info">{t('pay.no_method')}</div>}
+        {choose.list.map((c: any) => <button key={c.id} className="pay-option" onClick={() => buy(choose.product, c.id)}>
+          <span>{channelName(c)}</span><b>{inCurrency(c, choose.product.price_usd)}</b></button>)}
+      </Modal>}
+      {pay?.qr && <Modal title={t('pay.scan')} onClose={() => setPay(null)}><QR text={pay.qr} /><p className="small muted">{t('pay.checking')}</p></Modal>}
+      {pay?.instructions && <Modal title={t('pay.manual_title')} onClose={() => setPay(null)}><div className="pay-text">{pay.instructions}</div></Modal>}
+    </div>
+  )
+}
+
+function QR({ text }: { text: string }) {
+  const q = qrcode(0, 'M'); q.addData(text); q.make()
+  return <div className="qr" dangerouslySetInnerHTML={{ __html: q.createSvgTag({ cellSize: 5, margin: 2, scalable: true }) }} />
+}
+
+// polls one order after the customer comes back from the payment page
+function OrderWatch({ id, onDone }: { id: number; onDone: () => void }) {
+  const [o, setO] = useState<any>(null)
+  const [n, setN] = useState(0)
+  const done = o && o.status !== 'pending'
+  useEffect(() => { setO(null); setN(0) }, [id])
+  useEffect(() => {
+    if (done || n > 60) return
+    const h = setTimeout(async () => {
+      try { const r = await get('/billing/orders/' + id); setO(r); if (r.status !== 'pending') onDone() } catch { /* try again */ }
+      setN(n + 1)
+    }, n === 0 ? 300 : n < 20 ? 3000 : 10000)
+    return () => clearTimeout(h)
+  }, [id, n, done]) // eslint-disable-line
+  if (done) return <div className={'alert ' + (o.status === 'paid' ? 'ok' : 'err')}>{t(o.status === 'paid' ? 'pay.done' : 'pay.failed')} (#{id})</div>
+  return <div className="alert info">{t(n > 20 ? 'pay.still_pending' : 'pay.checking')} (#{id})</div>
+}
+
+function AutoBuy({ shop, verified, start }: { shop: any; verified: boolean; start: (p: any) => void }) {
+  const toast = useToast()
+  const { data, reload } = useLoad(() => get('/billing/autobuy'), [], 20000)
+  const [f, setF] = useState<any>(null)
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  const s = data?.settings
+  const auto: any[] = shop.channels.filter((c: any) => c.auto)
+  if (!data || (!s && (!data.available || !auto.length || !shop.products.length))) return null
+  const canEdit = data.available && auto.length > 0 && shop.products.length > 0
+  const product = f && shop.products.find((p: any) => p.id === +f.product_id)
+  const usable = product ? auto.filter(c => fits(c, product.price_usd)) : []
+  const chan = usable.find(c => c.id === f?.channel) || usable[0]
+  const keeps = s && chan?.id === s.channel && (s.status === 'on' || (s.status === 'paused' && s.last_error === 'price_changed'))
+  const open = () => {
+    const p = shop.products.find((x: any) => x.id === s?.product_id) || shop.products[0]
+    setErr(''); setF({ product_id: p.id, channel: s?.channel || auto[0].id, on_expiry: s ? s.on_expiry : true, on_low: s ? s.on_low : false, threshold_pct: s?.threshold_pct || 10, cap_usd: s?.cap_usd || Math.ceil(p.price_usd * 2), accept: false })
+  }
+  const save = async () => {
+    setErr(''); setBusy(true)
+    try {
+      const r = await post('/billing/autobuy', { ...f, product_id: +f.product_id, channel: chan?.id || '', cap_usd: +f.cap_usd, price_usd: product.price_usd })
+      setF(null); reload()
+      if (r.ok) toast(t('common.saved')); else start(r)
+    } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
+  }
+  const why = s?.last_error ? t('auto.err_' + (s.last_error === 'declined' && s.status === 'paused' ? 'declined_paused' : s.last_error)) : ''
+  const pname = shop.products.find((x: any) => x.id === s?.product_id)?.name || '-'
+  return (
+    <div className="card">
+      <div className="row between"><h3>{t('auto.title')}</h3>{s && <Badge kind={s.status === 'on' ? 'ok' : 'warn'}>{t('auto.' + s.status)}</Badge>}</div>
+      <p className="muted small">{t('auto.desc')}</p>
+      {why && <div className="alert warn">{why}</div>}
+      {s && <table className="kv"><tbody>
+        <tr><td>{t('auto.product')}</td><td>{pname}</td></tr>
+        <tr><td>{t('auto.when')}</td><td>{s.on_expiry && <div>{t('auto.when_expiry')}</div>}{s.on_low && <div>{t('auto.when_low')} {s.threshold_pct}% {t('auto.of_product')}</div>}</td></tr>
+        <tr><td>{t('auto.cap')}</td><td>{usd(s.cap_usd)} · {t('auto.spent', { usd: usd(data.spent_usd) })}</td></tr>
+        {s.token_label && <tr><td>{t('pay.method')}</td><td>{s.token_label}</td></tr>}
+      </tbody></table>}
+      <div className="row gap-s">
+        {canEdit && <button className={s ? '' : 'primary'} disabled={!verified} onClick={open}>{t(s ? 'auto.edit' : 'auto.setup')}</button>}
+        {s && <button className="ghost danger" onClick={async () => { if (confirm(t('auto.off_confirm'))) { try { await post('/billing/autobuy/off'); reload() } catch (e) { toast(errText(e), 'err') } } }}>{t('auto.off')}</button>}
+      </div>
+      {f && product && <Modal title={t('auto.title')} onClose={() => setF(null)}>
+        <Field label={t('auto.product')}><select value={f.product_id} onChange={e => { const p = shop.products.find((x: any) => x.id === +e.target.value); setF({ ...f, product_id: p.id, cap_usd: Math.max(+f.cap_usd || 0, Math.ceil(p.price_usd)), accept: false }) }}>
+          {shop.products.map((p: any) => <option key={p.id} value={p.id}>{p.name} · {usd(p.price_usd)} · {t('billing.valid_for', { n: p.valid_days })}</option>)}</select></Field>
+        <div className="field"><span className="field-label">{t('auto.when')}</span>
+          <label className="check-line"><input type="checkbox" checked={f.on_expiry} onChange={e => setF({ ...f, on_expiry: e.target.checked, accept: false })} /><span>{t('auto.when_expiry')}</span></label>
+          {product.token_quota > 0 && <label className="check-line"><input type="checkbox" checked={f.on_low} onChange={e => setF({ ...f, on_low: e.target.checked, accept: false })} /><span>{t('auto.when_low')}{' '}
+            <select style={{ width: 'auto' }} value={f.threshold_pct} onChange={e => setF({ ...f, threshold_pct: +e.target.value, accept: false })}>{[5, 10, 20, 30].map(n => <option key={n} value={n}>{n}% ({fmtTok(product.token_quota * n / 100)})</option>)}</select> {t('auto.of_product')}</span></label>}
+        </div>
+        <Field label={t('auto.cap')} hint={t('auto.cap_hint')}><input type="number" min={product.price_usd} step="1" value={f.cap_usd} onChange={e => setF({ ...f, cap_usd: e.target.value, accept: false })} /></Field>
+        {usable.length === 0 ? <div className="alert info">{t('pay.no_method')}</div> : <Field label={t('pay.method')}><select value={chan.id} onChange={e => setF({ ...f, channel: e.target.value, accept: false })}>
+          {usable.map(c => <option key={c.id} value={c.id}>{channelName(c)} · {inCurrency(c, product.price_usd)}</option>)}</select></Field>}
+        {chan && !keeps && <p className="small muted">{chan.id === 'stripe' ? t('auto.flow_setup') : t('auto.flow_purchase', { usd: inCurrency(chan, product.price_usd) })}</p>}
+        <label className="check-line"><input type="checkbox" checked={f.accept} onChange={e => setF({ ...f, accept: e.target.checked })} /><span>{t('auto.consent', { usd: usd(product.price_usd) + (chan && chan.currency !== 'USD' ? ` (${inCurrency(chan, product.price_usd)})` : ''), product: product.name, cap: usd(+f.cap_usd || 0) })}</span></label>
+        <div className="small muted">{t('billing.legal_links')} <LegalLinks /></div>
+        <ErrorBox error={err} />
+        <button className="primary" disabled={!f.accept || !chan || busy} onClick={save}>{t('auto.save')}</button>
+      </Modal>}
     </div>
   )
 }
