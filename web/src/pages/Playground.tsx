@@ -4,7 +4,7 @@ import { get, post, put, del, fmtTime } from '../api'
 import { Badge, Empty, ErrorBox, Modal, useLoad, useToast } from '../ui'
 import Markdown from './Markdown'
 import type { Me } from '../App'
-import { KINDS, KindIcons, kindIcon, modelIcon } from './ModelKind'
+import { KINDS, kindIcon, modelIcon } from './ModelKind'
 
 // images: full-size base64 (no data: prefix) sent to the model; thumbs: small data URLs for display
 type Msg = { role: 'user' | 'assistant' | 'system'; content: string; thinking?: string; stats?: string; images?: string[]; thumbs?: string[]; note?: string }
@@ -297,7 +297,6 @@ export default function Playground({ me }: { me: Me }) {
               {kinds.map(k => <button key={k} className={'ghost small' + (kind === k ? ' active' : '')} aria-pressed={kind === k} aria-label={t('kind.' + k)} title={t('kind.' + k)} disabled={busy} onClick={() => pickKind(kind === k ? '' : k)}>{kindIcon(k)}</button>)}
             </span>}
             {cur && <span className="row gap-s small">
-              <KindIcons kinds={cur.kinds} />
               {cur.devices?.length > 1 && <span className="badge ok">{t('chat.n_devices', { n: cur.devices.length })}</span>}
               {cur.tps > 0 && <span className="badge info">{cur.tps.toFixed(1)} tok/s</span>}
             </span>}
@@ -369,7 +368,7 @@ export default function Playground({ me }: { me: Me }) {
             <textarea ref={taRef} rows={1} value={input} onChange={e => setInput(e.target.value)}
               onPaste={e => { const fs = Array.from(e.clipboardData.files || []); if (fs.length) { e.preventDefault(); addFiles(fs) } }}
               onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }}
-              placeholder={m ? t('chat.input_ph', { m }) : t('chat.pick_model')} />
+              placeholder={m ? t('chat.input_ph', { m: auto ? t('chat.auto') : cur?.title || m }) : t('chat.pick_model')} />
             <div className="composer-row">
               <input ref={fileRef} type="file" accept="image/*,video/*" multiple hidden onChange={e => addFiles(e.target.files)} />
               <button className="icon-btn" title={vision ? t('chat.attach') : t('chat.no_vision')} disabled={busy || reading || !vision} onClick={() => fileRef.current?.click()}>📎</button>
