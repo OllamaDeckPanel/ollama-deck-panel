@@ -188,16 +188,17 @@ func TestRouteRenameAndFailover(t *testing.T) {
 	if st, body = e.call(t, e.user, "POST", "/api/chat", chatBody); st != 200 {
 		t.Fatal(st, body)
 	}
-	time.Sleep(100 * time.Millisecond)
-	var model, up string
-	e.app.db.QueryRow(`SELECT model,upstream_model FROM request_logs ORDER BY id DESC LIMIT 1`).Scan(&model, &up)
-	if model != "chat-pro" || up != "hf.co/x/Qwen3-8B-GGUF:Q4_K_M" {
-		t.Fatal(model, up)
+	// logs are written in the background, in any order: 2 answers from a, 4 from b
+	var onA, onB, tok int64
+	for i := 0; i < 60 && (onA != 2 || onB != 4 || tok != 6*7); i++ {
+		time.Sleep(50 * time.Millisecond)
+		q := `SELECT COUNT(*) FROM request_logs WHERE status=200 AND model='chat-pro' AND upstream_model=?`
+		e.app.db.QueryRow(q, "qwen3:8b").Scan(&onA)
+		e.app.db.QueryRow(q, "hf.co/x/Qwen3-8B-GGUF:Q4_K_M").Scan(&onB)
+		e.app.db.QueryRow(`SELECT COALESCE(SUM(completion_tokens),0) FROM usage_daily WHERE model='chat-pro'`).Scan(&tok)
 	}
-	var tok int64
-	e.app.db.QueryRow(`SELECT SUM(completion_tokens) FROM usage_daily WHERE model='chat-pro'`).Scan(&tok)
-	if tok != 6*7 {
-		t.Fatal("tokens", tok)
+	if onA != 2 || onB != 4 || tok != 6*7 {
+		t.Fatal(onA, onB, tok)
 	}
 	for _, d := range []*fakeOllama{a, b} {
 		if n := atomic.LoadInt64(e.app.devices.inflightPtr(d.id)); n != 0 {
