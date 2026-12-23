@@ -79,6 +79,18 @@ func (a *App) totpState(uid int64) totpState {
 }
 
 var errTOTPNeedSetup = errors.New("请先绑定谷歌验证器（Google Authenticator）")
+var errTOTPBad = errors.New("验证码不正确或已用过，请输入谷歌验证器里最新的 6 位数字")
+
+// totpCode gives the UI a stable error code so it can show the message in the user's language.
+func totpErrCode(err error) string {
+	switch err {
+	case errTOTPNeedSetup:
+		return "totp_setup"
+	case errTOTPBad:
+		return "totp_bad"
+	}
+	return ""
+}
 
 // verifyTOTP checks a code for the user and, on success, marks the current session as verified.
 func (a *App) verifyTOTP(r *http.Request, u *User, code string) error {
@@ -92,7 +104,7 @@ func (a *App) verifyTOTP(r *http.Request, u *User, code string) error {
 		c, ok = totpCheck(st.secret, code, 0)
 	}
 	if !ok {
-		return errors.New("验证码不正确或已用过，请输入谷歌验证器里最新的 6 位数字")
+		return errTOTPBad
 	}
 	a.db.Exec(`UPDATE users SET totp_last=? WHERE id=?`, c, u.ID)
 	a.markSessionTOTP(r)
@@ -122,7 +134,7 @@ func (a *App) requireTOTP(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	st := a.totpState(currentUser(r).ID)
-	writeJSON(w, 428, map[string]any{"error": "需要谷歌验证器验证", "need_totp": true, "totp_enabled": st.enabled})
+	writeJSON(w, 428, map[string]any{"error": "需要谷歌验证器验证", "code": "totp_needed", "need_totp": true, "totp_enabled": st.enabled})
 	return false
 }
 
@@ -164,7 +176,7 @@ func (a *App) hTOTPEnable(w http.ResponseWriter, r *http.Request) {
 	}
 	c, ok := totpCheck(st.secret, in.Code, 0)
 	if !ok {
-		writeErr(w, 400, "验证码不正确，请确认手机时间准确，并输入最新的 6 位数字")
+		writeCode(w, 400, "totp_bad_setup", "验证码不正确，请确认手机时间准确，并输入最新的 6 位数字")
 		return
 	}
 	a.db.Exec(`UPDATE users SET totp_enabled=1, totp_last=? WHERE id=?`, c, u.ID)
@@ -180,14 +192,14 @@ func (a *App) hTOTPVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	readJSON(r, &in)
 	if a.loginBlocked(panelIP(r)) {
-		writeErr(w, 429, "尝试次数过多，请稍后再试")
+		writeCode(w, 429, "rate_limited", "尝试次数过多，请稍后再试")
 		return
 	}
 	if err := a.verifyTOTP(r, u, in.Code); err != nil {
 		if err != errTOTPNeedSetup {
 			a.recordLoginFail(panelIP(r))
 		}
-		writeErr(w, 400, err.Error())
+		writeCode(w, 400, totpErrCode(err), err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "valid_seconds": int(totpFreshFor.Seconds())})

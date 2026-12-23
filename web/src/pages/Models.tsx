@@ -3,6 +3,8 @@ import React, { useEffect, useState } from 'react'
 import { get, post, api, fmtBytes, fmtTime, setCurrentDevice, getCurrentDevice } from '../api'
 import { Badge, Empty, ErrorBox, Field, Modal, Progress, useLoad, useToast } from '../ui'
 import type { Me } from '../App'
+import { KindIcons } from './ModelKind'
+import { t as tr, useLang, getLang } from '../i18n'
 
 export function Tasks({ types, onFinish }: { types?: string[]; onFinish?: () => void }) {
   const [tasks, setTasks] = useState<any[]>([])
@@ -55,6 +57,7 @@ export function Tasks({ types, onFinish }: { types?: string[]; onFinish?: () => 
 }
 
 export default function Models({ me }: { me: Me }) {
+  useLang()
   const isAdmin = me.role === 'admin'
   const [tab, setTab] = useState('installed')
   const devs = useLoad(() => (isAdmin ? get('/devices') : Promise.resolve(null)), [])
@@ -72,7 +75,7 @@ export default function Models({ me }: { me: Me }) {
   return (
     <div>
       <div className="row between wrap">
-        <h1>模型</h1>
+        <h1>{tr('models.title')}</h1>
         {isAdmin && devs.data && (
           <div className="row gap-s">
             <span className="muted small">管理设备</span>
@@ -109,8 +112,8 @@ function Installed({ m, isAdmin }: { m: ReturnType<typeof useLoad<any>>; isAdmin
   const marks = useMarks()
   const [markFor, setMarkFor] = useState<string>('')
   const [libAdd, setLibAdd] = useState<any>(null)
-  if (m.error) return <ErrorBox error={'无法读取模型列表：' + m.error} />
-  if (!m.data) return <p className="muted">加载中…</p>
+  if (m.error) return <ErrorBox error={tr('models.load_fail') + m.error} />
+  if (!m.data) return <p className="muted">{tr('models.loading')}</p>
   const running: Record<string, any> = {}
   for (const r of m.data.running) running[r.name] = r
   const act = async (fn: () => Promise<any>, ok: string) => {
@@ -118,22 +121,22 @@ function Installed({ m, isAdmin }: { m: ReturnType<typeof useLoad<any>>; isAdmin
   }
   return (
     <div className="card">
-      <div className="row between"><h3>已安装模型（{m.data.models.length}）</h3><button className="ghost small" onClick={m.reload}>刷新</button></div>
+      <div className="row between"><h3>{tr(isAdmin ? 'models.installed' : 'models.available', { n: m.data.models.length })}</h3><button className="ghost small" onClick={m.reload}>{tr('models.refresh')}</button></div>
       {isAdmin && <p className="muted small">在终端用 <code>ollama pull</code> 下载的模型这里看不到？到 <a href="#/ollama">Ollama 服务 → 找回终端下载的模型</a> 扫描并导入。</p>}
-      {m.data.models.length === 0 ? <Empty>还没有模型。{isAdmin && '到「拉取模型」选一个，纯 CPU 机器推荐 qwen3:1.7b 或 qwen2.5:1.5b。'}</Empty> : (
+      {m.data.models.length === 0 ? <Empty>{tr('models.empty')}{isAdmin && '到「拉取模型」选一个，纯 CPU 机器推荐 qwen3:1.7b 或 qwen2.5:1.5b。'}</Empty> : (
         <div className="table-wrap"><table>
-          <thead><tr><th>名称</th><th>参数量</th><th>量化</th><th>大小</th><th>修改时间</th><th>状态</th>{isAdmin && <th></th>}</tr></thead>
+          <thead><tr><th>{tr('models.name')}</th><th>{tr('models.params')}</th><th>{tr('models.quant')}</th><th>{tr('models.size')}</th><th>{tr('models.modified')}</th><th>{tr('models.status')}</th>{isAdmin && <th></th>}</tr></thead>
           <tbody>
             {m.data.models.map((x: any) => {
               const r = running[x.name]
               return (
                 <tr key={x.name}>
-                  <td><b>{x.name}</b> <MarkBadge mark={markOf(marks.data, x.name)} /><div className="muted small">{x.details?.family} <CapBadges m={x} /></div></td>
+                  <td>{x.icon ? x.icon + ' ' : <KindIcons kinds={x.kinds} />}<b>{x.title || x.name}</b> {x.title && <code>{x.name}</code>} <MarkBadge mark={markOf(marks.data, x.name)} />{x.description && <div className="muted small">{x.description}</div>}<div className="muted small">{x.details?.family} <CapBadges m={x} /></div></td>
                   <td>{x.details?.parameter_size}</td>
                   <td>{x.details?.quantization_level}</td>
-                  <td>{fmtBytes(x.size)}</td>
-                  <td className="small">{x.modified_at ? new Date(x.modified_at).toLocaleString('zh-CN', { hour12: false }) : '-'}</td>
-                  <td>{r ? <Badge kind="ok">已加载{r.size_vram ? ' · GPU ' + fmtBytes(r.size_vram) : ' · CPU'}</Badge> : <Badge>空闲</Badge>}</td>
+                  <td>{x.size ? fmtBytes(x.size) : '-'}</td>
+                  <td className="small">{x.modified_at ? new Date(x.modified_at).toLocaleString(getLang(), { hour12: false }) : '-'}</td>
+                  <td>{r ? <Badge kind="ok">{tr('models.loaded')}{r.size_vram ? ' · GPU ' + fmtBytes(r.size_vram) : ' · CPU'}</Badge> : <Badge>{tr('models.idle')}</Badge>}</td>
                   {isAdmin && (
                     <td className="actions">
                       <button className="ghost small" onClick={async () => setShow({ name: x.name, ...(await post('/models/show', { name: x.name })) })}>详情</button>
@@ -428,5 +431,5 @@ export function modelCaps(m: any): string[] {
 export function CapBadges({ m }: { m: any }) {
   const caps = modelCaps(m)
   const embedOnly = !caps.includes('completion') && caps.includes('embedding')
-  return <>{caps.filter(c => c !== 'insert').map(c => <span key={c} className={'badge ' + (c === 'embedding' ? 'warn' : c === 'vision' ? 'ok' : 'muted')} title={embedOnly ? '向量模型：只能把文字转成向量（知识库检索 / RAG 用），不能对话；可在「对话」页做向量测试' : ''}>{CAP_LABEL[c] || c}{embedOnly && c === 'embedding' ? '（不能对话）' : ''}</span>)}</>
+  return <>{caps.filter(c => c !== 'insert').map(c => <span key={c} className={'badge ' + (c === 'embedding' ? 'warn' : c === 'vision' ? 'ok' : 'muted')} title={embedOnly ? tr('cap.embed_only') : ''}>{CAP_LABEL[c] ? tr('cap.' + c) : c}{embedOnly && c === 'embedding' ? tr('cap.no_chat') : ''}</span>)}</>
 }

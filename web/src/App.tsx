@@ -16,10 +16,17 @@ import Playground from './pages/Playground'
 import Monitor from './pages/Monitor'
 import Devices from './pages/Devices'
 import Rank from './pages/Rank'
+import ModelRoutes from './pages/ModelRoutes'
 import Files from './pages/Files'
 import Procs from './pages/Procs'
 import Security from './pages/Security'
 import Telegram from './pages/Telegram'
+import Account from './pages/Account'
+import Billing from './pages/Billing'
+import Commercial from './pages/Commercial'
+import Legal from './pages/Legal'
+import { AuthScreen, OnboardScreen, ResetScreen, VerifyScreen } from './pages/Auth'
+import { t, useLang, setLang, matchLang } from './i18n'
 
 export type Me = { id: number; username: string; role: 'admin' | 'user'; system_prompt?: string; allowed_models?: string[]; totp_enabled?: boolean }
 
@@ -32,16 +39,20 @@ const NAV: { id: string; label: string; admin?: boolean; icon: string }[] = [
   { id: 'files', label: '文件管理', admin: true, icon: '▭' },
   { id: 'security', label: '安全中心', admin: true, icon: '⛉' },
   { id: 'models', label: '模型', icon: '◆' },
+  { id: 'routes', label: '模型调配', admin: true, icon: '⇄' },
   { id: 'rank', label: '模型排行', icon: '↯' },
   { id: 'telegram', label: 'Telegram', icon: '✈' },
   { id: 'keys', label: 'API 密钥', icon: '⚿' },
   { id: 'products', label: '商品套餐', admin: true, icon: '$' },
+  { id: 'commercial', label: '商用设置', admin: true, icon: '¥' },
   { id: 'access', label: 'IP 访问控制', admin: true, icon: '⛨' },
   { id: 'tunnel', label: '外网访问', admin: true, icon: '☁' },
   { id: 'usage', label: '用量与日志', icon: '▤' },
   { id: 'ollama', label: 'Ollama 服务', admin: true, icon: '⚙' },
   { id: 'users', label: '用户', admin: true, icon: '☺' },
   { id: 'settings', label: '设置', admin: true, icon: '≡' },
+  { id: 'billing', label: '购买与账单', icon: '¤' },
+  { id: 'account', label: '账户', icon: '☺' },
 ]
 
 function useHash(): [string, (s: string) => void] {
@@ -62,6 +73,8 @@ export default function App() {
   const [brand, setBrand] = useState<Brand>(defaultBrand)
   const [page, go] = useHash()
   const [navOpen, setNavOpen] = useState(false)
+  const [account, setAccount] = useState<any>(null)
+  useLang()
 
   const check = async () => {
     try {
@@ -69,6 +82,10 @@ export default function App() {
       if (s.brand) { setBrand(s.brand); applyBrand(s.brand) }
       if (s.needs_setup) { setState('setup'); return }
       const u = await get<Me>('/auth/me')
+      const ac = await get('/account').catch(() => null)
+      // the account's language applies unless this browser picked one
+      if (ac?.locale && !localStorage.getItem('odk_lang')) { const l = matchLang(ac.locale); if (l) setLang(l, false) }
+      setAccount(ac)
       setMe(u)
       if (u.role === 'admin') get('/version').then(v => setVersion(v.version)).catch(() => {})
       setState('ready')
@@ -84,12 +101,18 @@ export default function App() {
     return () => window.removeEventListener('odk-unauthorized', on)
   }, [])
 
-  if (state === 'loading') return <div className="center-screen">加载中…</div>
+  // public pages that work signed in or out
+  if (page.startsWith('legal/')) return <Legal kind={page.slice(6)} />
+  if (state === 'loading') return <div className="center-screen">{t('common.loading')}</div>
+  if (page === 'verify') return <VerifyScreen brand={brand} />
+  if (page === 'reset') return <ResetScreen brand={brand} />
   if (state === 'setup') return <SetupScreen onDone={check} brand={brand} />
-  if (state === 'login' || !me) return <LoginScreen onDone={check} brand={brand} />
+  if (state === 'login' || !me) return <AuthScreen onDone={check} brand={brand} initial={page === 'signup' ? 'signup' : 'login'} />
+  if (account && (account.needs_onboarding || account.needs_terms)) return <OnboardScreen brand={brand} account={account} onDone={check} />
 
   const isAdmin = me.role === 'admin'
-  const nav = NAV.filter(n => !n.admin || isAdmin).map(n => n.id === 'overview' && !isAdmin ? { ...n, label: '我的用量' } : n)
+  const nav = NAV.filter(n => (!n.admin || isAdmin) && !(n.id === 'billing' && isAdmin))
+    .map(n => ({ ...n, label: t(n.id === 'overview' && !isAdmin ? 'nav.home' : 'nav.' + n.id) }))
   const pg = page === 'playground' ? 'chat' : page
   const current = nav.find(n => n.id === pg) ? pg : 'chat'
   const pages: Record<string, React.ReactNode> = {
@@ -102,6 +125,7 @@ export default function App() {
     files: <Files />,
     security: <Security />,
     telegram: <Telegram me={me} />,
+    routes: <ModelRoutes />,
     rank: <Rank me={me} />,
     monitor: <Monitor />,
     keys: <Keys me={me} />,
@@ -111,6 +135,9 @@ export default function App() {
     ollama: <OllamaPage />,
     users: <Users me={me} />,
     settings: <Settings />,
+    commercial: <Commercial />,
+    billing: <Billing />,
+    account: <Account />,
   }
   return (
     <div className="layout">
@@ -124,17 +151,18 @@ export default function App() {
           ))}
         </nav>
         <div className="sidebar-foot">
-          <div>{me.username} · {isAdmin ? '管理员' : '用户'}</div>
+          <div>{account?.display_name || me.username} · {isAdmin ? t('common.admin') : t('common.user')}</div>
           <div className="row gap-s">
-            <PasswordButton />
+            {(!account || account.has_password) && <PasswordButton />}
             <ThemeButton />
-            <button className="ghost small" onClick={async () => { await post('/auth/logout'); setMe(null); setState('login') }}>退出</button>
+            <button className="ghost small" onClick={async () => { await post('/auth/logout'); setMe(null); setAccount(null); setState('login') }}>{t('common.logout')}</button>
           </div>
           {version && <div className="muted small">v{version}</div>}
         </div>
       </aside>
       <main>
         <button className="menu-btn ghost" onClick={() => setNavOpen(!navOpen)}>☰</button>
+        {account?.source && account.email && !account.email_verified && <VerifyBanner email={account.email} />}
         {pages[current]}
       </main>
     </div>
@@ -148,19 +176,19 @@ export function applyTheme(t?: Theme) {
   else document.documentElement.setAttribute('data-theme', v)
 }
 function ThemeButton() {
-  const [t, setT] = useState<Theme>((localStorage.getItem('odk_theme') as Theme) || 'auto')
+  const [th, setTh] = useState<Theme>((localStorage.getItem('odk_theme') as Theme) || 'auto')
   const next: Record<Theme, Theme> = { auto: 'light', light: 'dark', dark: 'auto' }
-  const label: Record<Theme, string> = { auto: '◐ 跟随系统', light: '☀ 日间', dark: '☾ 夜间' }
-  return <button className="ghost small" title="切换日夜模式" onClick={() => {
-    const n = next[t]; setT(n); localStorage.setItem('odk_theme', n); applyTheme(n)
-  }}>{label[t]}</button>
+  const label: Record<Theme, string> = { auto: t('common.theme_auto'), light: t('common.theme_light'), dark: t('common.theme_dark') }
+  return <button className="ghost small" title={t('common.theme')} onClick={() => {
+    const n = next[th]; setTh(n); localStorage.setItem('odk_theme', n); applyTheme(n)
+  }}>{label[th]}</button>
 }
 
 function PasswordButton() {
   const [open, setOpen] = useState(false)
   const [o, setO] = useState(''); const [n, setN] = useState(''); const [err, setErr] = useState('')
   const toast = useToast()
-  if (!open) return <button className="ghost small" onClick={() => setOpen(true)}>改密码</button>
+  if (!open) return <button className="ghost small" onClick={() => setOpen(true)}>{t('common.change_password')}</button>
   return (
     <div className="modal-bg">
       <div className="modal">
@@ -210,32 +238,10 @@ function SetupScreen({ onDone, brand }: { onDone: () => void; brand: Brand }) {
   )
 }
 
-function LoginScreen({ onDone, brand }: { onDone: () => void; brand: Brand }) {
-  const [u, setU] = useState('')
-  const [p, setP] = useState('')
-  const [err, setErr] = useState('')
-  const [busy, setBusy] = useState(false)
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setBusy(true)
-    try { await post('/auth/login', { username: u, password: p }); onDone() } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
-  }
-  return (
-    <div className="center-screen">
-      <form className="card auth-card" onSubmit={submit}>
-        <div className="login-head">
-          <Logo brand={brand} big />
-          <h2>{brand.name}</h2>
-          {brand.slogan && <p className="muted login-slogan">{brand.slogan}</p>}
-        </div>
-        <Field label="用户名"><input value={u} onChange={e => setU(e.target.value)} autoFocus required /></Field>
-        <Field label="密码"><input type="password" value={p} onChange={e => setP(e.target.value)} required /></Field>
-        <ErrorBox error={err} />
-        <button className="primary block" type="submit" disabled={busy}>{busy ? '登录中…' : '登录'}</button>
-      </form>
-      {brand.notice && <p className="login-notice">{brand.notice}</p>}
-    </div>
-  )
+function VerifyBanner({ email }: { email: string }) {
+  const toast = useToast()
+  return <div className="alert warn row between wrap">{t('verify.banner', { email })}
+    <button className="small" onClick={async () => { try { await post('/account/verify/resend'); toast(t('verify.sent')) } catch (e: any) { toast(e.message, 'err') } }}>{t('verify.resend')}</button></div>
 }
 
 export type Brand = { name: string; slogan: string; logo: string; notice?: string }
