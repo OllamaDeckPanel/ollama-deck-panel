@@ -57,7 +57,7 @@ func TestModelAccessReasons(t *testing.T) {
 	// "all models" plus a product still leaves nothing when no model is registered for commercial use
 	app.setSettingJSON("portal", PortalConfig{CommercialOnly: true})
 	commercialCache.reset()
-	pid := admin.must("POST", "/panel/api/products", map[string]any{"name": "p", "enabled": true, "valid_days": 30})["id"]
+	pid := admin.must("POST", "/panel/api/products", map[string]any{"name": "p", "enabled": true, "valid_days": 30, "currency": "USD"})["id"]
 	admin.must("POST", "/panel/api/plans", map[string]any{"user_id": uid, "product_id": pid})
 	check("unlicensed", 0, "closed", "hf.co/unsloth/gemma:q4=license qwen3:8b=license")
 	for _, x := range admin.must("GET", "/panel/api/admin/licenses", nil)["unlicensed"].([]any) {

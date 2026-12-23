@@ -20,6 +20,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,19 +35,18 @@ var (
 
 // purchasable: enabled, priced, and valid for 1..180 days.
 func purchasable(p Product) bool {
-	return p.Enabled && p.PriceUSD > 0 && p.ValidDays > 0 && p.ValidDays <= maxPrepaidDays
+	return p.Enabled && p.Price > 0 && p.ValidDays > 0 && p.ValidDays <= maxPrepaidDays
 }
 
 // hShop lists products a customer can buy online.
 func (a *App) hShop(w http.ResponseWriter, r *http.Request) {
-	c := a.portal()
 	list := []Product{}
 	for _, p := range a.listProducts(false) {
 		if purchasable(p) {
 			list = append(list, p)
 		}
 	}
-	writeJSON(w, 200, map[string]any{"products": list, "channels": a.shopChannels(r), "max_days": maxPrepaidDays, "postpaid_price": c.PostpaidPrice})
+	writeJSON(w, 200, map[string]any{"products": list, "channels": a.shopChannels(r, list), "max_days": maxPrepaidDays})
 }
 
 func (a *App) hCheckout(w http.ResponseWriter, r *http.Request) {
@@ -55,6 +55,7 @@ func (a *App) hCheckout(w http.ResponseWriter, r *http.Request) {
 		ProductID int64  `json:"product_id"`
 		Channel   string `json:"channel"`
 		Lang      string `json:"lang"` // the language the page is shown in
+		shownAmount
 	}
 	readJSON(r, &in)
 	if in.Channel == "" {
@@ -68,7 +69,7 @@ func (a *App) hCheckout(w http.ResponseWriter, r *http.Request) {
 		ac.Locale = l
 	}
 	if in.Channel != "stripe" {
-		a.checkoutFile(w, r, u, ac, pr, in.Channel, false)
+		a.checkoutFile(w, r, u, ac, pr, in.Channel, false, in.shownAmount)
 		return
 	}
 	c := a.portal()
@@ -76,16 +77,22 @@ func (a *App) hCheckout(w http.ResponseWriter, r *http.Request) {
 		writeCode(w, 503, "pay_off", "在线支付暂未开通")
 		return
 	}
-	now := time.Now().Unix()
-	oid, err := a.db.Insert(`INSERT INTO orders(user_id,username,product_id,product_name,amount_usd,status,provider,country,ip,created_at) VALUES(?,?,?,?,?,'pending','stripe',?,?,?)`,
-		u.ID, u.Username, pr.ID, pr.Name, pr.PriceUSD, ac.Country, panelIP(r), now)
+	q, err := a.stripeQuote(pr)
+	if err != nil {
+		writeCode(w, 503, "pay_off", "该支付方式暂不可用："+err.Error())
+		return
+	}
+	if !in.matches(q) {
+		writeCode(w, 409, "price_changed", "价格已变化，请刷新后重新确认")
+		return
+	}
+	oid, err := a.stripeOrder(ac, pr, q, panelIP(r), "")
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	secret, _ := a.decrypt(c.Stripe.SecretEnc)
 	base := a.baseURL(r)
-	cents := int64(math.Round(pr.PriceUSD * 100))
 	form := url.Values{
 		"mode":                                   {"payment"},
 		"success_url":                            {fmt.Sprintf("%s/#/billing?order=%d", base, oid)},
@@ -95,8 +102,8 @@ func (a *App) hCheckout(w http.ResponseWriter, r *http.Request) {
 		"metadata[order_id]":                     {strconv.FormatInt(oid, 10)},
 		"metadata[user_id]":                      {strconv.FormatInt(u.ID, 10)},
 		"line_items[0][quantity]":                {"1"},
-		"line_items[0][price_data][currency]":    {"usd"},
-		"line_items[0][price_data][unit_amount]": {strconv.FormatInt(cents, 10)},
+		"line_items[0][price_data][currency]":    {strings.ToLower(q.Currency)},
+		"line_items[0][price_data][unit_amount]": {strconv.FormatInt(q.Minor, 10)},
 		"line_items[0][price_data][product_data][name]":        {pr.Name},
 		"payment_intent_data[metadata][order_id]":              {strconv.FormatInt(oid, 10)},
 		"line_items[0][price_data][product_data][description]": {fmt.Sprintf("Valid for %d days", pr.ValidDays)},
@@ -117,8 +124,22 @@ func (a *App) hCheckout(w http.ResponseWriter, r *http.Request) {
 	}
 	pd, _ := json.Marshal(payStart{URL: sess.URL})
 	a.db.Exec(`UPDATE orders SET provider_ref=?, pay_data=? WHERE id=?`, sess.ID, string(pd), oid)
-	a.audit(u, panelIP(r), "checkout", pr.Name, map[string]any{"order": oid, "usd": pr.PriceUSD})
+	a.audit(u, panelIP(r), "checkout", pr.Name, map[string]any{"order": oid, "amount": fmtMoney(pr.Price, pr.Currency), "charged": q})
 	writeJSON(w, 200, payStart{OrderID: oid, URL: sess.URL})
+}
+
+func (a *App) stripeOrder(ac *Account, pr Product, q quote, ip, auto string) (int64, error) {
+	return a.db.Insert(`INSERT INTO orders(user_id,username,product_id,product_name,amount_usd,currency,fx_rate,status,provider,country,ip,created_at,pay_currency,pay_minor,auto_kind) VALUES(?,?,?,?,?,?,?,'pending','stripe',?,?,?,?,?,?)`,
+		ac.ID, ac.Username, pr.ID, pr.Name, pr.Price, pr.Currency, q.Rate, ac.Country, ip, time.Now().Unix(), q.Currency, q.Minor, auto)
+}
+
+// orderDue is what an order has to be paid with. Stripe orders made before v0.13 are in US dollars.
+func (a *App) orderDue(oid int64) (minor int64, cur string, err error) {
+	var amount float64
+	if err = a.db.QueryRow(`SELECT amount_usd,pay_currency,pay_minor FROM orders WHERE id=?`, oid).Scan(&amount, &cur, &minor); err == nil && cur == "" {
+		minor, cur = int64(math.Round(amount*100)), "USD"
+	}
+	return minor, cur, err
 }
 
 // checkoutGuard runs the checks every purchase needs; a nil account means the reply was sent.
@@ -255,6 +276,7 @@ func (a *App) hStripeWebhook(w http.ResponseWriter, r *http.Request) {
 				Customer          string            `json:"customer"`
 				SetupIntent       string            `json:"setup_intent"`
 				AmountReceived    int64             `json:"amount_received"`
+				Currency          string            `json:"currency"`
 				Metadata          map[string]string `json:"metadata"`
 			} `json:"object"`
 		} `json:"data"`
@@ -278,7 +300,7 @@ func (a *App) hStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			break // async methods (e.g. konbini) finish later with async_payment_succeeded
 		}
 		oid, _ := strconv.ParseInt(o.ClientReferenceID, 10, 64)
-		if err := a.fulfilOrder(oid, o.ID, o.AmountTotal); err != nil {
+		if err := a.fulfilOrder(oid, o.ID, o.AmountTotal, o.Currency); err != nil {
 			a.audit(nil, panelIP(r), "order_fulfil_failed", strconv.FormatInt(oid, 10), err.Error())
 			http.Error(w, err.Error(), 500) // Stripe retries
 			return
@@ -296,7 +318,7 @@ func (a *App) hStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			}
 			break
 		}
-		if err := a.fulfilOrder(oid, o.ID, o.AmountReceived); err != nil {
+		if err := a.fulfilOrder(oid, o.ID, o.AmountReceived, o.Currency); err != nil {
 			a.audit(nil, panelIP(r), "order_fulfil_failed", strconv.FormatInt(oid, 10), err.Error())
 			http.Error(w, err.Error(), 500)
 			return
@@ -308,10 +330,10 @@ func (a *App) hStripeWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 // fulfilOrder marks a pending order paid (once) and grants its product as a top-up.
-func (a *App) fulfilOrder(oid int64, ref string, cents int64) error {
-	var amount float64
+func (a *App) fulfilOrder(oid int64, ref string, minor int64, cur string) error {
 	var status, savedRef string
-	if err := a.db.QueryRow(`SELECT amount_usd,status,provider_ref FROM orders WHERE id=?`, oid).Scan(&amount, &status, &savedRef); err != nil {
+	due, dueCur, err := a.orderDue(oid)
+	if err != nil || a.db.QueryRow(`SELECT status,provider_ref FROM orders WHERE id=?`, oid).Scan(&status, &savedRef) != nil {
 		return fmt.Errorf("order %d not found", oid)
 	}
 	if status == "paid" {
@@ -320,8 +342,8 @@ func (a *App) fulfilOrder(oid int64, ref string, cents int64) error {
 	if savedRef != "" && savedRef != ref {
 		return fmt.Errorf("order %d: session mismatch", oid)
 	}
-	if cents != int64(math.Round(amount*100)) {
-		return fmt.Errorf("order %d: amount mismatch %d", oid, cents)
+	if minor != due || !strings.EqualFold(cur, dueCur) {
+		return fmt.Errorf("order %d: amount mismatch %d %s", oid, minor, cur)
 	}
 	return a.grantOrder(oid)
 }
@@ -331,8 +353,8 @@ func (a *App) fulfilOrder(oid int64, ref string, cents int64) error {
 func (a *App) grantOrder(oid int64) error {
 	var uid, pid int64
 	var amount float64
-	var name, kind, before string
-	if err := a.db.QueryRow(`SELECT user_id,product_id,amount_usd,product_name,auto_kind,status FROM orders WHERE id=?`, oid).Scan(&uid, &pid, &amount, &name, &kind, &before); err != nil {
+	var cur, name, kind, before string
+	if err := a.db.QueryRow(`SELECT user_id,product_id,amount_usd,currency,product_name,auto_kind,status FROM orders WHERE id=?`, oid).Scan(&uid, &pid, &amount, &cur, &name, &kind, &before); err != nil {
 		return fmt.Errorf("order %d not found", oid)
 	}
 	res, err := a.db.Exec(`UPDATE orders SET status='paid', paid_at=?, pay_data='' WHERE id=? AND status IN ('pending','failed')`, time.Now().Unix(), oid)
@@ -345,8 +367,9 @@ func (a *App) grantOrder(oid int64) error {
 	pr, err := a.productByID(pid)
 	if err != nil {
 		// product deleted after checkout: grant from the order snapshot
-		pr = Product{ID: pid, Name: name, PriceUSD: amount}
+		pr = Product{ID: pid, Name: name}
 	}
+	pr.Price, pr.Currency = amount, cur // what was paid, not what the product costs now
 	if pr.ValidDays <= 0 || pr.ValidDays > maxPrepaidDays {
 		pr.ValidDays = maxPrepaidDays
 	}
@@ -362,7 +385,7 @@ func (a *App) grantOrder(oid int64) error {
 	if kind != "" {
 		a.autoPaid(uid, oid)
 	}
-	a.audit(&User{ID: uid}, "", "order_paid", strconv.FormatInt(oid, 10), map[string]any{"usd": amount})
+	a.audit(&User{ID: uid}, "", "order_paid", strconv.FormatInt(oid, 10), map[string]any{"amount": fmtMoney(amount, cur)})
 	return nil
 }
 
@@ -371,21 +394,23 @@ type Order struct {
 	UserID      int64   `json:"user_id"`
 	Username    string  `json:"username"`
 	ProductName string  `json:"product_name"`
-	AmountUSD   float64 `json:"amount_usd"`
+	Amount      float64 `json:"amount"`
+	Currency    string  `json:"currency"`
 	Status      string  `json:"status"`
 	Country     string  `json:"country"`
 	CreatedAt   int64   `json:"created_at"`
 	PaidAt      int64   `json:"paid_at"`
 	Provider    string  `json:"provider"`
 	PayNo       string  `json:"pay_no"`
-	PayAmount   string  `json:"pay_amount"` // in the channel's currency, e.g. "1480 JPY"
+	PayAmount   string  `json:"pay_amount"` // what the customer pays, e.g. "1480 JPY"; empty without conversion
+	FxRate      float64 `json:"fx_rate"`    // the rate used, 0 = not recorded
 	Auto        string  `json:"auto"`       // "" | expiry | low
 	// how to continue an unpaid order (the customer's own list only)
 	Pay json.RawMessage `json:"pay,omitempty"`
 }
 
 func (a *App) orders(uid int64) []Order {
-	q := `SELECT id,user_id,username,product_name,amount_usd,status,country,created_at,paid_at,provider,pay_no,pay_currency,pay_minor,auto_kind,pay_data FROM orders`
+	q := `SELECT id,user_id,username,product_name,amount_usd,currency,fx_rate,status,country,created_at,paid_at,provider,pay_no,pay_currency,pay_minor,auto_kind,pay_data FROM orders`
 	args := []any{}
 	if uid > 0 {
 		q += ` WHERE user_id=? AND status<>'failed'`
@@ -401,8 +426,8 @@ func (a *App) orders(uid int64) []Order {
 		var o Order
 		var cur, data string
 		var minor int64
-		rows.Scan(&o.ID, &o.UserID, &o.Username, &o.ProductName, &o.AmountUSD, &o.Status, &o.Country, &o.CreatedAt, &o.PaidAt, &o.Provider, &o.PayNo, &cur, &minor, &o.Auto, &data)
-		if cur != "" {
+		rows.Scan(&o.ID, &o.UserID, &o.Username, &o.ProductName, &o.Amount, &o.Currency, &o.FxRate, &o.Status, &o.Country, &o.CreatedAt, &o.PaidAt, &o.Provider, &o.PayNo, &cur, &minor, &o.Auto, &data)
+		if cur != "" && cur != o.Currency {
 			o.PayAmount = fmtMinor(minor, currencyDecimals(cur)) + " " + cur
 		}
 		if uid > 0 && o.Status == "pending" && data != "" && time.Now().Unix()-o.CreatedAt < payLinkTTL(data) {
@@ -424,13 +449,12 @@ func (a *App) hAllOrders(w http.ResponseWriter, r *http.Request) {
 // hOrderMarkPaid: admin fulfils an order by hand (e.g. bank transfer, or a missed webhook).
 func (a *App) hOrderMarkPaid(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	var amount float64
-	var ref string
-	if a.db.QueryRow(`SELECT amount_usd,provider_ref FROM orders WHERE id=?`, id).Scan(&amount, &ref) != nil {
+	var n int
+	if a.db.QueryRow(`SELECT COUNT(*) FROM orders WHERE id=?`, id).Scan(&n); n == 0 {
 		writeErr(w, 404, "订单不存在")
 		return
 	}
-	if err := a.fulfilOrder(id, ref, int64(math.Round(amount*100))); err != nil {
+	if err := a.grantOrder(id); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -454,8 +478,9 @@ type BillingAccount struct {
 	UseCase       string  `json:"use_case"`
 	MonthlyVolume string  `json:"monthly_volume"`
 	Status        string  `json:"status"` // pending | approved | rejected | suspended
-	CreditLimit   float64 `json:"credit_limit_usd"`
+	CreditLimit   float64 `json:"credit_limit"`
 	PricePerMTok  float64 `json:"price_per_mtok"`
+	Currency      string  `json:"currency"` // of the limit, the price and the amounts
 	ReviewNote    string  `json:"review_note"`
 	ReviewedBy    string  `json:"reviewed_by"`
 	ReviewedAt    int64   `json:"reviewed_at"`
@@ -463,15 +488,15 @@ type BillingAccount struct {
 	UpdatedAt     int64   `json:"updated_at"`
 	// filled when read
 	MonthTokens int64   `json:"month_tokens"`
-	MonthUSD    float64 `json:"month_usd"`
+	MonthAmount float64 `json:"month_amount"`
 }
 
-const baCols = `b.id,b.user_id,COALESCE(u.username,''),b.company,b.country,b.address,b.invoice_no,b.contact,b.phone,b.website,b.use_case,b.monthly_volume,b.status,b.credit_limit_usd,b.price_per_mtok,b.review_note,b.reviewed_by,b.reviewed_at,b.created_at,b.updated_at`
+const baCols = `b.id,b.user_id,COALESCE(u.username,''),b.company,b.country,b.address,b.invoice_no,b.contact,b.phone,b.website,b.use_case,b.monthly_volume,b.status,b.credit_limit_usd,b.price_per_mtok,b.currency,b.review_note,b.reviewed_by,b.reviewed_at,b.created_at,b.updated_at`
 
 func scanBA(row interface{ Scan(...any) error }) (*BillingAccount, error) {
 	var b BillingAccount
 	err := row.Scan(&b.ID, &b.UserID, &b.Username, &b.Company, &b.Country, &b.Address, &b.InvoiceNo, &b.Contact, &b.Phone, &b.Website, &b.UseCase, &b.MonthlyVolume,
-		&b.Status, &b.CreditLimit, &b.PricePerMTok, &b.ReviewNote, &b.ReviewedBy, &b.ReviewedAt, &b.CreatedAt, &b.UpdatedAt)
+		&b.Status, &b.CreditLimit, &b.PricePerMTok, &b.Currency, &b.ReviewNote, &b.ReviewedBy, &b.ReviewedAt, &b.CreatedAt, &b.UpdatedAt)
 	return &b, err
 }
 
@@ -484,11 +509,13 @@ func (a *App) billingAccount(uid int64) *BillingAccount {
 	return b
 }
 
-func (b *BillingAccount) price(def float64) float64 {
+// postpaidPrice is the account's price per 1M tokens in the account's currency.
+func (a *App) postpaidPrice(b *BillingAccount, pc PortalConfig) (float64, error) {
 	if b.PricePerMTok > 0 {
-		return b.PricePerMTok
+		return b.PricePerMTok, nil
 	}
-	return def
+	r, err := a.fx().rate(pc.PostpaidCurrency, b.Currency)
+	return pc.PostpaidPrice * r, err
 }
 
 func monthRange(month string) (string, string) {
@@ -506,17 +533,19 @@ func (a *App) tokensBetween(uid int64, from, to string) int64 {
 	return n
 }
 
-func (a *App) fillBA(b *BillingAccount) {
+func (a *App) fillBA(b *BillingAccount) error {
 	from, to := monthRange(time.Now().Format("2006-01"))
 	b.MonthTokens = a.tokensBetween(b.UserID, from, to)
-	b.MonthUSD = math.Round(float64(b.MonthTokens)/1e6*b.price(a.portal().PostpaidPrice)*100) / 100
+	price, err := a.postpaidPrice(b, a.portal())
+	b.MonthAmount = roundMoney(float64(b.MonthTokens)/1e6*price, b.Currency)
+	return err
 }
 
 // postpaidAllows: (true, nil) when the user is billed monthly and may call models now.
 func (a *App) postpaidAllows(uid int64) (bool, error) {
-	var status string
+	var status, cur string
 	var limit, price float64
-	if a.db.QueryRow(`SELECT status,credit_limit_usd,price_per_mtok FROM billing_accounts WHERE user_id=?`, uid).Scan(&status, &limit, &price) != nil {
+	if a.db.QueryRow(`SELECT status,credit_limit_usd,price_per_mtok,currency FROM billing_accounts WHERE user_id=?`, uid).Scan(&status, &limit, &price, &cur) != nil {
 		return false, nil
 	}
 	switch status {
@@ -524,9 +553,8 @@ func (a *App) postpaidAllows(uid int64) (bool, error) {
 		return false, errPostpaidSuspended
 	case "approved":
 		if limit > 0 {
-			b := &BillingAccount{UserID: uid, PricePerMTok: price}
-			a.fillBA(b)
-			if b.MonthUSD >= limit {
+			b := &BillingAccount{UserID: uid, PricePerMTok: price, Currency: cur}
+			if err := a.fillBA(b); err != nil || b.MonthAmount >= limit {
 				return false, errPostpaidLimit
 			}
 		}
@@ -537,7 +565,8 @@ func (a *App) postpaidAllows(uid int64) (bool, error) {
 
 func (a *App) hMyPostpaid(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	writeJSON(w, 200, map[string]any{"account": a.billingAccount(u.ID), "default_price": a.portal().PostpaidPrice})
+	pc := a.portal()
+	writeJSON(w, 200, map[string]any{"account": a.billingAccount(u.ID), "default_price": pc.PostpaidPrice, "default_currency": pc.PostpaidCurrency})
 }
 
 func (a *App) hPostpaidApply(w http.ResponseWriter, r *http.Request) {
@@ -583,8 +612,8 @@ func (a *App) hPostpaidApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cur == nil {
-		_, err := a.db.Exec(`INSERT INTO billing_accounts(user_id,company,country,address,invoice_no,contact,phone,website,use_case,monthly_volume,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?)`,
-			u.ID, in.Company, in.Country, in.Address, in.InvoiceNo, in.Contact, in.Phone, in.Website, in.UseCase, in.MonthlyVolume, now, now)
+		_, err := a.db.Exec(`INSERT INTO billing_accounts(user_id,company,country,address,invoice_no,contact,phone,website,use_case,monthly_volume,status,created_at,updated_at,currency) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)`,
+			u.ID, in.Company, in.Country, in.Address, in.InvoiceNo, in.Contact, in.Phone, in.Website, in.UseCase, in.MonthlyVolume, now, now, a.baseCurrency())
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -613,15 +642,17 @@ func (a *App) hBillingAccounts(w http.ResponseWriter, r *http.Request) {
 	for _, b := range list {
 		a.fillBA(b)
 	}
-	writeJSON(w, 200, map[string]any{"accounts": list, "default_price": a.portal().PostpaidPrice})
+	pc := a.portal()
+	writeJSON(w, 200, map[string]any{"accounts": list, "default_price": pc.PostpaidPrice, "default_currency": pc.PostpaidCurrency})
 }
 
 func (a *App) hBillingAccountReview(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	var in struct {
 		Status       string   `json:"status"`
-		CreditLimit  *float64 `json:"credit_limit_usd"`
+		CreditLimit  *float64 `json:"credit_limit"`
 		PricePerMTok *float64 `json:"price_per_mtok"`
+		Currency     string   `json:"currency"`
 		ReviewNote   *string  `json:"review_note"`
 	}
 	if err := readJSON(r, &in); err != nil {
@@ -629,9 +660,22 @@ func (a *App) hBillingAccountReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var uid int64
-	if a.db.QueryRow(`SELECT user_id FROM billing_accounts WHERE id=?`, id).Scan(&uid) != nil {
+	var cur string
+	if a.db.QueryRow(`SELECT user_id,currency FROM billing_accounts WHERE id=?`, id).Scan(&uid, &cur) != nil {
 		writeErr(w, 404, "企业账户不存在")
 		return
+	}
+	if in.CreditLimit != nil || in.PricePerMTok != nil {
+		if in.Currency != cur {
+			writeCode(w, 409, "base_changed", "金额的货币有变化，请刷新页面后再保存")
+			return
+		}
+		if in.CreditLimit != nil {
+			if err := validMoney(*in.CreditLimit, cur); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		}
 	}
 	me := currentUser(r)
 	now := time.Now().Unix()
@@ -645,10 +689,10 @@ func (a *App) hBillingAccountReview(w http.ResponseWriter, r *http.Request) {
 		a.db.Exec(`UPDATE billing_accounts SET status=?, reviewed_by=?, reviewed_at=?, updated_at=? WHERE id=?`, in.Status, me.Username, now, now, id)
 	}
 	if in.CreditLimit != nil && *in.CreditLimit >= 0 {
-		a.db.Exec(`UPDATE billing_accounts SET credit_limit_usd=? WHERE id=?`, *in.CreditLimit, id)
+		a.db.Exec(`UPDATE billing_accounts SET credit_limit_usd=? WHERE id=? AND currency=?`, *in.CreditLimit, id, cur)
 	}
 	if in.PricePerMTok != nil && *in.PricePerMTok >= 0 {
-		a.db.Exec(`UPDATE billing_accounts SET price_per_mtok=? WHERE id=?`, *in.PricePerMTok, id)
+		a.db.Exec(`UPDATE billing_accounts SET price_per_mtok=? WHERE id=? AND currency=?`, *in.PricePerMTok, id, cur)
 	}
 	if in.ReviewNote != nil {
 		a.db.Exec(`UPDATE billing_accounts SET review_note=? WHERE id=?`, strings.TrimSpace(*in.ReviewNote), id)
@@ -665,7 +709,7 @@ func (a *App) hStatements(w http.ResponseWriter, r *http.Request) {
 		month = time.Now().AddDate(0, -1, 0).Format("2006-01")
 	}
 	from, to := monthRange(month)
-	def := a.portal().PostpaidPrice
+	pc := a.portal()
 	rows, err := a.db.Query(`SELECT ` + baCols + ` FROM billing_accounts b LEFT JOIN users u ON u.id=b.user_id WHERE b.status IN ('approved','suspended') ORDER BY b.company`)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -681,15 +725,21 @@ func (a *App) hStatements(w http.ResponseWriter, r *http.Request) {
 	type line struct {
 		Account   *BillingAccount `json:"account"`
 		Tokens    int64           `json:"tokens"`
-		AmountUSD float64         `json:"amount_usd"`
+		Amount    float64         `json:"amount"`
 		Status    string          `json:"status"` // "" (not issued) | issued | paid
-		Issued    float64         `json:"issued_usd"`
+		Issued    float64         `json:"issued"`
+		IssuedCur string          `json:"issued_currency"`
 	}
 	out := []line{}
 	for _, b := range accts {
 		l := line{Account: b, Tokens: a.tokensBetween(b.UserID, from, to)}
-		l.AmountUSD = math.Round(float64(l.Tokens)/1e6*b.price(def)*100) / 100
-		a.db.QueryRow(`SELECT status,amount_usd FROM postpaid_statements WHERE account_id=? AND month=?`, b.ID, month).Scan(&l.Status, &l.Issued)
+		price, err := a.postpaidPrice(b, pc)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		l.Amount = roundMoney(float64(l.Tokens)/1e6*price, b.Currency)
+		a.db.QueryRow(`SELECT status,amount_usd,currency FROM postpaid_statements WHERE account_id=? AND month=?`, b.ID, month).Scan(&l.Status, &l.Issued, &l.IssuedCur)
 		out = append(out, l)
 	}
 	writeJSON(w, 200, map[string]any{"month": month, "lines": out})
@@ -701,7 +751,8 @@ func (a *App) hStatementSave(w http.ResponseWriter, r *http.Request) {
 		Month     string  `json:"month"`
 		Status    string  `json:"status"` // issued | paid
 		Tokens    int64   `json:"tokens"`
-		AmountUSD float64 `json:"amount_usd"`
+		Amount    float64 `json:"amount"`
+		Currency  string  `json:"currency"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(w, 400, err.Error())
@@ -711,13 +762,17 @@ func (a *App) hStatementSave(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "参数错误")
 		return
 	}
+	if !slices.Contains(baseCurrencies, in.Currency) {
+		writeCode(w, 409, "base_changed", "缺少金额的货币，请刷新页面")
+		return
+	}
 	now := time.Now().Unix()
 	paid := int64(0)
 	if in.Status == "paid" {
 		paid = now
 	}
-	_, err := a.db.Exec(`INSERT INTO postpaid_statements(account_id,month,tokens,amount_usd,status,created_at,paid_at) VALUES(?,?,?,?,?,?,?)
-		ON CONFLICT(account_id,month) DO UPDATE SET status=excluded.status, paid_at=excluded.paid_at`, in.AccountID, in.Month, in.Tokens, in.AmountUSD, in.Status, now, paid)
+	_, err := a.db.Exec(`INSERT INTO postpaid_statements(account_id,month,tokens,amount_usd,currency,status,created_at,paid_at) VALUES(?,?,?,?,?,?,?,?)
+		ON CONFLICT(account_id,month) DO UPDATE SET status=excluded.status, paid_at=excluded.paid_at`, in.AccountID, in.Month, in.Tokens, in.Amount, in.Currency, in.Status, now, paid)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -729,15 +784,15 @@ func (a *App) hStatementSave(w http.ResponseWriter, r *http.Request) {
 // hMyStatements: the customer's own monthly statements.
 func (a *App) hMyStatements(w http.ResponseWriter, r *http.Request) {
 	out := []map[string]any{}
-	rows, err := a.db.Query(`SELECT s.month,s.tokens,s.amount_usd,s.status,s.created_at,s.paid_at FROM postpaid_statements s JOIN billing_accounts b ON b.id=s.account_id WHERE b.user_id=? ORDER BY s.month DESC`, currentUser(r).ID)
+	rows, err := a.db.Query(`SELECT s.month,s.tokens,s.amount_usd,s.currency,s.status,s.created_at,s.paid_at FROM postpaid_statements s JOIN billing_accounts b ON b.id=s.account_id WHERE b.user_id=? ORDER BY s.month DESC`, currentUser(r).ID)
 	if err == nil {
 		for rows.Next() {
 			var m string
 			var t, c, p int64
 			var amt float64
-			var st string
-			rows.Scan(&m, &t, &amt, &st, &c, &p)
-			out = append(out, map[string]any{"month": m, "tokens": t, "amount_usd": amt, "status": st, "created_at": c, "paid_at": p})
+			var st, cur string
+			rows.Scan(&m, &t, &amt, &cur, &st, &c, &p)
+			out = append(out, map[string]any{"month": m, "tokens": t, "amount": amt, "currency": cur, "status": st, "created_at": c, "paid_at": p})
 		}
 		rows.Close()
 	}

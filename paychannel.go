@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -27,9 +26,10 @@ type PayChannel struct {
 	File        *PayFile
 	Enabled     bool
 	DisplayName string
-	Rate        float64 // units of the channel's currency per 1 USD
-	MinUSD      float64
-	MaxUSD      float64
+	Rate        float64 // units of the channel's currency per 1 Base; 0 = market rate
+	MinAmount   float64
+	MaxAmount   float64
+	Base        string // currency of the rate and the limits
 	Sort        int
 	Params      map[string]string // secrets decrypted
 	UpdatedAt   int64
@@ -42,12 +42,12 @@ type payStored struct {
 	Enc   map[string]string `json:"enc"`
 }
 
-const payChanCols = `slug,file,enabled,display_name,rate,min_usd,max_usd,sort,params,updated_at,updated_by`
+const payChanCols = `slug,file,enabled,display_name,rate,min_usd,max_usd,currency,sort,params,updated_at,updated_by`
 
 func (a *App) scanChannel(row interface{ Scan(...any) error }) (*PayChannel, error) {
 	var c PayChannel
 	var params string
-	if err := row.Scan(&c.Slug, &c.Raw, &c.Enabled, &c.DisplayName, &c.Rate, &c.MinUSD, &c.MaxUSD, &c.Sort, &params, &c.UpdatedAt, &c.UpdatedBy); err != nil {
+	if err := row.Scan(&c.Slug, &c.Raw, &c.Enabled, &c.DisplayName, &c.Rate, &c.MinAmount, &c.MaxAmount, &c.Base, &c.Sort, &params, &c.UpdatedAt, &c.UpdatedBy); err != nil {
 		return nil, err
 	}
 	f, err := parsePayFile([]byte(c.Raw))
@@ -111,29 +111,23 @@ func (c *PayChannel) missing(publicURL string) []string {
 			out = append(out, p.Label.get("zh-CN"))
 		}
 	}
-	if c.currency() != "USD" && c.Rate <= 0 {
-		out = append(out, "汇率")
-	}
 	if c.File.Create.Type != "manual" && !strings.HasPrefix(publicURL, "https://") && !payInsecure {
 		out = append(out, "对外地址（基本设置里填 https:// 开头的地址，用于接收回调）")
 	}
 	return out
 }
 
-func (c *PayChannel) live(publicURL string) bool { return c.Enabled && len(c.missing(publicURL)) == 0 }
-
-func (c *PayChannel) accepts(usd float64) bool {
-	return usd >= c.MinUSD && (c.MaxUSD <= 0 || usd <= c.MaxUSD)
+// channelMissing also checks that prices can be converted to the channel's currency.
+func (a *App) channelMissing(c *PayChannel, publicURL string) []string {
+	out := c.missing(publicURL)
+	if _, err := a.fx().quoteIn(1e6, a.baseCurrency(), c.currency(), c.Rate, c.Base); err != nil {
+		out = append(out, "汇率（还没有获取到，可以改用固定汇率）")
+	}
+	return out
 }
 
-// price converts a USD price to the channel's currency in minor units.
-func (c *PayChannel) price(usd float64) (int64, string) {
-	cur := c.currency()
-	rate := c.Rate
-	if cur == "USD" {
-		rate = 1
-	}
-	return int64(math.Round(usd * rate * math.Pow10(currencyDecimals(cur)))), cur
+func (a *App) channelLive(c *PayChannel, publicURL string) bool {
+	return c.Enabled && len(a.channelMissing(c, publicURL)) == 0
 }
 
 // ---------- recent gateway activity, kept in memory for the admin ----------
@@ -184,7 +178,9 @@ func payLinkTTL(data string) int64 {
 	return 23 * 3600
 }
 
-func (a *App) shopChannels(r *http.Request) []map[string]any {
+// shopChannels lists the payment methods with the exact amount each product costs there. A product
+// that a method does not take is left out of its prices.
+func (a *App) shopChannels(r *http.Request, list []Product) []map[string]any {
 	pc := a.portal()
 	lang := ""
 	a.db.QueryRow(`SELECT locale FROM users WHERE id=?`, currentUser(r).ID).Scan(&lang)
@@ -192,25 +188,30 @@ func (a *App) shopChannels(r *http.Request) []map[string]any {
 		lang = l
 	}
 	out := []map[string]any{}
-	if pc.stripeReady() {
-		out = append(out, map[string]any{"id": "stripe", "name": "", "currency": "USD", "rate": 1, "decimals": 2, "auto": pc.AutoBuy})
+	prices := func(of func(Product) (quote, error)) map[string]quote {
+		m := map[string]quote{}
+		for _, p := range list {
+			if q, err := of(p); err == nil {
+				m[strconv.FormatInt(p.ID, 10)] = q
+			}
+		}
+		return m
 	}
+	if pc.stripeReady() {
+		out = append(out, map[string]any{"id": "stripe", "name": "", "prices": prices(a.stripeQuote), "auto": pc.AutoBuy})
+	}
+	f := a.fx()
 	for _, c := range a.payChannels() {
-		if !c.live(pc.PublicURL) {
+		if !a.channelLive(c, pc.PublicURL) {
 			continue
 		}
-		cur := c.currency()
-		rate := c.Rate
-		if cur == "USD" {
-			rate = 1
-		}
-		out = append(out, map[string]any{"id": c.Slug, "name": c.name(lang), "description": c.File.Description.get(lang), "currency": cur, "rate": rate, "decimals": currencyDecimals(cur),
-			"min_usd": c.MinUSD, "max_usd": c.MaxUSD, "manual": c.File.Create.Type == "manual", "auto": pc.AutoBuy && c.File.Charge != nil})
+		out = append(out, map[string]any{"id": c.Slug, "name": c.name(lang), "description": c.File.Description.get(lang),
+			"prices": prices(func(p Product) (quote, error) { return c.quote(f, p) }), "manual": c.File.Create.Type == "manual", "auto": pc.AutoBuy && c.File.Charge != nil})
 	}
 	return out
 }
 
-func (a *App) payVarsFor(c *PayChannel, base, no string, oid int64, usd float64, minor int64, cur, product string, days int, ac *Account, ip string) map[string]string {
+func (a *App) payVarsFor(c *PayChannel, base, no string, oid int64, usd string, minor int64, cur, product string, days int, ac *Account, ip string) map[string]string {
 	now := time.Now()
 	amount := fmtMinor(minor, currencyDecimals(cur))
 	// "&" separates fields in the text many gateways sign; customers must not be able to add one
@@ -227,7 +228,7 @@ func (a *App) payVarsFor(c *PayChannel, base, no string, oid int64, usd float64,
 	}
 	return map[string]string{
 		"order.no": no, "order.id": strconv.FormatInt(oid, 10), "order.amount": amount, "order.amount_minor": strconv.FormatInt(minor, 10),
-		"order.amount_usd": strconv.FormatFloat(usd, 'f', 2, 64), "order.currency": cur, "order.currency_lower": strings.ToLower(cur),
+		"order.amount_usd": usd, "order.currency": cur, "order.currency_lower": strings.ToLower(cur),
 		"order.product": clean(product), "order.days": strconv.Itoa(days),
 		"user.id": strconv.FormatInt(ac.ID, 10), "user.email": clean(ac.Email), "user.locale": ac.Locale, "user.country": ac.Country, "user.ip": ip,
 		"notify_url": base + "/panel/api/billing/pay/" + c.Slug + "/notify",
@@ -240,29 +241,47 @@ func (a *App) payVarsFor(c *PayChannel, base, no string, oid int64, usd float64,
 
 func newPayNo() string { return "OD" + time.Now().UTC().Format("060102150405") + randString(8) }
 
+// usdAmount is the order's amount in US dollars for payment files that use {{order.amount_usd}}.
+func (a *App) usdAmount(amount float64, cur string, minor int64, payCur string) (string, error) {
+	if payCur == "USD" {
+		return fmtMinor(minor, 2), nil
+	}
+	r, err := a.fx().rate(cur, "USD")
+	return strconv.FormatFloat(amount*r, 'f', 2, 64), err
+}
+
 // newFileOrder records a pending order for a payment-file channel.
-func (a *App) newFileOrder(c *PayChannel, base string, ac *Account, pr Product, ip, auto string, save bool) (int64, map[string]string, error) {
-	minor, cur := c.price(pr.PriceUSD)
-	if minor <= 0 {
-		return 0, nil, errors.New("金额太小")
+func (a *App) newFileOrder(c *PayChannel, base string, ac *Account, pr Product, q quote, ip, auto string, save bool) (int64, map[string]string, error) {
+	usd, err := a.usdAmount(pr.Price, pr.Currency, q.Minor, q.Currency)
+	if err != nil && strings.Contains(c.Raw, "order.amount_usd") {
+		return 0, nil, err
 	}
 	no := newPayNo()
-	oid, err := a.db.Insert(`INSERT INTO orders(user_id,username,product_id,product_name,amount_usd,status,provider,country,ip,created_at,pay_no,pay_currency,pay_minor,auto_kind,save_method) VALUES(?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?)`,
-		ac.ID, ac.Username, pr.ID, pr.Name, pr.PriceUSD, "file:"+c.Slug, ac.Country, ip, time.Now().Unix(), no, cur, minor, auto, b2i(save))
+	oid, err := a.db.Insert(`INSERT INTO orders(user_id,username,product_id,product_name,amount_usd,currency,fx_rate,status,provider,country,ip,created_at,pay_no,pay_currency,pay_minor,auto_kind,save_method) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?)`,
+		ac.ID, ac.Username, pr.ID, pr.Name, pr.Price, pr.Currency, q.Rate, "file:"+c.Slug, ac.Country, ip, time.Now().Unix(), no, q.Currency, q.Minor, auto, b2i(save))
 	if err != nil {
 		return 0, nil, err
 	}
-	return oid, a.payVarsFor(c, base, no, oid, pr.PriceUSD, minor, cur, pr.Name, pr.ValidDays, ac, ip), nil
+	return oid, a.payVarsFor(c, base, no, oid, usd, q.Minor, q.Currency, pr.Name, pr.ValidDays, ac, ip), nil
 }
 
 // checkoutFile starts a payment through a payment-file channel.
-func (a *App) checkoutFile(w http.ResponseWriter, r *http.Request, u *User, ac *Account, pr Product, slug string, save bool) bool {
+func (a *App) checkoutFile(w http.ResponseWriter, r *http.Request, u *User, ac *Account, pr Product, slug string, save bool, shown shownAmount) bool {
 	c, err := a.payChannel(slug)
-	if err != nil || !c.live(a.portal().PublicURL) || !c.accepts(pr.PriceUSD) {
+	if err != nil || !a.channelLive(c, a.portal().PublicURL) {
 		writeCode(w, 503, "pay_off", "该支付方式暂不可用")
 		return false
 	}
-	oid, vars, err := a.newFileOrder(c, a.baseURL(r), ac, pr, panelIP(r), "", save)
+	q, err := c.quote(a.fx(), pr)
+	if err != nil {
+		writeCode(w, 503, "pay_off", "该支付方式暂不可用")
+		return false
+	}
+	if !shown.matches(q) {
+		writeCode(w, 409, "price_changed", "价格已变化，请刷新后重新确认")
+		return false
+	}
+	oid, vars, err := a.newFileOrder(c, a.baseURL(r), ac, pr, q, panelIP(r), "", save)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return false
@@ -280,7 +299,7 @@ func (a *App) checkoutFile(w http.ResponseWriter, r *http.Request, u *User, ac *
 	payLog(slug, "create", true, no, "", "已创建")
 	b, _ := json.Marshal(st)
 	a.db.Exec(`UPDATE orders SET provider_ref=?, pay_data=? WHERE id=? AND status='pending'`, ref, string(b), oid)
-	a.audit(u, panelIP(r), "checkout", pr.Name, map[string]any{"order": oid, "usd": pr.PriceUSD, "channel": slug})
+	a.audit(u, panelIP(r), "checkout", pr.Name, map[string]any{"order": oid, "amount": fmtMoney(pr.Price, pr.Currency), "charged": q, "channel": slug})
 	st.OrderID = oid
 	writeJSON(w, 200, st)
 	return true
@@ -496,10 +515,10 @@ func (a *App) hPayReturn(w http.ResponseWriter, r *http.Request) {
 
 // queryOrder asks the gateway about an order.
 func (a *App) queryOrder(ctx context.Context, oid int64) error {
-	var provider, no, ref, cur, product string
+	var provider, no, ref, cur, product, base string
 	var minor int64
-	var usd float64
-	if err := a.db.QueryRow(`SELECT provider,pay_no,provider_ref,pay_currency,pay_minor,amount_usd,product_name FROM orders WHERE id=? AND status='pending'`, oid).Scan(&provider, &no, &ref, &cur, &minor, &usd, &product); err != nil {
+	var amount float64
+	if err := a.db.QueryRow(`SELECT provider,pay_no,provider_ref,pay_currency,pay_minor,amount_usd,currency,product_name FROM orders WHERE id=? AND status='pending'`, oid).Scan(&provider, &no, &ref, &cur, &minor, &amount, &base, &product); err != nil {
 		return err
 	}
 	slug, ok := strings.CutPrefix(provider, "file:")
@@ -511,6 +530,10 @@ func (a *App) queryOrder(ctx context.Context, oid int64) error {
 		return errors.New("no query")
 	}
 	a.db.Exec(`UPDATE orders SET checks=checks+1, checked_at=? WHERE id=?`, time.Now().Unix(), oid)
+	usd, err := a.usdAmount(amount, base, minor, cur)
+	if err != nil && strings.Contains(c.Raw, "order.amount_usd") {
+		return err
+	}
 	vars := a.payVarsFor(c, strings.TrimRight(a.portal().PublicURL, "/"), no, oid, usd, minor, cur, product, 0, &Account{}, "")
 	vars["order.ref"] = ref
 	pc := c.ctx(vars)
@@ -570,6 +593,7 @@ func (a *App) payLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+		a.fxTick(ctx)
 		a.payTick(ctx)
 		a.autoTick(ctx)
 	}
@@ -637,7 +661,7 @@ func (a *App) channelView(c *PayChannel, r *http.Request) map[string]any {
 	}
 	caps := map[string]bool{"notify": c.File.Notify != nil, "query": c.File.Query != nil, "auto": c.File.Charge != nil, "manual": c.File.Create.Type == "manual"}
 	return map[string]any{"slug": c.Slug, "name": c.File.Name.get("zh-CN"), "description": c.File.Description.get("zh-CN"), "version": c.File.Version, "homepage": c.File.Homepage,
-		"enabled": c.Enabled, "live": c.live(pub), "missing": c.missing(pub), "display_name": c.DisplayName, "currency": c.currency(), "rate": c.Rate, "min_usd": c.MinUSD, "max_usd": c.MaxUSD,
+		"enabled": c.Enabled, "live": a.channelLive(c, pub), "missing": a.channelMissing(c, pub), "display_name": c.DisplayName, "currency": c.currency(), "base": c.Base, "rate": c.Rate, "min_amount": c.MinAmount, "max_amount": c.MaxAmount,
 		"sort": c.Sort, "params": params, "hosts": c.ctx(nil).allowedHosts(), "caps": caps, "events": ev, "updated_at": c.UpdatedAt, "updated_by": c.UpdatedBy,
 		"notify_url": a.baseURL(r) + "/panel/api/billing/pay/" + c.Slug + "/notify"}
 }
@@ -689,8 +713,8 @@ func (a *App) hPayUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().Unix()
 	me := currentUser(r)
-	if _, err := a.db.Exec(`INSERT INTO pay_channels(slug,file,enabled,params,created_at,updated_at,updated_by) VALUES(?,?,0,'{}',?,?,?)
-		ON CONFLICT(slug) DO UPDATE SET file=excluded.file, enabled=0, updated_at=excluded.updated_at, updated_by=excluded.updated_by`, f.ID, in.File, now, now, me.Username); err != nil {
+	if _, err := a.db.Exec(`INSERT INTO pay_channels(slug,file,enabled,params,currency,created_at,updated_at,updated_by) VALUES(?,?,0,'{}',?,?,?,?)
+		ON CONFLICT(slug) DO UPDATE SET file=excluded.file, enabled=0, updated_at=excluded.updated_at, updated_by=excluded.updated_by`, f.ID, in.File, a.baseCurrency(), now, now, me.Username); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -713,8 +737,9 @@ func (a *App) hPaySave(w http.ResponseWriter, r *http.Request) {
 		Enabled     bool              `json:"enabled"`
 		DisplayName string            `json:"display_name"`
 		Rate        float64           `json:"rate"`
-		MinUSD      float64           `json:"min_usd"`
-		MaxUSD      float64           `json:"max_usd"`
+		MinAmount   float64           `json:"min_amount"`
+		MaxAmount   float64           `json:"max_amount"`
+		Base        string            `json:"base"` // currency of the rate and the limits
 		Sort        int               `json:"sort"`
 		Params      map[string]string `json:"params"` // a secret left empty stays as it is, "-" clears it
 	}
@@ -722,8 +747,14 @@ func (a *App) hPaySave(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if in.Base == "" {
+		in.Base = "USD"
+	}
+	if !a.sameBase(w, in.Base) {
+		return
+	}
 	in.DisplayName = strings.TrimSpace(in.DisplayName)
-	if in.Rate < 0 || in.Rate > 1e7 || in.MinUSD < 0 || in.MaxUSD < 0 || (in.MaxUSD > 0 && in.MaxUSD < in.MinUSD) || len([]rune(in.DisplayName)) > 60 {
+	if in.Rate < 0 || in.Rate > 1e7 || in.MinAmount < 0 || in.MaxAmount < 0 || (in.MaxAmount > 0 && in.MaxAmount < in.MinAmount) || len([]rune(in.DisplayName)) > 60 {
 		writeErr(w, 400, "汇率、金额范围或显示名称不正确")
 		return
 	}
@@ -774,17 +805,20 @@ func (a *App) hPaySave(w http.ResponseWriter, r *http.Request) {
 		st.Plain[p.Key] = v
 		c.Params[p.Key] = v
 	}
-	c.Rate = in.Rate
+	c.Rate, c.Base = in.Rate, in.Base
 	if in.Enabled {
-		if m := c.missing(a.portal().PublicURL); len(m) > 0 {
+		if c.Rate <= 0 {
+			a.ensureRates(r.Context(), c.Base, c.currency())
+		}
+		if m := a.channelMissing(c, a.portal().PublicURL); len(m) > 0 {
 			writeErr(w, 400, "还不能启用，缺少："+strings.Join(m, "、"))
 			return
 		}
 	}
 	b, _ := json.Marshal(st)
 	me := currentUser(r)
-	if _, err := a.db.Exec(`UPDATE pay_channels SET enabled=?,display_name=?,rate=?,min_usd=?,max_usd=?,sort=?,params=?,updated_at=?,updated_by=? WHERE slug=?`,
-		b2i(in.Enabled), in.DisplayName, in.Rate, in.MinUSD, in.MaxUSD, in.Sort, string(b), time.Now().Unix(), me.Username, c.Slug); err != nil {
+	if _, err := a.db.Exec(`UPDATE pay_channels SET enabled=?,display_name=?,rate=?,min_usd=?,max_usd=?,currency=?,sort=?,params=?,updated_at=?,updated_by=? WHERE slug=?`,
+		b2i(in.Enabled), in.DisplayName, in.Rate, in.MinAmount, in.MaxAmount, in.Base, in.Sort, string(b), time.Now().Unix(), me.Username, c.Slug); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -833,23 +867,35 @@ func (a *App) hPayPreview(w http.ResponseWriter, r *http.Request) {
 			c.Params[p.Key] = "(" + p.Key + ")"
 		}
 	}
-	minor, cur := c.price(9.9)
-	vars := a.payVarsFor(c, a.baseURL(r), "OD260101000000Example1", 1, 9.9, minor, cur, "示例商品", 30, &Account{ID: 1, Email: "customer@example.com", Locale: "ja", Country: "JP"}, "203.0.113.1")
+	pr := Product{Price: 9.9, Currency: a.baseCurrency()}
+	if currencyDecimals(pr.Currency) == 0 {
+		pr.Price = 1500
+	}
+	if c.currency() != pr.Currency && c.Rate <= 0 {
+		a.ensureRates(r.Context(), pr.Currency, c.currency())
+	}
+	q, err := a.fx().quoteIn(pr.Price, pr.Currency, c.currency(), c.Rate, c.Base)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	usd, _ := a.usdAmount(pr.Price, pr.Currency, q.Minor, q.Currency)
+	vars := a.payVarsFor(c, a.baseURL(r), "OD260101000000Example1", 1, usd, q.Minor, q.Currency, "示例商品", 30, &Account{ID: 1, Email: "customer@example.com", Locale: "ja", Country: "JP"}, "203.0.113.1")
 	pc := c.ctx(vars)
 	if c.File.Create.Type == "manual" {
 		writeJSON(w, 200, map[string]any{"instructions": pc.render(c.File.Create.Instructions.get("zh-CN"), nil)})
 		return
 	}
-	q := *c.File.Create
-	if q.Sign != nil && strings.HasPrefix(q.Sign.Algorithm, "rsa-") {
-		q.Sign = nil // needs the real private key
+	req := *c.File.Create
+	if req.Sign != nil && strings.HasPrefix(req.Sign.Algorithm, "rsa-") {
+		req.Sign = nil // needs the real private key
 	}
-	b, err := pc.build(&q)
+	b, err := pc.build(&req)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"request": b, "note": "示例：$9.90 的订单。密钥用（参数名）代替，所以签名不是真实签名；没有发送任何请求。"})
+	writeJSON(w, 200, map[string]any{"request": b, "note": "示例：" + fmtMoney(pr.Price, pr.Currency) + " 的订单。密钥用（参数名）代替，所以签名不是真实签名；没有发送任何请求。"})
 }
 
 func (a *App) payRoutes(mux *http.ServeMux, api func(string, string, func(http.ResponseWriter, *http.Request))) {

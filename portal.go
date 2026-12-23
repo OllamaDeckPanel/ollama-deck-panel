@@ -36,6 +36,7 @@ type StripeConfig struct {
 	Enabled          bool   `json:"enabled"`
 	SecretEnc        string `json:"secret_enc,omitempty"`
 	WebhookSecretEnc string `json:"webhook_secret_enc,omitempty"`
+	Currency         string `json:"currency"` // what customers are charged in; "" = the base currency
 }
 
 type PortalConfig struct {
@@ -49,7 +50,8 @@ type PortalConfig struct {
 	TrialDays        int                 `json:"trial_days"`        // validity of trial_tokens, 1–180
 	TrialAdminUsers  bool                `json:"trial_admin_users"` // also for users an admin creates
 	CommercialOnly   bool                `json:"commercial_only"`   // customers only see/call models marked commercial_ok
-	PostpaidPrice    float64             `json:"postpaid_price"`    // default USD per 1M tokens for approved B2B accounts
+	PostpaidPrice    float64             `json:"postpaid_price"`    // default price per 1M tokens for approved B2B accounts
+	PostpaidCurrency string              `json:"postpaid_currency"`
 	Google           OAuthProviderConfig `json:"google"`
 	GitHub           OAuthProviderConfig `json:"github"`
 	LINE             OAuthProviderConfig `json:"line"`
@@ -70,6 +72,9 @@ func (a *App) portal() PortalConfig {
 	a.getSettingJSON("portal", &c)
 	if c.BlockedCountries == nil {
 		c.BlockedCountries = []string{}
+	}
+	if c.PostpaidCurrency == "" {
+		c.PostpaidCurrency = "USD"
 	}
 	if m, err := a.sites(); err == nil { // customers' links and callbacks never point at the admin domain
 		c.PublicURL = m.customerURL(c.PublicURL)
@@ -718,9 +723,9 @@ func (a *App) hAccountExport(w http.ResponseWriter, r *http.Request) {
 		out[name] = list
 	}
 	q("api_keys", `SELECT id,name,prefix,scopes,allowed_models,created_at,expires_at,revoked_at,last_used_at,last_used_ip FROM api_keys WHERE user_id=?`, u.ID)
-	q("plans", `SELECT product_name,token_quota,monthly_quota,price_usd,starts_at,expires_at,status,created_at FROM user_plans WHERE user_id=?`, u.ID)
-	q("orders", `SELECT id,product_name,amount_usd,status,created_at,paid_at FROM orders WHERE user_id=?`, u.ID)
-	q("automatic_purchase", `SELECT status,channel,terms,on_expiry,on_low,threshold_pct,cap_usd,token_label,consent_at FROM auto_buy WHERE user_id=?`, u.ID)
+	q("plans", `SELECT product_name,token_quota,monthly_quota,price_usd AS price,currency,starts_at,expires_at,status,created_at FROM user_plans WHERE user_id=?`, u.ID)
+	q("orders", `SELECT id,product_name,amount_usd AS amount,currency,pay_currency,pay_minor,status,created_at,paid_at FROM orders WHERE user_id=?`, u.ID)
+	q("automatic_purchase", `SELECT status,channel,terms,on_expiry,on_low,threshold_pct,cap_usd AS cap,currency,token_label,consent_at FROM auto_buy WHERE user_id=?`, u.ID)
 	q("billing_account", `SELECT company,country,address,invoice_no,contact,phone,website,use_case,monthly_volume,status,created_at FROM billing_accounts WHERE user_id=?`, u.ID)
 	q("usage_daily", `SELECT date,model,src AS source,requests,prompt_tokens,completion_tokens FROM `+usageUnion+` WHERE uid=? ORDER BY date`, u.ID)
 	q("conversations", `SELECT * FROM conversations WHERE user_id=?`, u.ID)
@@ -797,6 +802,14 @@ func (a *App) hPortalSave(w http.ResponseWriter, r *http.Request) {
 	}
 	old := a.portal()
 	c := in.PortalConfig
+	if c.PostpaidCurrency != old.PostpaidCurrency {
+		writeCode(w, 409, "base_changed", "基础货币有变化，请刷新页面后再保存")
+		return
+	}
+	if c.Stripe.Currency != "" && !slices.Contains(baseCurrencies, c.Stripe.Currency) {
+		writeErr(w, 400, "Stripe 收款货币不正确")
+		return
+	}
 	c.Google.SecretEnc, c.GitHub.SecretEnc, c.LINE.SecretEnc = old.Google.SecretEnc, old.GitHub.SecretEnc, old.LINE.SecretEnc
 	c.SMTP.PassEnc, c.Stripe.SecretEnc, c.Stripe.WebhookSecretEnc = old.SMTP.PassEnc, old.Stripe.SecretEnc, old.Stripe.WebhookSecretEnc
 	set := func(dst *string, plain string) {
@@ -851,6 +864,12 @@ func (a *App) hPortalSave(w http.ResponseWriter, r *http.Request) {
 	if c.TrialProductID > 0 {
 		if _, err := a.productByID(c.TrialProductID); err != nil {
 			writeErr(w, 400, "注册赠送的商品不存在")
+			return
+		}
+	}
+	if base := a.baseCurrency(); c.stripeReady() && c.Stripe.currency(base) != base {
+		if err := a.ensureRates(r.Context(), base, c.Stripe.currency(base)); err != nil {
+			writeErr(w, 502, "Stripe 收款货币和基础货币不同，需要汇率才能换算。"+err.Error())
 			return
 		}
 	}
@@ -1167,6 +1186,7 @@ func (a *App) portalRoutes(mux *http.ServeMux, api func(string, string, func(htt
 	mux.HandleFunc("GET /panel/api/legal/{kind}", a.hLegalPublic)
 	mux.HandleFunc("POST /panel/api/billing/stripe/webhook", a.hStripeWebhook)
 	a.payRoutes(mux, api)
+	a.currencyRoutes(api)
 	// signed-in customers
 	api("GET /panel/api/account", "user", a.hAccount)
 	api("PUT /panel/api/account", "user", a.hAccountSave)

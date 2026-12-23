@@ -19,6 +19,10 @@ export const SETTINGS: SettingItem[] = [
     ['只向普通用户开放可商用模型', '许可 commercial license'],
     ['月结默认单价', '企业 后付费 价格 postpaid price b2b'],
   ]),
+  ...group('commercial', 'currency', '货币与汇率', [
+    ['基础货币', '定价 美元 日元 欧元 人民币 usd jpy eur cny base currency'],
+    ['汇率', '换算 自动更新 exchange rate fx'],
+  ]),
   ...group('commercial', 'login', '登录方式', [
     ['第三方登录', 'oauth sso social login 回调地址 callback'],
     ['Google', '谷歌 第三方登录 oauth login client id secret'],
@@ -27,6 +31,7 @@ export const SETTINGS: SettingItem[] = [
   ]),
   ...group('commercial', 'pay', 'Stripe 与邮件', [
     ['Stripe 在线支付', '信用卡 收款 webhook secret key payment card'],
+    ['收款货币', 'stripe 美元 日元 换算 currency'],
     ['自动购买', '自动续费 自动充值 自动扣款 auto buy renew'],
     ['邮件（SMTP）', '邮箱 发件人 服务器 端口 验证邮件 找回密码 mail email'],
   ]),

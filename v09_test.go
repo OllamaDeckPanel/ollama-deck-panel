@@ -260,7 +260,7 @@ func TestStripeWebhook(t *testing.T) {
 	uid, _ := app.db.Insert(`INSERT INTO users(username,password_hash,role,created_at) VALUES('d','x','user',1)`)
 	pid, _ := app.db.Insert(`INSERT INTO products(name,token_quota,monthly_quota,valid_days,price_usd,enabled,sort,created_at) VALUES('100M',100000000,0,90,49.5,1,0,1)`)
 	oid, _ := app.db.Insert(`INSERT INTO orders(user_id,username,product_id,product_name,amount_usd,status,provider_ref,created_at) VALUES(?,?,?,?,?,'pending','cs_1',1)`, uid, "d", pid, "100M", 49.5)
-	body := fmt.Sprintf(`{"id":"evt_1","type":"checkout.session.completed","data":{"object":{"id":"cs_1","payment_status":"paid","client_reference_id":"%d","amount_total":4950}}}`, oid)
+	body := fmt.Sprintf(`{"id":"evt_1","type":"checkout.session.completed","data":{"object":{"id":"cs_1","payment_status":"paid","client_reference_id":"%d","amount_total":4950,"currency":"usd"}}}`, oid)
 	send := func(sig string) int {
 		req := httptest.NewRequest("POST", "/panel/api/billing/stripe/webhook", strings.NewReader(body))
 		req.Header.Set("Stripe-Signature", sig)
@@ -286,21 +286,21 @@ func TestStripeWebhook(t *testing.T) {
 	}
 	// a second purchase tops up without stretching validity beyond the product's days
 	oid2, _ := app.db.Insert(`INSERT INTO orders(user_id,username,product_id,product_name,amount_usd,status,provider_ref,created_at) VALUES(?,?,?,?,?,'pending','cs_2',1)`, uid, "d", pid, "100M", 49.5)
-	if err := app.fulfilOrder(oid2, "cs_2", 4950); err != nil {
+	if err := app.fulfilOrder(oid2, "cs_2", 4950, "usd"); err != nil {
 		t.Fatal(err)
 	}
 	p = app.currentPlan(uid)
 	if p.TokenQuota != 200000000 || p.ExpiresAt-time.Now().Unix() > 90*86400+5 {
 		t.Fatal("top-up", p)
 	}
-	if err := app.fulfilOrder(oid2, "cs_2", 1); err != nil {
+	if err := app.fulfilOrder(oid2, "cs_2", 1, "usd"); err != nil {
 		t.Fatal("already-paid orders are a no-op", err)
 	}
 	oid3, _ := app.db.Insert(`INSERT INTO orders(user_id,username,product_id,product_name,amount_usd,status,provider_ref,created_at) VALUES(?,?,?,?,?,'pending','cs_3',1)`, uid, "d", pid, "100M", 49.5)
-	if app.fulfilOrder(oid3, "cs_3", 100) == nil {
+	if app.fulfilOrder(oid3, "cs_3", 100, "usd") == nil {
 		t.Fatal("amount mismatch must fail")
 	}
-	if purchasable(Product{Enabled: true, PriceUSD: 1, ValidDays: 181}) || purchasable(Product{Enabled: true, PriceUSD: 1, ValidDays: 0}) {
+	if purchasable(Product{Enabled: true, Price: 1, ValidDays: 181}) || purchasable(Product{Enabled: true, Price: 1, ValidDays: 0}) {
 		t.Fatal("products over 180 days or without expiry must not be sold online")
 	}
 }
