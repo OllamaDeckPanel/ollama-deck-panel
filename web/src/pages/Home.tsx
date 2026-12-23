@@ -2,10 +2,10 @@ import { useState } from 'react'
 import { get, fmtNum } from '../api'
 import { Copy, ErrorBox, Progress, useLoad } from '../ui'
 import { t, useLang, getLang } from '../i18n'
+import { money } from '../money'
 
 export const fmtTok = (n: number) => n >= 1e6 ? (n / 1e6).toFixed(n >= 1e8 ? 0 : 2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n || 0)
 const fmtDate = (ts: number) => new Date(ts * 1000).toLocaleDateString(getLang())
-const usd = (n: number) => new Intl.NumberFormat(getLang(), { style: 'currency', currency: 'USD' }).format(n || 0)
 
 export default function Home({ go }: { go: (p: string) => void }) {
   useLang()
@@ -26,8 +26,8 @@ export default function Home({ go }: { go: (p: string) => void }) {
       <h1>{t('home.title')}</h1>
       {blocked && <div className="alert err">{blocked} {['plan_none', 'plan_expired', 'plan_exhausted'].includes(data.blocked_code) && <a href="#/billing">{t('home.get_credits')} →</a>}</div>}
       <div className="grid4">
-        {pp ? <div className="stat"><div className="stat-label">{t('home.postpaid')}</div><div className="stat-value">{usd(pp.month_usd)}</div>
-          <div className="muted small">{t('home.postpaid_month', { tokens: fmtTok(pp.month_tokens), usd: usd(pp.month_usd) })}{pp.credit_limit_usd > 0 && ' · ' + t('home.postpaid_limit', { usd: usd(pp.credit_limit_usd) })}</div></div> :
+        {pp ? <div className="stat"><div className="stat-label">{t('home.postpaid')}</div><div className="stat-value">{money(pp.month_amount, pp.currency)}</div>
+          <div className="muted small">{t('home.postpaid_month', { tokens: fmtTok(pp.month_tokens), usd: money(pp.month_amount, pp.currency) })}{pp.credit_limit > 0 && ' · ' + t('home.postpaid_limit', { usd: money(pp.credit_limit, pp.currency) })}</div></div> :
           <div className="stat"><div className="stat-label">{t('home.plan')}</div><div className="stat-value">{p ? p.product_name : t('home.none')}</div>
             <div className="muted small">{p ? (p.expires_at ? t('home.expires', { date: fmtDate(p.expires_at) }) : t('home.never')) : data.is_admin ? t('home.admin_unlimited') : <a href="#/billing">{t('home.get_credits')}</a>}</div></div>}
         <div className="stat"><div className="stat-label">{t('home.days_left')}</div>

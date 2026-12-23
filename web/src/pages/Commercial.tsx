@@ -6,10 +6,11 @@ import { useHashTab } from '../SettingsSearch'
 import { countryName } from '../i18n'
 import { fmtTok } from './Home'
 import PayFiles from './PayFiles'
+import Currency from './Currency'
+import { amount, curName, fmtRate, step } from '../money'
 
-const usd = (n: number) => '$' + (n || 0).toFixed(2)
 const TABS = [
-  ['settings', '基本设置'], ['login', '登录方式'], ['pay', 'Stripe 与邮件'], ['channels', '支付渠道'], ['b2b', '企业审核'], ['orders', '订单'],
+  ['settings', '基本设置'], ['currency', '货币与汇率'], ['login', '登录方式'], ['pay', 'Stripe 与邮件'], ['channels', '支付渠道'], ['b2b', '企业审核'], ['orders', '订单'],
   ['statements', '月结账单'], ['licenses', '商用模型'], ['customers', '客户'], ['legal', '法律文本'],
 ] as const
 
@@ -20,6 +21,7 @@ export default function Commercial() {
       <h1>商用设置</h1>
       <div className="tabs">{TABS.map(([k, l]) => <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>{l}</button>)}</div>
       {(tab === 'settings' || tab === 'login' || tab === 'pay') && <PortalSettings part={tab} />}
+      {tab === 'currency' && <Currency />}
       {tab === 'channels' && <PayFiles />}
       {tab === 'b2b' && <B2B />}
       {tab === 'orders' && <Orders />}
@@ -36,6 +38,7 @@ function PortalSettings({ part }: { part: string }) {
   const { data, error, reload } = useLoad(() => get('/admin/portal'), [])
   const products = useLoad(() => get('/products'), [])
   const lic = useLoad(() => get('/admin/licenses'), [])
+  const cur = useLoad(() => get('/admin/currency'), [])
   const [c, setC] = useState<any>(null)
   const [err, setErr] = useState('')
   const [testTo, setTestTo] = useState('')
@@ -101,7 +104,7 @@ function PortalSettings({ part }: { part: string }) {
         </div>
         <label className="check-line"><input type="checkbox" checked={c.commercial_only} onChange={e => set('commercial_only', e.target.checked)} /><span><b>只向普通用户开放可商用模型</b>：只有在“商用模型”里标记为可商用的模型才会出现在用户的模型列表、对话和 API 里（管理员不受限）。</span></label>
         {c.commercial_only && lic.data?.unlicensed.length > 0 && <div className="alert warn small">有 {lic.data.unlicensed.length} 个已安装的模型没有登记为可商用，打开这个开关时普通用户看不到它们：{lic.data.unlicensed.map((x: any) => x.name).join('、')}。<a href="#/commercial?tab=licenses">去登记</a></div>}
-        <Field label="月结默认单价（美元 / 100 万 tokens）" hint="审核通过的企业账户没有单独设置单价时用这个。"><input type="number" min={0} step="0.01" value={c.postpaid_price} onChange={e => set('postpaid_price', +e.target.value)} style={{ width: 160 }} /></Field>
+        <Field label={`月结默认单价（${curName(c.postpaid_currency)} / 100 万 tokens）`} hint="审核通过的企业账户没有单独设置单价时用这个。"><input type="number" min={0} step="any" value={c.postpaid_price} onChange={e => set('postpaid_price', +e.target.value)} style={{ width: 160 }} /></Field>
       </div>}
       {part === 'login' && <div className="card">
         <h3>第三方登录</h3>
@@ -120,6 +123,8 @@ function PortalSettings({ part }: { part: string }) {
           <div className="grid2">
             {secret(c.stripe_secret, 'stripe_secret_new', 'Secret key（sk_live_… 或 sk_test_…，建议用受限密钥）')}
             {secret(c.stripe_webhook, 'stripe_webhook_new', 'Webhook signing secret（whsec_…）')}
+            <Field label="收款货币" hint={<>和基础货币不同时，按市场汇率自动换算后收款。<a href="#/commercial?tab=currency">货币与汇率</a></>}><select value={c.stripe?.currency || ''} onChange={e => set('stripe.currency', e.target.value)}>
+              <option value="">和基础货币相同（{cur.data?.base || '…'}）</option>{(cur.data?.currencies || []).map((x: any) => <option key={x.code} value={x.code}>{curName(x.code)}</option>)}</select></Field>
           </div>
           <div className="small wrap-code">Webhook 地址：<code>{c.webhook_url}</code> <Copy text={c.webhook_url} /> · 事件选 <code>checkout.session.completed</code>、<code>checkout.session.async_payment_succeeded</code>、<code>checkout.session.async_payment_failed</code>、<code>checkout.session.expired</code>；开放自动购买时再加 <code>payment_intent.succeeded</code>、<code>payment_intent.payment_failed</code></div>
         </div>
@@ -157,13 +162,13 @@ function B2B() {
   const label: Record<string, string> = { pending: '待审核', approved: '已开通', rejected: '已拒绝', suspended: '已暂停' }
   return (
     <div className="card">
-      <p className="muted small">企业客户申请月结（后付费）。审核时核对公司是否真实存在、总部所在国（受出口管制或制裁的国家不要开通）、用途是否合规。开通后按月统计用量，单价默认 {usd(data.default_price)} / 100 万 tokens。</p>
+      <p className="muted small">企业客户申请月结（后付费）。审核时核对公司是否真实存在、总部所在国（受出口管制或制裁的国家不要开通）、用途是否合规。开通后按月统计用量，单价默认 {amount(data.default_price, data.default_currency, true)} / 100 万 tokens。</p>
       {data.accounts.length === 0 ? <Empty>还没有企业申请</Empty> :
         <div className="table-wrap"><table><thead><tr><th>公司</th><th>账号</th><th>国家</th><th>状态</th><th>本月</th><th>上限</th><th>提交时间</th><th></th></tr></thead><tbody>
           {data.accounts.map((a: any) => <tr key={a.id}>
             <td><b>{a.company}</b>{a.invoice_no && <div className="small muted">{a.invoice_no}</div>}</td><td className="small">{a.username}</td>
             <td>{countryName(a.country, 'zh-CN')}</td><td><Badge kind={kind[a.status]}>{label[a.status]}</Badge></td>
-            <td className="small">{fmtTok(a.month_tokens)} · {usd(a.month_usd)}</td><td className="small">{a.credit_limit_usd > 0 ? usd(a.credit_limit_usd) : '不限'}</td>
+            <td className="small">{fmtTok(a.month_tokens)} · {amount(a.month_amount, a.currency)}</td><td className="small">{a.credit_limit > 0 ? amount(a.credit_limit, a.currency) : '不限'}</td>
             <td className="small">{fmtTime(a.updated_at)}</td>
             <td><button className="small" onClick={() => setEdit(a)}>审核 / 调整</button></td>
           </tr>)}
@@ -177,12 +182,12 @@ function B2B() {
         <div className="grid3">
           <Field label="状态"><select value={edit.status} onChange={e => setEdit({ ...edit, status: e.target.value })}>
             {Object.entries(label).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></Field>
-          <Field label="每月上限（美元，0 = 不限）"><input type="number" min={0} value={edit.credit_limit_usd} onChange={e => setEdit({ ...edit, credit_limit_usd: +e.target.value })} /></Field>
-          <Field label="单价（美元 / 100 万 tokens，0 = 默认）"><input type="number" min={0} step="0.01" value={edit.price_per_mtok} onChange={e => setEdit({ ...edit, price_per_mtok: +e.target.value })} /></Field>
+          <Field label={`每月上限（${curName(edit.currency)}，0 = 不限）`}><input type="number" min={0} step={step(edit.currency)} value={edit.credit_limit} onChange={e => setEdit({ ...edit, credit_limit: +e.target.value })} /></Field>
+          <Field label={`单价（${curName(edit.currency)} / 100 万 tokens，0 = 默认）`}><input type="number" min={0} step="any" value={edit.price_per_mtok} onChange={e => setEdit({ ...edit, price_per_mtok: +e.target.value })} /></Field>
         </div>
         <Field label="给客户的说明（客户可见）"><textarea rows={2} value={edit.review_note} onChange={e => setEdit({ ...edit, review_note: e.target.value })} /></Field>
         <button className="primary" onClick={async () => {
-          try { await put('/admin/billing-accounts/' + edit.id, { status: edit.status, credit_limit_usd: edit.credit_limit_usd, price_per_mtok: edit.price_per_mtok, review_note: edit.review_note }); toast('已保存'); setEdit(null); reload() } catch (e: any) { toast(e.message, 'err') }
+          try { await put('/admin/billing-accounts/' + edit.id, { status: edit.status, credit_limit: edit.credit_limit, price_per_mtok: edit.price_per_mtok, currency: edit.currency, review_note: edit.review_note }); toast('已保存'); setEdit(null); reload() } catch (e: any) { toast(e.message, 'err') }
         }}>保存</button>
       </Modal>}
     </div>
@@ -196,15 +201,18 @@ function Orders() {
   const kind: Record<string, any> = { pending: 'warn', paid: 'ok', failed: 'muted', refunded: 'muted' }
   const label: Record<string, string> = { pending: '待支付', paid: '已支付', failed: '失败 / 过期', refunded: '已退款' }
   const paid = data.filter(o => o.status === 'paid')
+  const sums: Record<string, number> = {}
+  for (const o of paid) sums[o.currency] = (sums[o.currency] || 0) + o.amount
+  const totals = Object.entries(sums).map(([c, n]) => amount(n, c)).join(' + ')
   return (
     <div className="card">
-      <p className="muted small">已支付 {paid.length} 单，共 {usd(paid.reduce((s, o) => s + o.amount_usd, 0))}。退款请在对应的支付平台后台操作，再到“商品套餐”里调整或结束对应的用户套餐。</p>
+      <p className="muted small">已支付 {paid.length} 单，共 {totals || '0'}。退款请在对应的支付平台后台操作，再到“商品套餐”里调整或结束对应的用户套餐。</p>
       {data.length === 0 ? <Empty>还没有订单</Empty> :
         <div className="table-wrap"><table><thead><tr><th>#</th><th>用户</th><th>商品</th><th>金额</th><th>支付方式</th><th>国家</th><th>状态</th><th>时间</th><th></th></tr></thead><tbody>
-          {data.map(o => <tr key={o.id}><td>{o.id}</td><td className="small">{o.username}</td><td>{o.product_name}</td><td>{usd(o.amount_usd)}{o.pay_amount && <div className="small muted">{o.pay_amount}</div>}</td><td className="small">{o.provider.replace(/^file:/, '')}{o.auto && <> <Badge kind="info">{o.auto === 'expiry' ? '自动续费' : '自动充值'}</Badge></>}{o.pay_no && <div className="muted">{o.pay_no}</div>}</td><td>{o.country}</td>
+          {data.map(o => <tr key={o.id}><td>{o.id}</td><td className="small">{o.username}</td><td>{o.product_name}</td><td>{amount(o.amount, o.currency)}{o.pay_amount && <div className="small muted">收款 {o.pay_amount}{o.fx_rate > 0 && <> · 1 {o.currency} = {fmtRate(o.fx_rate)}</>}</div>}</td><td className="small">{o.provider.replace(/^file:/, '')}{o.auto && <> <Badge kind="info">{o.auto === 'expiry' ? '自动续费' : '自动充值'}</Badge></>}{o.pay_no && <div className="muted">{o.pay_no}</div>}</td><td>{o.country}</td>
             <td><Badge kind={kind[o.status]}>{label[o.status] || o.status}</Badge></td><td className="small">{fmtTime(o.paid_at || o.created_at)}</td>
             <td>{o.status === 'pending' && <button className="small ghost" onClick={async () => {
-              if (!confirm(`确认已收到订单 #${o.id} 的款项（${usd(o.amount_usd)}）？会立即给用户开通。`)) return
+              if (!confirm(`确认已收到订单 #${o.id} 的款项（${o.pay_amount || amount(o.amount, o.currency)}）？会立即给用户开通。`)) return
               try { await post(`/admin/orders/${o.id}/paid`); toast('已开通'); reload() } catch (e: any) { toast(e.message, 'err') }
             }}>标记已付款</button>}</td></tr>)}
         </tbody></table></div>}
@@ -218,7 +226,7 @@ function Statements() {
   const [month, setMonth] = useState(`${last.getFullYear()}-${String(last.getMonth() + 1).padStart(2, '0')}`)
   const { data, error, reload } = useLoad(() => get('/admin/statements?month=' + month), [month])
   const mark = async (l: any, status: string) => {
-    try { await post('/admin/statements', { account_id: l.account.id, month, status, tokens: l.tokens, amount_usd: l.amount_usd }); toast('已记录'); reload() } catch (e: any) { toast(e.message, 'err') }
+    try { await post('/admin/statements', { account_id: l.account.id, month, status, tokens: l.tokens, amount: l.amount, currency: l.account.currency }); toast('已记录'); reload() } catch (e: any) { toast(e.message, 'err') }
   }
   return (
     <div className="card">
@@ -228,7 +236,7 @@ function Statements() {
       {data && (data.lines.length === 0 ? <Empty>没有月结客户</Empty> :
         <table><thead><tr><th>公司</th><th>登记号</th><th>Tokens</th><th>金额</th><th>状态</th><th></th></tr></thead><tbody>
           {data.lines.map((l: any) => <tr key={l.account.id}><td><b>{l.account.company}</b><div className="small muted">{l.account.username}</div></td><td className="small">{l.account.invoice_no || '-'}</td>
-            <td>{fmtTok(l.tokens)}</td><td><b>{usd(l.amount_usd)}</b>{l.status && l.issued_usd !== l.amount_usd && <div className="small muted">开票金额 {usd(l.issued_usd)}</div>}</td>
+            <td>{fmtTok(l.tokens)}</td><td><b>{amount(l.amount, l.account.currency)}</b>{l.status && (l.issued !== l.amount || l.issued_currency !== l.account.currency) && <div className="small muted">开票金额 {amount(l.issued, l.issued_currency)}</div>}</td>
             <td>{l.status === 'paid' ? <Badge kind="ok">已收款</Badge> : l.status === 'issued' ? <Badge kind="warn">已开票</Badge> : <Badge kind="muted">未开票</Badge>}</td>
             <td><div className="row gap-s">{!l.status && <button className="small" onClick={() => mark(l, 'issued')}>已开票</button>}
               {l.status !== 'paid' && <button className="small ghost" onClick={() => mark(l, 'paid')}>已收款</button>}</div></td></tr>)}

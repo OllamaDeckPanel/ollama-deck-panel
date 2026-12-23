@@ -2,7 +2,7 @@
 package main
 
 // Products (套餐) and user plans: a product has a total token quota, a monthly token quota,
-// a validity in days and a price in USD. Giving a product to a user creates a plan with a
+// a validity in days and a price in the base currency. Giving a product to a user creates a plan with a
 // snapshot of those values. The gateway, web chat and Telegram refuse calls once the user's
 // plan has expired or a quota is used up. Admins are never limited; users without any plan
 // are unlimited unless "plans_enforce" is on.
@@ -24,7 +24,8 @@ type Product struct {
 	TokenQuota   int64   `json:"token_quota"`   // 0 = unlimited
 	MonthlyQuota int64   `json:"monthly_quota"` // 0 = unlimited
 	ValidDays    int     `json:"valid_days"`    // 0 = never expires
-	PriceUSD     float64 `json:"price_usd"`
+	Price        float64 `json:"price"`
+	Currency     string  `json:"currency"`
 	Enabled      bool    `json:"enabled"`
 	Sort         int     `json:"sort"`
 	CreatedAt    int64   `json:"created_at"`
@@ -38,7 +39,8 @@ type UserPlan struct {
 	ProductName  string  `json:"product_name"`
 	TokenQuota   int64   `json:"token_quota"`
 	MonthlyQuota int64   `json:"monthly_quota"`
-	PriceUSD     float64 `json:"price_usd"`
+	Price        float64 `json:"price"`
+	Currency     string  `json:"currency"`
 	StartsAt     int64   `json:"starts_at"`
 	ExpiresAt    int64   `json:"expires_at"` // 0 = never
 	Status       string  `json:"status"`     // active | ended
@@ -54,11 +56,11 @@ type UserPlan struct {
 	MonthLimited bool  `json:"month_limited"`
 }
 
-const planCols = `p.id,p.user_id,COALESCE(u.username,''),p.product_id,p.product_name,p.token_quota,p.monthly_quota,p.price_usd,p.starts_at,p.expires_at,p.status,p.note,p.created_at,p.used_before`
+const planCols = `p.id,p.user_id,COALESCE(u.username,''),p.product_id,p.product_name,p.token_quota,p.monthly_quota,p.price_usd,p.currency,p.starts_at,p.expires_at,p.status,p.note,p.created_at,p.used_before`
 
 func scanPlan(row interface{ Scan(...any) error }) (*UserPlan, error) {
 	var p UserPlan
-	err := row.Scan(&p.ID, &p.UserID, &p.Username, &p.ProductID, &p.ProductName, &p.TokenQuota, &p.MonthlyQuota, &p.PriceUSD, &p.StartsAt, &p.ExpiresAt, &p.Status, &p.Note, &p.CreatedAt, &p.UsedBefore)
+	err := row.Scan(&p.ID, &p.UserID, &p.Username, &p.ProductID, &p.ProductName, &p.TokenQuota, &p.MonthlyQuota, &p.Price, &p.Currency, &p.StartsAt, &p.ExpiresAt, &p.Status, &p.Note, &p.CreatedAt, &p.UsedBefore)
 	return &p, err
 }
 
@@ -181,7 +183,7 @@ func planStatus(err error) int {
 // ---------- HTTP: products (admin) ----------
 
 func (a *App) listProducts(all bool) []Product {
-	q := `SELECT id,name,description,token_quota,monthly_quota,valid_days,price_usd,enabled,sort,created_at FROM products`
+	q := `SELECT id,name,description,token_quota,monthly_quota,valid_days,price_usd,currency,enabled,sort,created_at FROM products`
 	if !all {
 		q += ` WHERE enabled=1`
 	}
@@ -193,7 +195,7 @@ func (a *App) listProducts(all bool) []Product {
 	defer rows.Close()
 	for rows.Next() {
 		var p Product
-		rows.Scan(&p.ID, &p.Name, &p.Description, &p.TokenQuota, &p.MonthlyQuota, &p.ValidDays, &p.PriceUSD, &p.Enabled, &p.Sort, &p.CreatedAt)
+		rows.Scan(&p.ID, &p.Name, &p.Description, &p.TokenQuota, &p.MonthlyQuota, &p.ValidDays, &p.Price, &p.Currency, &p.Enabled, &p.Sort, &p.CreatedAt)
 		out = append(out, p)
 	}
 	return out
@@ -201,7 +203,7 @@ func (a *App) listProducts(all bool) []Product {
 
 func (a *App) hProducts(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	writeJSON(w, 200, map[string]any{"products": a.listProducts(u.isAdmin()), "enforce": a.getSetting("plans_enforce") == "1"})
+	writeJSON(w, 200, map[string]any{"products": a.listProducts(u.isAdmin()), "enforce": a.getSetting("plans_enforce") == "1", "base": a.baseCurrency()})
 }
 
 func validProduct(p *Product) error {
@@ -209,8 +211,11 @@ func validProduct(p *Product) error {
 	if p.Name == "" || len([]rune(p.Name)) > 60 {
 		return errors.New("名称不能为空，最多 60 字")
 	}
-	if p.TokenQuota < 0 || p.MonthlyQuota < 0 || p.ValidDays < 0 || p.PriceUSD < 0 || p.ValidDays > 3650 {
+	if p.TokenQuota < 0 || p.MonthlyQuota < 0 || p.ValidDays < 0 || p.Price < 0 || p.ValidDays > 3650 {
 		return errors.New("数值不能为负，有效期最多 3650 天")
+	}
+	if err := validMoney(p.Price, p.Currency); err != nil {
+		return err
 	}
 	if p.TokenQuota > 0 && p.MonthlyQuota > p.TokenQuota {
 		return errors.New("每月额度不能大于总额度")
@@ -224,21 +229,24 @@ func (a *App) hProductSave(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if !a.sameBase(w, p.Currency) {
+		return
+	}
 	if err := validProduct(&p); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	if id := r.PathValue("id"); id != "" {
 		p.ID, _ = strconv.ParseInt(id, 10, 64)
-		_, err := a.db.Exec(`UPDATE products SET name=?,description=?,token_quota=?,monthly_quota=?,valid_days=?,price_usd=?,enabled=?,sort=? WHERE id=?`,
-			p.Name, p.Description, p.TokenQuota, p.MonthlyQuota, p.ValidDays, p.PriceUSD, b2i(p.Enabled), p.Sort, p.ID)
+		_, err := a.db.Exec(`UPDATE products SET name=?,description=?,token_quota=?,monthly_quota=?,valid_days=?,price_usd=?,currency=?,enabled=?,sort=? WHERE id=?`,
+			p.Name, p.Description, p.TokenQuota, p.MonthlyQuota, p.ValidDays, p.Price, p.Currency, b2i(p.Enabled), p.Sort, p.ID)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 	} else {
-		id, err := a.db.Insert(`INSERT INTO products(name,description,token_quota,monthly_quota,valid_days,price_usd,enabled,sort,created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
-			p.Name, p.Description, p.TokenQuota, p.MonthlyQuota, p.ValidDays, p.PriceUSD, b2i(p.Enabled), p.Sort, time.Now().Unix())
+		id, err := a.db.Insert(`INSERT INTO products(name,description,token_quota,monthly_quota,valid_days,price_usd,currency,enabled,sort,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			p.Name, p.Description, p.TokenQuota, p.MonthlyQuota, p.ValidDays, p.Price, p.Currency, b2i(p.Enabled), p.Sort, time.Now().Unix())
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -331,8 +339,8 @@ func (a *App) hPlanGrant(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) productByID(id int64) (Product, error) {
 	var pr Product
-	err := a.db.QueryRow(`SELECT id,name,description,token_quota,monthly_quota,valid_days,price_usd,enabled FROM products WHERE id=?`, id).
-		Scan(&pr.ID, &pr.Name, &pr.Description, &pr.TokenQuota, &pr.MonthlyQuota, &pr.ValidDays, &pr.PriceUSD, &pr.Enabled)
+	err := a.db.QueryRow(`SELECT id,name,description,token_quota,monthly_quota,valid_days,price_usd,currency,enabled FROM products WHERE id=?`, id).
+		Scan(&pr.ID, &pr.Name, &pr.Description, &pr.TokenQuota, &pr.MonthlyQuota, &pr.ValidDays, &pr.Price, &pr.Currency, &pr.Enabled)
 	return pr, err
 }
 
@@ -365,8 +373,13 @@ func (a *App) grantPlan(uid int64, pr Product, mode, note string) error {
 		}
 		label := map[string]string{"renew": "续费", "purchase": "购买"}[mode]
 		n := strings.TrimSpace(cur.Note + " | " + label + " " + pr.Name + " " + now.Format("2006-01-02") + " " + strings.TrimSpace(note))
-		_, err := a.db.Exec(`UPDATE user_plans SET expires_at=?, token_quota=?, monthly_quota=?, price_usd=price_usd+?, note=? WHERE id=?`,
-			exp, quota, max(cur.MonthlyQuota, pr.MonthlyQuota), pr.PriceUSD, n, cur.ID)
+		// the total paid so far; after a change of the base currency it continues in the new one
+		paid := pr.Price
+		if r, err := a.fx().rate(cur.Currency, pr.Currency); err == nil {
+			paid = roundMoney(paid+cur.Price*r, pr.Currency)
+		}
+		_, err := a.db.Exec(`UPDATE user_plans SET expires_at=?, token_quota=?, monthly_quota=?, price_usd=?, currency=?, note=? WHERE id=?`,
+			exp, quota, max(cur.MonthlyQuota, pr.MonthlyQuota), paid, pr.Currency, n, cur.ID)
 		return err
 	}
 	a.db.Exec(`UPDATE user_plans SET status='ended' WHERE user_id=? AND status='active'`, uid)
@@ -374,8 +387,8 @@ func (a *App) grantPlan(uid int64, pr Product, mode, note string) error {
 	if pr.ValidDays > 0 {
 		exp = now.Unix() + int64(pr.ValidDays)*86400
 	}
-	_, err := a.db.Exec(`INSERT INTO user_plans(user_id,product_id,product_name,token_quota,monthly_quota,price_usd,starts_at,expires_at,status,note,created_at,used_before) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-		uid, pr.ID, pr.Name, pr.TokenQuota, pr.MonthlyQuota, pr.PriceUSD, now.Unix(), exp, "active", strings.TrimSpace(note), now.Unix(), a.tokensSince(uid, now.Format("2006-01-02")))
+	_, err := a.db.Exec(`INSERT INTO user_plans(user_id,product_id,product_name,token_quota,monthly_quota,price_usd,currency,starts_at,expires_at,status,note,created_at,used_before) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		uid, pr.ID, pr.Name, pr.TokenQuota, pr.MonthlyQuota, pr.Price, pr.Currency, now.Unix(), exp, "active", strings.TrimSpace(note), now.Unix(), a.tokensSince(uid, now.Format("2006-01-02")))
 	return err
 }
 

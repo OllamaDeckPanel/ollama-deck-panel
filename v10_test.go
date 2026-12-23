@@ -41,8 +41,13 @@ func insecurePay(t *testing.T) {
 
 // payTestApp has an admin, a verified customer and a $9.90 product.
 func payTestApp(t *testing.T) (app *App, admin, cust *tclient, uid, pid int64) {
-	insecurePay(t)
 	app = newTestApp(t)
+	admin, cust, uid, pid = payTestSetup(t, app)
+	return
+}
+
+func payTestSetup(t *testing.T, app *App) (admin, cust *tclient, uid, pid int64) {
+	insecurePay(t)
 	app.setSettingJSON("portal", PortalConfig{TermsVersion: "1", PublicURL: "https://panel.example.com", AutoBuy: true})
 	aid, _ := app.db.Insert(`INSERT INTO users(username,password_hash,role,created_at) VALUES('root','x','admin',1)`)
 	uid, _ = app.db.Insert(`INSERT INTO users(username,password_hash,role,created_at,email,email_verified,signup_source,terms_at,terms_version,country,locale) VALUES('c@x.io','x','user',1,'c@x.io',1,'email',1,'1','JP','ja')`)
@@ -56,7 +61,7 @@ func payTestApp(t *testing.T) (app *App, admin, cust *tclient, uid, pid int64) {
 		}
 		return c
 	}
-	return app, login(aid), login(uid), uid, pid
+	return login(aid), login(uid), uid, pid
 }
 
 func (c *tclient) must(method, path string, body any) map[string]any {
@@ -411,7 +416,7 @@ func TestAutoBuyPayFile(t *testing.T) {
 	file = strings.Replace(file, `"params": [`, `"params": [{"key":"gateway","label":"g","type":"url","required":true},`, 1)
 	admin.must("POST", "/panel/api/admin/pay", map[string]any{"file": file})
 	admin.must("PUT", "/panel/api/admin/pay/komoju", map[string]any{"enabled": true, "rate": 150, "params": map[string]string{"gateway": gw.URL, "secret_key": "sk", "webhook_secret": "wh"}})
-	want := map[string]any{"product_id": pid, "channel": "komoju", "on_expiry": true, "on_low": true, "threshold_pct": 10, "cap_usd": 40, "price_usd": 9.9}
+	want := map[string]any{"product_id": pid, "channel": "komoju", "on_expiry": true, "on_low": true, "threshold_pct": 10, "cap": 40, "price": 9.9, "currency": "USD"}
 	if st, m, _ := cust.do("POST", "/panel/api/billing/autobuy", want); st != 400 || m["code"] != "auto_consent" {
 		t.Fatal("no consent", st, m)
 	}
@@ -511,7 +516,7 @@ func TestAutoBuyStripe(t *testing.T) {
 				io.WriteString(w, `{}`)
 				return
 			}
-			io.WriteString(w, `{"id":"pi_1","status":"succeeded","amount_received":990}`)
+			io.WriteString(w, `{"id":"pi_1","status":"succeeded","amount_received":990,"currency":"usd"}`)
 		case strings.HasSuffix(r.URL.Path, "/detach"):
 			detached <- r.URL.Path
 			io.WriteString(w, `{}`)
@@ -526,7 +531,7 @@ func TestAutoBuyStripe(t *testing.T) {
 	pc := app.portal()
 	pc.Stripe = StripeConfig{Enabled: true, SecretEnc: sk, WebhookSecretEnc: wh}
 	app.setSettingJSON("portal", pc)
-	in := map[string]any{"product_id": pid, "channel": "stripe", "on_expiry": true, "cap_usd": 50, "price_usd": 9.9, "accept": true}
+	in := map[string]any{"product_id": pid, "channel": "stripe", "on_expiry": true, "cap": 50, "price": 9.9, "currency": "USD", "accept": true}
 	cust.must("POST", "/panel/api/billing/autobuy", in)
 	hook := func(body string) {
 		ts := fmt.Sprint(time.Now().Unix())
@@ -565,7 +570,7 @@ func TestAutoBuyStripe(t *testing.T) {
 	if p.TokenQuota != 1000000 || p.Used != 0 || p.UsedMonth != 0 || p.DaysLeft != 30 {
 		t.Fatalf("%+v", p)
 	}
-	hook(`{"type":"payment_intent.succeeded","data":{"object":{"id":"pi_1","amount_received":990,"metadata":{"order_id":"1"}}}}`)
+	hook(`{"type":"payment_intent.succeeded","data":{"object":{"id":"pi_1","amount_received":990,"currency":"usd","metadata":{"order_id":"1"}}}}`)
 	if q := app.currentPlan(uid); q.ID != p.ID || q.TokenQuota != 1000000 {
 		t.Fatal("granted twice")
 	}

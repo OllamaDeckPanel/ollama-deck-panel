@@ -3,16 +3,25 @@ import qrcode from 'qrcode-generator'
 import { get, post } from '../api'
 import { Badge, Empty, ErrorBox, Field, Modal, useLoad, useToast } from '../ui'
 import { t, useLang, CountrySelect, countryName, errText, getLang } from '../i18n'
+import { decimals, fmtRate, money, Quote, quoteText, step } from '../money'
 import { fmtTok } from './Home'
 import { hashParams, LegalLinks, usePortal } from './Auth'
 
-export const usd = (n: number) => new Intl.NumberFormat(getLang(), { style: 'currency', currency: 'USD' }).format(n || 0)
 const fmtDate = (ts: number) => ts ? new Date(ts * 1000).toLocaleDateString(getLang()) : '-'
 
-// money in a channel's own currency, rounded the same way the server does
-const inCurrency = (c: any, price: number) => new Intl.NumberFormat(getLang(), { style: 'currency', currency: c.currency, minimumFractionDigits: c.decimals, maximumFractionDigits: c.decimals }).format(Math.round(price * c.rate * 10 ** c.decimals) / 10 ** c.decimals)
 const channelName = (c: any) => c.id === 'stripe' ? t('pay.stripe') : c.name
-const fits = (c: any, price: number) => price >= (c.min_usd || 0) && (!c.max_usd || price <= c.max_usd)
+const quoteOf = (c: any, p: any): Quote | undefined => c.prices?.[p.id]
+// the amount on screen goes back to the server, which refuses to charge a different one
+const shown = (q: Quote) => ({ pay_minor: q.minor, pay_currency: q.currency })
+
+// the exchange rate behind a converted amount, with its source
+function RateNote({ quotes, from }: { quotes: Quote[]; from: string }) {
+  const qs = quotes.filter((q, i) => q.source && quotes.findIndex(x => x.currency === q.currency && x.rate === q.rate) === i)
+  if (!qs.length) return null
+  return <div className="small muted">{t('pay.rate')} {qs.map(q => `1 ${from} = ${fmtRate(q.rate)} ${q.currency}`).join(' · ')}
+    {qs.some(q => q.source === 'ecb') && <> · {t('pay.rate_ecb')}</>}
+    {qs.some(q => q.source === 'er') && <> · <a href="https://www.exchangerate-api.com" target="_blank" rel="noreferrer noopener">Rates By Exchange Rate API</a></>}</div>
+}
 
 export default function Billing() {
   const lang = useLang()
@@ -37,13 +46,13 @@ export default function Billing() {
     } else if (p.url) location.href = p.url
     else { setPay(p); setBusy(0); orders.reload() }
   }
-  const buy = async (product: any, channel: string) => {
+  const buy = async (product: any, c: any) => {
     setErr(''); setBusy(product.id); setChoose(null)
-    try { start(await post('/billing/checkout', { product_id: product.id, channel, lang })) } catch (e) { setErr(errText(e)); setBusy(0) }
+    try { start(await post('/billing/checkout', { product_id: product.id, channel: c.id, lang, ...shown(quoteOf(c, product)!) })) } catch (e: any) { setErr(errText(e)); setBusy(0); if (e.data?.code === 'price_changed') shop.reload() }
   }
   const pick = (p: any) => {
-    const ok = channels.filter(c => fits(c, p.price_usd))
-    if (ok.length === 1 && ok[0].currency === 'USD') buy(p, ok[0].id)
+    const ok = channels.filter(c => quoteOf(c, p))
+    if (ok.length === 1 && quoteOf(ok[0], p)!.currency === p.currency) buy(p, ok[0])
     else setChoose({ product: p, list: ok })
   }
   return (
@@ -63,7 +72,7 @@ export default function Billing() {
             {shop.data.products.map((p: any) => <div key={p.id} className="shop-item">
               <div className="shop-name">{p.name}</div>
               {p.description && <div className="small muted">{p.description}</div>}
-              <div className="shop-price">{usd(p.price_usd)}</div>
+              <div className="shop-price">{money(p.price, p.currency)}</div>
               <ul className="small">
                 <li>{p.token_quota ? t('billing.tokens', { n: fmtTok(p.token_quota) }) : t('common.unlimited')}</li>
                 {p.monthly_quota > 0 && <li>{t('billing.monthly', { n: fmtTok(p.monthly_quota) })}</li>}
@@ -74,13 +83,13 @@ export default function Billing() {
           </div>)}
         <div className="small muted billing-legal">{t('billing.legal_links')} <LegalLinks /></div>
       </div>
-      {shop.data && <AutoBuy shop={shop.data} verified={!!verified} start={start} />}
+      {shop.data && <AutoBuy shop={shop.data} verified={!!verified} start={start} refresh={shop.reload} />}
       <div className="card">
         <h3>{t('billing.orders')}</h3>
         {!orders.data?.length ? <Empty>{t('billing.no_orders')}</Empty> :
           <div className="table-wrap"><table><thead><tr><th>{t('billing.order')}</th><th>{t('billing.product')}</th><th>{t('common.amount')}</th><th>{t('common.status')}</th><th>{t('common.date')}</th><th></th></tr></thead><tbody>
             {orders.data.map(o => <tr key={o.id}><td>#{o.id}</td><td>{o.product_name}{o.auto && <> <Badge kind="info">{t('pay.auto_' + o.auto)}</Badge></>}</td>
-              <td>{usd(o.amount_usd)}{o.pay_amount && !o.pay_amount.endsWith(' USD') && <div className="small muted">{o.pay_amount}</div>}</td>
+              <td>{money(o.amount, o.currency)}{o.pay_amount && <div className="small muted">{o.pay_amount}</div>}</td>
               <td><Badge kind={o.status === 'paid' ? 'ok' : o.status === 'pending' ? 'warn' : 'muted'}>{t('billing.st_' + o.status)}</Badge></td>
               <td>{fmtDate(o.paid_at || o.created_at)}</td>
               <td>{o.pay && <button className="small" onClick={() => start({ ...o.pay, order_id: o.id })}>{t('pay.resume')}</button>}</td></tr>)}
@@ -88,10 +97,11 @@ export default function Billing() {
       </div>
       <Postpaid verified={!!verified} />
       {choose && <Modal title={t('pay.choose')} onClose={() => setChoose(null)}>
-        <div><b>{choose.product.name}</b> · {usd(choose.product.price_usd)}</div>
+        <div><b>{choose.product.name}</b> · {money(choose.product.price, choose.product.currency)}</div>
         {choose.list.length === 0 && <div className="alert info">{t('pay.no_method')}</div>}
-        {choose.list.map((c: any) => <button key={c.id} className="pay-option" onClick={() => buy(choose.product, c.id)}>
-          <span>{channelName(c)}</span><b>{inCurrency(c, choose.product.price_usd)}</b></button>)}
+        {choose.list.map((c: any) => <button key={c.id} className="pay-option" onClick={() => buy(choose.product, c)}>
+          <span>{channelName(c)}</span><b>{quoteText(quoteOf(c, choose.product)!)}</b></button>)}
+        <RateNote quotes={choose.list.map((c: any) => quoteOf(c, choose.product)!)} from={choose.product.currency} />
       </Modal>}
       {pay?.qr && <Modal title={t('pay.scan')} onClose={() => setPay(null)}><QR text={pay.qr} /><p className="small muted">{t('pay.checking')}</p></Modal>}
       {pay?.instructions && <Modal title={t('pay.manual_title')} onClose={() => setPay(null)}><div className="pay-text">{pay.instructions}</div></Modal>}
@@ -122,7 +132,7 @@ function OrderWatch({ id, onDone }: { id: number; onDone: () => void }) {
   return <div className="alert info">{t(n > 20 ? 'pay.still_pending' : 'pay.checking')} (#{id})</div>
 }
 
-function AutoBuy({ shop, verified, start }: { shop: any; verified: boolean; start: (p: any) => void }) {
+function AutoBuy({ shop, verified, start, refresh }: { shop: any; verified: boolean; start: (p: any) => void; refresh: () => void }) {
   const toast = useToast()
   const { data, reload } = useLoad(() => get('/billing/autobuy'), [], 20000)
   const [f, setF] = useState<any>(null)
@@ -133,20 +143,21 @@ function AutoBuy({ shop, verified, start }: { shop: any; verified: boolean; star
   if (!data || (!s && (!data.available || !auto.length || !shop.products.length))) return null
   const canEdit = data.available && auto.length > 0 && shop.products.length > 0
   const product = f && shop.products.find((p: any) => p.id === +f.product_id)
-  const usable = product ? auto.filter(c => fits(c, product.price_usd)) : []
+  const usable = product ? auto.filter(c => quoteOf(c, product)) : []
   const chan = usable.find(c => c.id === f?.channel) || usable[0]
+  const q = chan && quoteOf(chan, product)
   const keeps = s && chan?.id === s.channel && (s.status === 'on' || (s.status === 'paused' && s.last_error === 'price_changed'))
   const open = () => {
     const p = shop.products.find((x: any) => x.id === s?.product_id) || shop.products[0]
-    setErr(''); setF({ product_id: p.id, channel: s?.channel || auto[0].id, on_expiry: s ? s.on_expiry : true, on_low: s ? s.on_low : false, threshold_pct: s?.threshold_pct || 10, cap_usd: s?.cap_usd || Math.ceil(p.price_usd * 2), accept: false })
+    setErr(''); setF({ product_id: p.id, channel: s?.channel || auto[0].id, on_expiry: s ? s.on_expiry : true, on_low: s ? s.on_low : false, threshold_pct: s?.threshold_pct || 10, cap: s?.cap && s.currency === p.currency ? s.cap : Math.ceil(p.price * 2), accept: false })
   }
   const save = async () => {
     setErr(''); setBusy(true)
     try {
-      const r = await post('/billing/autobuy', { ...f, product_id: +f.product_id, channel: chan?.id || '', cap_usd: +f.cap_usd, price_usd: product.price_usd })
+      const r = await post('/billing/autobuy', { ...f, product_id: +f.product_id, channel: chan?.id || '', cap: +f.cap, price: product.price, currency: product.currency, ...(q ? shown(q) : {}) })
       setF(null); reload()
       if (r.ok) toast(t('common.saved')); else start(r)
-    } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
+    } catch (e: any) { setErr(errText(e)); if (e.data?.code === 'price_changed') refresh() } finally { setBusy(false) }
   }
   const why = s?.last_error ? t('auto.err_' + (s.last_error === 'declined' && s.status === 'paused' ? 'declined_paused' : s.last_error)) : ''
   const pname = shop.products.find((x: any) => x.id === s?.product_id)?.name || '-'
@@ -158,7 +169,7 @@ function AutoBuy({ shop, verified, start }: { shop: any; verified: boolean; star
       {s && <table className="kv"><tbody>
         <tr><td>{t('auto.product')}</td><td>{pname}</td></tr>
         <tr><td>{t('auto.when')}</td><td>{s.on_expiry && <div>{t('auto.when_expiry')}</div>}{s.on_low && <div>{t('auto.when_low')} {s.threshold_pct}% {t('auto.of_product')}</div>}</td></tr>
-        <tr><td>{t('auto.cap')}</td><td>{usd(s.cap_usd)} · {t('auto.spent', { usd: usd(data.spent_usd) })}</td></tr>
+        <tr><td>{t('auto.cap')}</td><td>{money(s.cap, s.currency)}{data.spent !== undefined && <> · {t('auto.spent', { usd: money(data.spent, s.currency) })}</>}</td></tr>
         {s.token_label && <tr><td>{t('pay.method')}</td><td>{s.token_label}</td></tr>}
       </tbody></table>}
       <div className="row gap-s">
@@ -166,18 +177,19 @@ function AutoBuy({ shop, verified, start }: { shop: any; verified: boolean; star
         {s && <button className="ghost danger" onClick={async () => { if (confirm(t('auto.off_confirm'))) { try { await post('/billing/autobuy/off'); reload() } catch (e) { toast(errText(e), 'err') } } }}>{t('auto.off')}</button>}
       </div>
       {f && product && <Modal title={t('auto.title')} onClose={() => setF(null)}>
-        <Field label={t('auto.product')}><select value={f.product_id} onChange={e => { const p = shop.products.find((x: any) => x.id === +e.target.value); setF({ ...f, product_id: p.id, cap_usd: Math.max(+f.cap_usd || 0, Math.ceil(p.price_usd)), accept: false }) }}>
-          {shop.products.map((p: any) => <option key={p.id} value={p.id}>{p.name} · {usd(p.price_usd)} · {t('billing.valid_for', { n: p.valid_days })}</option>)}</select></Field>
+        <Field label={t('auto.product')}><select value={f.product_id} onChange={e => { const p = shop.products.find((x: any) => x.id === +e.target.value); setF({ ...f, product_id: p.id, cap: Math.max(+f.cap || 0, Math.ceil(p.price)), accept: false }) }}>
+          {shop.products.map((p: any) => <option key={p.id} value={p.id}>{p.name} · {money(p.price, p.currency)} · {t('billing.valid_for', { n: p.valid_days })}</option>)}</select></Field>
         <div className="field"><span className="field-label">{t('auto.when')}</span>
           <label className="check-line"><input type="checkbox" checked={f.on_expiry} onChange={e => setF({ ...f, on_expiry: e.target.checked, accept: false })} /><span>{t('auto.when_expiry')}</span></label>
           {product.token_quota > 0 && <label className="check-line"><input type="checkbox" checked={f.on_low} onChange={e => setF({ ...f, on_low: e.target.checked, accept: false })} /><span>{t('auto.when_low')}{' '}
             <select style={{ width: 'auto' }} value={f.threshold_pct} onChange={e => setF({ ...f, threshold_pct: +e.target.value, accept: false })}>{[5, 10, 20, 30].map(n => <option key={n} value={n}>{n}% ({fmtTok(product.token_quota * n / 100)})</option>)}</select> {t('auto.of_product')}</span></label>}
         </div>
-        <Field label={t('auto.cap')} hint={t('auto.cap_hint')}><input type="number" min={product.price_usd} step="1" value={f.cap_usd} onChange={e => setF({ ...f, cap_usd: e.target.value, accept: false })} /></Field>
+        <Field label={t('auto.cap') + ` (${product.currency})`} hint={t('auto.cap_hint')}><input type="number" min={product.price} step={decimals(product.currency) ? 'any' : step(product.currency)} value={f.cap} onChange={e => setF({ ...f, cap: e.target.value, accept: false })} /></Field>
         {usable.length === 0 ? <div className="alert info">{t('pay.no_method')}</div> : <Field label={t('pay.method')}><select value={chan.id} onChange={e => setF({ ...f, channel: e.target.value, accept: false })}>
-          {usable.map(c => <option key={c.id} value={c.id}>{channelName(c)} · {inCurrency(c, product.price_usd)}</option>)}</select></Field>}
-        {chan && !keeps && <p className="small muted">{chan.id === 'stripe' ? t('auto.flow_setup') : t('auto.flow_purchase', { usd: inCurrency(chan, product.price_usd) })}</p>}
-        <label className="check-line"><input type="checkbox" checked={f.accept} onChange={e => setF({ ...f, accept: e.target.checked })} /><span>{t('auto.consent', { usd: usd(product.price_usd) + (chan && chan.currency !== 'USD' ? ` (${inCurrency(chan, product.price_usd)})` : ''), product: product.name, cap: usd(+f.cap_usd || 0) })}</span></label>
+          {usable.map(c => <option key={c.id} value={c.id}>{channelName(c)} · {quoteText(quoteOf(c, product)!)}</option>)}</select></Field>}
+        {chan && !keeps && <p className="small muted">{chan.id === 'stripe' ? t('auto.flow_setup') : t('auto.flow_purchase', { usd: quoteText(q!) })}</p>}
+        <label className="check-line"><input type="checkbox" checked={f.accept} onChange={e => setF({ ...f, accept: e.target.checked })} /><span>{t('auto.consent', { usd: money(product.price, product.currency) + (q?.source ? ` (${quoteText(q)})` : ''), product: product.name, cap: money(+f.cap || 0, product.currency) })}{q?.source && ' ' + t('auto.consent_rate', { cur: q.currency })}</span></label>
+        {q && <RateNote quotes={[q]} from={product.currency} />}
         <div className="small muted">{t('billing.legal_links')} <LegalLinks /></div>
         <ErrorBox error={err} />
         <button className="primary" disabled={!f.accept || !chan || busy} onClick={save}>{t('auto.save')}</button>
@@ -206,9 +218,9 @@ function Postpaid({ verified }: { verified: boolean }) {
       {a && <table className="kv"><tbody>
         <tr><td>{t('billing.company')}</td><td>{a.company} · {countryName(a.country)}</td></tr>
         {a.status === 'approved' && <>
-          <tr><td>{t('billing.price')}</td><td>{t('billing.per_mtok', { usd: usd(a.price_per_mtok || data.default_price) })}</td></tr>
-          <tr><td>{t('billing.limit')}</td><td>{a.credit_limit_usd > 0 ? usd(a.credit_limit_usd) : t('common.unlimited')}</td></tr>
-          <tr><td>{t('billing.this_month')}</td><td>{fmtTok(a.month_tokens)} tokens ≈ <b>{usd(a.month_usd)}</b></td></tr>
+          <tr><td>{t('billing.price')}</td><td>{t('billing.per_mtok', { usd: a.price_per_mtok ? money(a.price_per_mtok, a.currency, undefined, true) : money(data.default_price, data.default_currency, undefined, true) })}</td></tr>
+          <tr><td>{t('billing.limit')}</td><td>{a.credit_limit > 0 ? money(a.credit_limit, a.currency) : t('common.unlimited')}</td></tr>
+          <tr><td>{t('billing.this_month')}</td><td>{fmtTok(a.month_tokens)} tokens ≈ <b>{money(a.month_amount, a.currency)}</b></td></tr>
         </>}
         {a.review_note && <tr><td></td><td className="muted">{a.review_note}</td></tr>}
       </tbody></table>}
@@ -235,7 +247,7 @@ function Postpaid({ verified }: { verified: boolean }) {
         <h4>{t('billing.statements')}</h4>
         {!stm.data?.length ? <p className="muted small">{t('billing.no_statements')}</p> :
           <table><thead><tr><th>{t('billing.month')}</th><th>Tokens</th><th>{t('common.amount')}</th><th>{t('common.status')}</th></tr></thead><tbody>
-            {stm.data.map(s => <tr key={s.month}><td>{s.month}</td><td>{fmtTok(s.tokens)}</td><td>{usd(s.amount_usd)}</td>
+            {stm.data.map(s => <tr key={s.month}><td>{s.month}</td><td>{fmtTok(s.tokens)}</td><td>{money(s.amount, s.currency)}</td>
               <td><Badge kind={s.status === 'paid' ? 'ok' : 'warn'}>{t('billing.st_' + s.status)}</Badge></td></tr>)}
           </tbody></table>}
       </>}

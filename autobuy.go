@@ -31,7 +31,8 @@ type AutoBuy struct {
 	OnExpiry     bool    `json:"on_expiry"`
 	OnLow        bool    `json:"on_low"`
 	ThresholdPct int64   `json:"threshold_pct"`
-	CapUSD       float64 `json:"cap_usd"`
+	Cap          float64 `json:"cap"`
+	Currency     string  `json:"currency"` // of the cap
 	TokenEnc     string  `json:"-"`
 	TokenLabel   string  `json:"token_label"`
 	SetupRef     string  `json:"-"`
@@ -42,11 +43,11 @@ type AutoBuy struct {
 	Noticed      int64   `json:"-"` // expiry date the customer was last notified about
 }
 
-const autoCols = `id,user_id,status,channel,product_id,terms,on_expiry,on_low,threshold_pct,cap_usd,token_enc,token_label,setup_ref,consent_at,fails,next_try,last_error,noticed`
+const autoCols = `id,user_id,status,channel,product_id,terms,on_expiry,on_low,threshold_pct,cap_usd,currency,token_enc,token_label,setup_ref,consent_at,fails,next_try,last_error,noticed`
 
 func scanAuto(row interface{ Scan(...any) error }) (*AutoBuy, error) {
 	var b AutoBuy
-	err := row.Scan(&b.ID, &b.UserID, &b.Status, &b.Channel, &b.ProductID, &b.Terms, &b.OnExpiry, &b.OnLow, &b.ThresholdPct, &b.CapUSD, &b.TokenEnc, &b.TokenLabel, &b.SetupRef,
+	err := row.Scan(&b.ID, &b.UserID, &b.Status, &b.Channel, &b.ProductID, &b.Terms, &b.OnExpiry, &b.OnLow, &b.ThresholdPct, &b.Cap, &b.Currency, &b.TokenEnc, &b.TokenLabel, &b.SetupRef,
 		&b.ConsentAt, &b.Fails, &b.NextTry, &b.LastError, &b.Noticed)
 	return &b, err
 }
@@ -61,16 +62,34 @@ func (a *App) autoBuy(uid int64) *AutoBuy {
 
 // productTerms is the part of a product the customer consented to buy repeatedly.
 func productTerms(p Product) string {
-	return fmt.Sprintf("%.2f USD / %d tokens / %d monthly / %d days", p.PriceUSD, p.TokenQuota, p.MonthlyQuota, p.ValidDays)
+	return fmt.Sprintf("%s / %d tokens / %d monthly / %d days", fmtMoney(p.Price, p.Currency), p.TokenQuota, p.MonthlyQuota, p.ValidDays)
 }
 
-// autoSpent: automatic purchases of this calendar month, including ones still in progress.
-func (a *App) autoSpent(uid int64) float64 {
+// autoSpent: automatic purchases of this calendar month in one currency, including ones still in
+// progress. The error matters: without it a purchase before a currency change would escape the cap.
+func (a *App) autoSpent(uid int64, cur string) (float64, error) {
 	now := time.Now()
-	var s float64
-	a.db.QueryRow(`SELECT COALESCE(SUM(amount_usd),0) FROM orders WHERE user_id=? AND auto_kind<>'' AND status IN ('paid','pending') AND created_at>=?`,
-		uid, time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.Local).Unix()).Scan(&s)
-	return s
+	f := a.fx()
+	rows, err := a.db.Query(`SELECT currency,SUM(amount_usd) FROM orders WHERE user_id=? AND auto_kind<>'' AND status IN ('paid','pending') AND created_at>=? GROUP BY currency`,
+		uid, time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.Local).Unix())
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	sum := 0.0
+	for rows.Next() {
+		var c string
+		var v float64
+		if err := rows.Scan(&c, &v); err != nil {
+			return 0, err
+		}
+		r, err := f.rate(c, cur)
+		if err != nil {
+			return 0, err
+		}
+		sum += v * r
+	}
+	return roundMoney(sum, cur), rows.Err()
 }
 
 // ---------- customer ----------
@@ -81,7 +100,13 @@ func (a *App) hAutoBuy(w http.ResponseWriter, r *http.Request) {
 	if b != nil && b.Status == "off" {
 		b = nil
 	}
-	writeJSON(w, 200, map[string]any{"available": a.portal().AutoBuy, "settings": b, "spent_usd": a.autoSpent(uid)})
+	out := map[string]any{"available": a.portal().AutoBuy, "settings": b}
+	if b != nil {
+		if s, err := a.autoSpent(uid, b.Currency); err == nil {
+			out["spent"] = s
+		}
+	}
+	writeJSON(w, 200, out)
 }
 
 func (a *App) hAutoBuySave(w http.ResponseWriter, r *http.Request) {
@@ -93,9 +118,11 @@ func (a *App) hAutoBuySave(w http.ResponseWriter, r *http.Request) {
 		OnExpiry     bool    `json:"on_expiry"`
 		OnLow        bool    `json:"on_low"`
 		ThresholdPct int64   `json:"threshold_pct"`
-		CapUSD       float64 `json:"cap_usd"`
+		Cap          float64 `json:"cap"`
 		Accept       bool    `json:"accept"`
-		PriceUSD     float64 `json:"price_usd"` // the price shown next to the consent box
+		Price        float64 `json:"price"` // the price shown next to the consent box
+		Currency     string  `json:"currency"`
+		shownAmount
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(w, 400, err.Error())
@@ -113,7 +140,7 @@ func (a *App) hAutoBuySave(w http.ResponseWriter, r *http.Request) {
 	if ac == nil {
 		return
 	}
-	if math.Abs(in.PriceUSD-pr.PriceUSD) > 0.001 {
+	if math.Abs(in.Price-pr.Price) > 0.001 || in.Currency != pr.Currency {
 		writeCode(w, 409, "price_changed", "商品价格已变化，请刷新后重新确认")
 		return
 	}
@@ -127,16 +154,26 @@ func (a *App) hAutoBuySave(w http.ResponseWriter, r *http.Request) {
 	if in.ThresholdPct < 1 || in.ThresholdPct > 50 {
 		in.ThresholdPct = 10
 	}
-	if in.CapUSD < pr.PriceUSD || in.CapUSD > 100000 {
+	if in.Cap < pr.Price || in.Cap > max(100000, pr.Price*1000) || validMoney(in.Cap, pr.Currency) != nil {
 		writeCode(w, 400, "auto_cap", "每月上限不能低于商品价格")
 		return
 	}
 	ok := in.Channel == "stripe" && pc.stripeReady()
+	var q quote
+	var qerr error
 	if in.Channel != "stripe" {
 		c, err := a.payChannel(in.Channel)
-		ok = err == nil && c.live(pc.PublicURL) && c.File.Charge != nil && c.accepts(pr.PriceUSD)
+		if ok = err == nil && a.channelLive(c, pc.PublicURL) && c.File.Charge != nil; ok {
+			q, qerr = c.quote(a.fx(), pr)
+		}
+	} else {
+		q, qerr = a.stripeQuote(pr)
 	}
-	if !ok {
+	if ok && qerr == nil && !in.matches(q) {
+		writeCode(w, 409, "price_changed", "价格已变化，请刷新后重新确认")
+		return
+	}
+	if !ok || qerr != nil {
 		writeCode(w, 503, "pay_off", "该支付方式暂不可用")
 		return
 	}
@@ -148,29 +185,29 @@ func (a *App) hAutoBuySave(w http.ResponseWriter, r *http.Request) {
 	} else if cur != nil && cur.TokenEnc != "" {
 		a.forgetMethod(u.ID)
 	}
-	_, err := a.db.Exec(`INSERT INTO auto_buy(user_id,status,channel,product_id,terms,on_expiry,on_low,threshold_pct,cap_usd,consent_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+	_, err := a.db.Exec(`INSERT INTO auto_buy(user_id,status,channel,product_id,terms,on_expiry,on_low,threshold_pct,cap_usd,currency,consent_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(user_id) DO UPDATE SET status=excluded.status, channel=excluded.channel, product_id=excluded.product_id, terms=excluded.terms, on_expiry=excluded.on_expiry, on_low=excluded.on_low,
-		threshold_pct=excluded.threshold_pct, cap_usd=excluded.cap_usd, consent_at=excluded.consent_at, updated_at=excluded.updated_at, fails=0, next_try=0, last_error='', setup_ref=''`,
-		u.ID, status, in.Channel, pr.ID, productTerms(pr), b2i(in.OnExpiry), b2i(in.OnLow), in.ThresholdPct, in.CapUSD, now, now)
+		threshold_pct=excluded.threshold_pct, cap_usd=excluded.cap_usd, currency=excluded.currency, consent_at=excluded.consent_at, updated_at=excluded.updated_at, fails=0, next_try=0, last_error='', setup_ref=''`,
+		u.ID, status, in.Channel, pr.ID, productTerms(pr), b2i(in.OnExpiry), b2i(in.OnLow), in.ThresholdPct, in.Cap, pr.Currency, now, now)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	a.audit(u, panelIP(r), "autobuy_consent", pr.Name, map[string]any{"terms": productTerms(pr), "channel": in.Channel, "on_expiry": in.OnExpiry, "on_low": in.OnLow, "threshold_pct": in.ThresholdPct, "cap_usd": in.CapUSD})
+	a.audit(u, panelIP(r), "autobuy_consent", pr.Name, map[string]any{"terms": productTerms(pr), "channel": in.Channel, "on_expiry": in.OnExpiry, "on_low": in.OnLow, "threshold_pct": in.ThresholdPct, "cap": fmtMoney(in.Cap, pr.Currency), "charged": q})
 	if status == "on" {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
 	if in.Channel != "stripe" {
 		// these channels save the payment method together with a first purchase
-		a.checkoutFile(w, r, u, ac, pr, in.Channel, true)
+		a.checkoutFile(w, r, u, ac, pr, in.Channel, true, in.shownAmount)
 		return
 	}
 	secret, _ := a.decrypt(pc.Stripe.SecretEnc)
 	uid := strconv.FormatInt(u.ID, 10)
 	base := a.baseURL(r)
 	form := url.Values{
-		"mode": {"setup"}, "currency": {"usd"}, "payment_method_types[0]": {"card"}, "customer_creation": {"always"},
+		"mode": {"setup"}, "currency": {strings.ToLower(q.Currency)}, "payment_method_types[0]": {"card"}, "customer_creation": {"always"},
 		"customer_email": {ac.Email}, "client_reference_id": {uid}, "metadata[user_id]": {uid},
 		"success_url": {base + "/#/billing?auto=1"}, "cancel_url": {base + "/#/billing?cancelled=1"},
 	}
@@ -346,7 +383,7 @@ func (a *App) autoOne(ctx context.Context, pc PortalConfig, b *AutoBuy) {
 	// a reminder before a renewal, so that the customer can still cancel
 	if b.OnExpiry && plan != nil && plan.ExpiresAt > now && plan.ExpiresAt < now+3*86400 && b.Noticed != plan.ExpiresAt {
 		a.db.Exec(`UPDATE auto_buy SET noticed=? WHERE id=?`, plan.ExpiresAt, b.ID)
-		a.autoMail(ac, "auto_soon", fmt.Sprintf("%s  $%.2f  (%s)", pr.Name, pr.PriceUSD, time.Unix(plan.ExpiresAt, 0).UTC().Format("2006-01-02 UTC")))
+		a.autoMail(ac, "auto_soon", fmt.Sprintf("%s  %s  (%s)", pr.Name, fmtMoney(pr.Price, pr.Currency), time.Unix(plan.ExpiresAt, 0).UTC().Format("2006-01-02 UTC")))
 	}
 	kind := autoDue(b, plan, pr.TokenQuota, now)
 	if kind == "" {
@@ -357,9 +394,14 @@ func (a *App) autoOne(ctx context.Context, pc PortalConfig, b *AutoBuy) {
 	if open > 0 {
 		return // the previous one is not decided yet
 	}
-	if a.autoSpent(b.UserID)+pr.PriceUSD > b.CapUSD+0.001 {
+	spent, err := a.autoSpent(b.UserID, pr.Currency)
+	if err != nil {
+		log.Printf("autobuy user %d: %v", b.UserID, err)
+		return
+	}
+	if spent+pr.Price > b.Cap+0.001 {
 		if b.LastError != "cap" {
-			a.autoMail(ac, "auto_cap", fmt.Sprintf("%s  $%.2f / $%.2f", pr.Name, pr.PriceUSD, b.CapUSD))
+			a.autoMail(ac, "auto_cap", fmt.Sprintf("%s  %s / %s", pr.Name, fmtMoney(pr.Price, pr.Currency), fmtMoney(b.Cap, b.Currency)))
 		}
 		a.db.Exec(`UPDATE auto_buy SET last_error='cap', next_try=? WHERE id=?`, now+3600, b.ID)
 		return
@@ -369,18 +411,26 @@ func (a *App) autoOne(ctx context.Context, pc PortalConfig, b *AutoBuy) {
 		if !pc.stripeReady() {
 			return
 		}
-		oid, err = a.db.Insert(`INSERT INTO orders(user_id,username,product_id,product_name,amount_usd,status,provider,country,created_at,auto_kind) VALUES(?,?,?,?,?,'pending','stripe',?,?,?)`,
-			b.UserID, ac.Username, pr.ID, pr.Name, pr.PriceUSD, ac.Country, now, kind)
-		if err == nil {
+		q, qerr := a.stripeQuote(pr)
+		if qerr != nil {
+			log.Printf("autobuy user %d: %v", b.UserID, qerr)
+			return
+		}
+		if oid, err = a.stripeOrder(ac, pr, q, "", kind); err == nil {
 			a.chargeStripe(ctx, b, oid)
 		}
 	} else {
 		c, cerr := a.payChannel(b.Channel)
-		if cerr != nil || !c.live(pc.PublicURL) || c.File.Charge == nil || !c.accepts(pr.PriceUSD) {
+		if cerr != nil || !a.channelLive(c, pc.PublicURL) || c.File.Charge == nil {
+			return
+		}
+		q, qerr := c.quote(a.fx(), pr)
+		if qerr != nil {
+			log.Printf("autobuy user %d: %v", b.UserID, qerr)
 			return
 		}
 		var vars map[string]string
-		if oid, vars, err = a.newFileOrder(c, strings.TrimRight(pc.PublicURL, "/"), ac, pr, "", kind, false); err == nil {
+		if oid, vars, err = a.newFileOrder(c, strings.TrimRight(pc.PublicURL, "/"), ac, pr, q, "", kind, false); err == nil {
 			a.chargeFile(ctx, c, b, oid, vars)
 		}
 	}
@@ -395,10 +445,14 @@ func (a *App) chargeStripe(ctx context.Context, b *AutoBuy, oid int64) {
 	secret, _ := a.decrypt(a.portal().Stripe.SecretEnc)
 	tok, _ := a.decrypt(b.TokenEnc)
 	var m stripeMethod
-	var usd float64
 	var name string
 	json.Unmarshal([]byte(tok), &m)
-	a.db.QueryRow(`SELECT amount_usd,product_name FROM orders WHERE id=?`, oid).Scan(&usd, &name)
+	a.db.QueryRow(`SELECT product_name FROM orders WHERE id=?`, oid).Scan(&name)
+	minor, cur, err := a.orderDue(oid)
+	if err != nil {
+		log.Printf("autobuy order %d: %v", oid, err)
+		return
+	}
 	id := strconv.FormatInt(oid, 10)
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
@@ -406,9 +460,10 @@ func (a *App) chargeStripe(ctx context.Context, b *AutoBuy, oid int64) {
 		ID             string `json:"id"`
 		Status         string `json:"status"`
 		AmountReceived int64  `json:"amount_received"`
+		Currency       string `json:"currency"`
 	}
-	err := stripeCall(ctx, "POST", secret, "/v1/payment_intents", url.Values{
-		"amount": {strconv.FormatInt(int64(math.Round(usd*100)), 10)}, "currency": {"usd"}, "customer": {m.Customer}, "payment_method": {m.Method}, "payment_method_types[0]": {"card"},
+	err = stripeCall(ctx, "POST", secret, "/v1/payment_intents", url.Values{
+		"amount": {strconv.FormatInt(minor, 10)}, "currency": {strings.ToLower(cur)}, "customer": {m.Customer}, "payment_method": {m.Method}, "payment_method_types[0]": {"card"},
 		"off_session": {"true"}, "confirm": {"true"}, "description": {name}, "metadata[order_id]": {id}, "metadata[user_id]": {strconv.FormatInt(b.UserID, 10)},
 	}, "ollamadeck-"+sha256hex(string(a.masterKey) + "/order/" + id)[:32], &pi)
 	var se *stripeErr
@@ -422,7 +477,7 @@ func (a *App) chargeStripe(ctx context.Context, b *AutoBuy, oid int64) {
 	case err != nil:
 		log.Printf("autobuy order %d: %v (will retry)", oid, err) // unknown: autoResolve repeats it
 	case pi.Status == "succeeded":
-		if err := a.fulfilOrder(oid, pi.ID, pi.AmountReceived); err != nil {
+		if err := a.fulfilOrder(oid, pi.ID, pi.AmountReceived, pi.Currency); err != nil {
 			a.audit(nil, "", "order_fulfil_failed", id, err.Error())
 		}
 	case pi.Status == "requires_action" || pi.Status == "requires_payment_method" || pi.Status == "canceled":
@@ -498,11 +553,22 @@ func (a *App) autoResolve(ctx context.Context) {
 func (a *App) autoPaid(uid, oid int64) {
 	a.db.Exec(`UPDATE auto_buy SET fails=0, last_error='', next_try=? WHERE user_id=?`, time.Now().Unix()+600, uid)
 	if ac, err := a.account(uid); err == nil {
-		var name string
-		var usd float64
-		a.db.QueryRow(`SELECT product_name,amount_usd FROM orders WHERE id=?`, oid).Scan(&name, &usd)
-		a.autoMail(ac, "auto_paid", fmt.Sprintf("#%d  %s  $%.2f", oid, name, usd))
+		name, amount := a.orderText(oid)
+		a.autoMail(ac, "auto_paid", fmt.Sprintf("#%d  %s  %s", oid, name, amount))
 	}
+}
+
+// orderText is an order's product and amount for mails, e.g. "9.90 USD (1480 JPY)".
+func (a *App) orderText(oid int64) (name, amount string) {
+	var v float64
+	var minor int64
+	var cur, pay string
+	a.db.QueryRow(`SELECT product_name,amount_usd,currency,pay_currency,pay_minor FROM orders WHERE id=?`, oid).Scan(&name, &v, &cur, &pay, &minor)
+	amount = fmtMoney(v, cur)
+	if pay != "" && pay != cur {
+		amount += " (" + fmtMinor(minor, currencyDecimals(pay)) + " " + pay + ")"
+	}
+	return name, amount
 }
 
 // autoFailed records a definite failure of an automatic order: try again after 6 and 24 hours,
@@ -516,9 +582,7 @@ func (a *App) autoFailed(oid int64, code string) {
 		return
 	}
 	var uid int64
-	var name string
-	var usd float64
-	a.db.QueryRow(`SELECT user_id,product_name,amount_usd FROM orders WHERE id=?`, oid).Scan(&uid, &name, &usd)
+	a.db.QueryRow(`SELECT user_id FROM orders WHERE id=?`, oid).Scan(&uid)
 	a.audit(&User{ID: uid}, "", "autobuy_failed", strconv.FormatInt(oid, 10), code)
 	b := a.autoBuy(uid)
 	ac, err := a.account(uid)
@@ -530,7 +594,8 @@ func (a *App) autoFailed(oid int64, code string) {
 		return
 	}
 	a.db.Exec(`UPDATE auto_buy SET fails=fails+1, last_error=?, next_try=? WHERE id=?`, code, time.Now().Unix()+[]int64{6 * 3600, 24 * 3600}[min(b.Fails, 1)], b.ID)
-	a.autoMail(ac, "auto_failed", fmt.Sprintf("%s  $%.2f", name, usd))
+	name, amount := a.orderText(oid)
+	a.autoMail(ac, "auto_failed", name+"  "+amount)
 }
 
 func (a *App) pauseAuto(b *AutoBuy, code string, ac *Account) {
@@ -556,7 +621,7 @@ func (a *App) autoMail(ac *Account, kind, detail string) {
 // ---------- admin ----------
 
 func (a *App) hAutoBuyList(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.db.Query(`SELECT b.user_id,u.username,b.status,b.channel,COALESCE(p.name,''),b.terms,b.on_expiry,b.on_low,b.threshold_pct,b.cap_usd,b.token_label,b.consent_at,b.last_error
+	rows, err := a.db.Query(`SELECT b.user_id,u.username,b.status,b.channel,COALESCE(p.name,''),b.terms,b.on_expiry,b.on_low,b.threshold_pct,b.cap_usd,b.currency,b.token_label,b.consent_at,b.last_error
 		FROM auto_buy b JOIN users u ON u.id=b.user_id LEFT JOIN products p ON p.id=b.product_id WHERE b.status<>'off' ORDER BY b.updated_at DESC LIMIT 500`)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -566,12 +631,12 @@ func (a *App) hAutoBuyList(w http.ResponseWriter, r *http.Request) {
 	out := []map[string]any{}
 	for rows.Next() {
 		var uid, pct, at int64
-		var user, st, ch, prod, terms, label, le string
+		var user, st, ch, prod, terms, label, le, cur string
 		var ex, low bool
 		var limit float64
-		rows.Scan(&uid, &user, &st, &ch, &prod, &terms, &ex, &low, &pct, &limit, &label, &at, &le)
+		rows.Scan(&uid, &user, &st, &ch, &prod, &terms, &ex, &low, &pct, &limit, &cur, &label, &at, &le)
 		out = append(out, map[string]any{"user_id": uid, "username": user, "status": st, "channel": ch, "product": prod, "terms": terms, "on_expiry": ex, "on_low": low, "threshold_pct": pct,
-			"cap_usd": limit, "token_label": label, "consent_at": at, "last_error": le})
+			"cap": limit, "currency": cur, "token_label": label, "consent_at": at, "last_error": le})
 	}
 	writeJSON(w, 200, out)
 }

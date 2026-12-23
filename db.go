@@ -587,6 +587,15 @@ var migrations = []struct{ table, col, def string }{
 	{"user_plans", "used_before", "{{INT}} NOT NULL DEFAULT 0"},
 	// v0.10: the real model behind a route name
 	{"request_logs", "upstream_model", "TEXT NOT NULL DEFAULT ''"},
+	// v0.13: what the *_usd columns of a row are counted in, see currency.go
+	{"products", "currency", "TEXT NOT NULL DEFAULT 'USD'"},
+	{"user_plans", "currency", "TEXT NOT NULL DEFAULT 'USD'"},
+	{"orders", "currency", "TEXT NOT NULL DEFAULT 'USD'"},
+	{"orders", "fx_rate", "{{REAL}} NOT NULL DEFAULT 0"},
+	{"pay_channels", "currency", "TEXT NOT NULL DEFAULT 'USD'"},
+	{"auto_buy", "currency", "TEXT NOT NULL DEFAULT 'USD'"},
+	{"billing_accounts", "currency", "TEXT NOT NULL DEFAULT 'USD'"},
+	{"postpaid_statements", "currency", "TEXT NOT NULL DEFAULT 'USD'"},
 }
 
 // indexes on columns added by migrations
