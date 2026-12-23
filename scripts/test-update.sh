@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test of the one-click update: installs a real panel with install.sh, then updates it
 # from a mock GitHub. Changes the machine (service, /usr/local/bin, /var/lib), so it only runs in CI.
-#   sudo -E CI=true ./scripts/test-update.sh systemd|container
+#   sudo env CI=true "PATH=$PATH" ./scripts/test-update.sh systemd|container
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail
 MODE=${1:-systemd}
