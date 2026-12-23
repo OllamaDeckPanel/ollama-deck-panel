@@ -36,6 +36,7 @@ const ko: Record<string, string> = {
   'nav.files': '파일',
   'nav.security': '보안',
   'nav.models': '모델',
+  'nav.routes': '모델 라우팅',
   'nav.rank': '모델 순위',
   'nav.telegram': 'Telegram',
   'nav.keys': 'API 키',

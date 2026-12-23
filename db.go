@@ -538,6 +538,8 @@ var migrations = []struct{ table, col, def string }{
 	{"users", "terms_version", "TEXT NOT NULL DEFAULT ''"},
 	{"users", "terms_at", "{{INT}} NOT NULL DEFAULT 0"},
 	{"users", "marketing_ok", "{{INT}} NOT NULL DEFAULT 0"},
+	// v0.10: the real model behind a route name
+	{"request_logs", "upstream_model", "TEXT NOT NULL DEFAULT ''"},
 }
 
 // indexes on columns added by migrations

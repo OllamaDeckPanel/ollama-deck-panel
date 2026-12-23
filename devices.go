@@ -786,6 +786,9 @@ func (a *App) route(model string, groupOrder []int64) ([]*Device, error) {
 // allModels merges the model lists of every enabled online device.
 type ModelEntry struct {
 	Name         string   `json:"name"`
+	Title        string   `json:"title,omitempty"`
+	Description  string   `json:"description,omitempty"`
+	Route        bool     `json:"route,omitempty"` // a model route, not a real model
 	Size         float64  `json:"size"`
 	Family       string   `json:"family"`
 	Params       string   `json:"parameter_size"`

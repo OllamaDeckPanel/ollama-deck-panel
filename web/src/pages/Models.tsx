@@ -130,10 +130,10 @@ function Installed({ m, isAdmin }: { m: ReturnType<typeof useLoad<any>>; isAdmin
               const r = running[x.name]
               return (
                 <tr key={x.name}>
-                  <td><b>{x.name}</b> <MarkBadge mark={markOf(marks.data, x.name)} /><div className="muted small">{x.details?.family} <CapBadges m={x} /></div></td>
+                  <td><b>{x.title || x.name}</b> {x.title && <code>{x.name}</code>} <MarkBadge mark={markOf(marks.data, x.name)} />{x.description && <div className="muted small">{x.description}</div>}<div className="muted small">{x.details?.family} <CapBadges m={x} /></div></td>
                   <td>{x.details?.parameter_size}</td>
                   <td>{x.details?.quantization_level}</td>
-                  <td>{fmtBytes(x.size)}</td>
+                  <td>{x.size ? fmtBytes(x.size) : '-'}</td>
                   <td className="small">{x.modified_at ? new Date(x.modified_at).toLocaleString(getLang(), { hour12: false }) : '-'}</td>
                   <td>{r ? <Badge kind="ok">{tr('models.loaded')}{r.size_vram ? ' · GPU ' + fmtBytes(r.size_vram) : ' · CPU'}</Badge> : <Badge>{tr('models.idle')}</Badge>}</td>
                   {isAdmin && (

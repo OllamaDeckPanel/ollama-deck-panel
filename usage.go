@@ -13,6 +13,8 @@ type userUsage struct {
 	user     *User
 	source   string // web | telegram
 	model    string
+	upstream string // real model when model is a route name
+	route    bool   // model is a route name even though no device answered
 	device   int64
 	ip, path string
 	status   int
@@ -39,16 +41,19 @@ func (a *App) recordUserUsage(x userUsage) {
 	if x.status == 0 {
 		x.status = 200
 	}
+	if x.upstream == "" && !x.route {
+		x.model = normModel(x.model)
+	}
 	lat := time.Since(x.start).Milliseconds()
-	_, err := a.db.Exec(`INSERT INTO request_logs(ts,api_key_id,key_name,client_ip,entry,method,path,model,status,latency_ms,prompt_tokens,completion_tokens,error,device_id,user_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		x.start.Unix(), nil, sourceLabel(x.source)+" · "+x.user.Username, x.ip, x.source, "POST", x.path, normModel(x.model), x.status, lat, x.prompt, x.complete, x.errMsg, x.device, x.user.ID)
+	_, err := a.db.Exec(`INSERT INTO request_logs(ts,api_key_id,key_name,client_ip,entry,method,path,model,status,latency_ms,prompt_tokens,completion_tokens,error,device_id,user_id,upstream_model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		x.start.Unix(), nil, sourceLabel(x.source)+" · "+x.user.Username, x.ip, x.source, "POST", x.path, x.model, x.status, lat, x.prompt, x.complete, x.errMsg, x.device, x.user.ID, x.upstream)
 	if err != nil {
 		log.Printf("usage log: %v", err)
 	}
 	if x.status < 400 {
 		a.db.Exec(`INSERT INTO usage_user_daily(date,user_id,source,model,requests,prompt_tokens,completion_tokens) VALUES(?,?,?,?,1,?,?)
 			ON CONFLICT(date,user_id,source,model) DO UPDATE SET requests=usage_user_daily.requests+1, prompt_tokens=usage_user_daily.prompt_tokens+excluded.prompt_tokens, completion_tokens=usage_user_daily.completion_tokens+excluded.completion_tokens`,
-			x.start.Format("2006-01-02"), x.user.ID, x.source, normModel(x.model), x.prompt, x.complete)
+			x.start.Format("2006-01-02"), x.user.ID, x.source, x.model, x.prompt, x.complete)
 	}
 }
 

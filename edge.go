@@ -161,6 +161,7 @@ func (a *App) edgeSnapshot(d *Device) (*edgeSnapshot, string, error) {
 	for _, k := range []string{"allow_key_without_ip", "tunnel_max_inflight", "cf_heartbeat", "async_timeout_min"} {
 		s.Settings[k] = a.getSetting(k)
 	}
+	s.Settings["model_routes"] = a.edgeRoutes(d.ID)
 	s.Tunnel.Mode = d.EdgeMode
 	if d.EdgeMode == "token" || d.EdgeMode == "api" {
 		var enc string
@@ -275,8 +276,8 @@ func (a *App) edgeIngest(ctx context.Context, d *Device) error {
 		if l.APIKeyID != nil {
 			keyID = *l.APIKeyID
 		}
-		a.db.Exec(`INSERT INTO request_logs(ts,api_key_id,key_name,client_ip,entry,method,path,model,status,latency_ms,prompt_tokens,completion_tokens,error,device_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			l.TS, keyID, l.KeyName, l.ClientIP, "edge", l.Method, l.Path, l.Model, l.Status, l.Latency, l.Prompt, l.Completion, l.Error, d.ID)
+		a.db.Exec(`INSERT INTO request_logs(ts,api_key_id,key_name,client_ip,entry,method,path,model,status,latency_ms,prompt_tokens,completion_tokens,error,device_id,upstream_model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			l.TS, keyID, l.KeyName, l.ClientIP, "edge", l.Method, l.Path, l.Model, l.Status, l.Latency, l.Prompt, l.Completion, l.Error, d.ID, l.Upstream)
 		if l.Status < 400 && l.APIKeyID != nil {
 			day := time.Unix(l.TS, 0).Format("2006-01-02")
 			a.db.Exec(`INSERT INTO usage_daily(date,api_key_id,model,requests,prompt_tokens,completion_tokens) VALUES(?,?,?,1,?,?)
@@ -306,6 +307,7 @@ type edgeLog struct {
 	Prompt     int64  `json:"prompt_tokens"`
 	Completion int64  `json:"completion_tokens"`
 	Error      string `json:"error"`
+	Upstream   string `json:"upstream_model"`
 }
 
 // edgeLoop keeps every direct entry's users/keys in sync and collects its logs.
@@ -617,16 +619,20 @@ type Endpoint struct {
 func (a *App) hEndpoints(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	groups := a.userGroups(u)
+	visible := a.visibleModels(a.userViewer(u))
 	out := []Endpoint{}
 	if c, ok := a.tunnel.config(); ok && c.Hostname != "" {
 		out = append(out, Endpoint{Kind: "tunnel", URL: "https://" + c.Hostname, Label: "主入口（面板服务器的 Cloudflare 隧道）", Online: true,
-			Notes: "可使用所有设备，按速度和你的设备组顺序自动分配"})
+			Notes: "一个地址即可使用所有设备上的模型，网关自动调配到合适的设备"})
 	}
 	if qs := a.quick.status()["api"]; qs.URL != "" {
 		out = append(out, Endpoint{Kind: "quick", URL: qs.URL, Label: "主入口（临时隧道）", Online: qs.Running,
 			Notes: "trycloudflare 临时地址：重启会变，最多 200 个并发，不支持 /v1 的 SSE 流式输出"})
 	}
 	devs, _ := a.devices.list()
+	if a.isCustomer(u.ID) {
+		devs = nil // customers use the main entry only: plans are checked there
+	}
 	for _, d := range devs {
 		if d.EdgeMode == "" || d.EdgeURL == "" || !d.Enabled {
 			continue
@@ -637,7 +643,13 @@ func (a *App) hEndpoints(w http.ResponseWriter, r *http.Request) {
 		e := Endpoint{Kind: "edge", URL: d.EdgeURL, Label: "直连入口 · " + d.Name, Device: d.Name}
 		if st := a.devices.getStatus(d.ID); st != nil {
 			e.Online = st.Online
-			e.Models = st.Models
+			for _, m := range visible {
+				for _, x := range m.Devices {
+					if x.ID == d.ID {
+						e.Models = append(e.Models, m.Name)
+					}
+				}
+			}
 		}
 		e.Notes = "直接连到这台设备，只能用这台设备上的模型；流量不经过面板服务器"
 		if d.EdgeMode == "quick" {
@@ -764,7 +776,7 @@ func tableCols(tx *Tx, table string) ([]string, error) {
 }
 
 func edgeExport(app *App, after int64, w io.Writer) error {
-	rows, err := app.db.Query(`SELECT id,ts,api_key_id,COALESCE(key_name,''),COALESCE(client_ip,''),COALESCE(method,''),COALESCE(path,''),COALESCE(model,''),COALESCE(status,0),COALESCE(latency_ms,0),COALESCE(prompt_tokens,0),COALESCE(completion_tokens,0),COALESCE(error,'') FROM request_logs WHERE id>? ORDER BY id LIMIT 5000`, after)
+	rows, err := app.db.Query(`SELECT id,ts,api_key_id,COALESCE(key_name,''),COALESCE(client_ip,''),COALESCE(method,''),COALESCE(path,''),COALESCE(model,''),COALESCE(status,0),COALESCE(latency_ms,0),COALESCE(prompt_tokens,0),COALESCE(completion_tokens,0),COALESCE(error,''),COALESCE(upstream_model,'') FROM request_logs WHERE id>? ORDER BY id LIMIT 5000`, after)
 	if err != nil {
 		return err
 	}

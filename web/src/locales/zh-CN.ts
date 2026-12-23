@@ -36,6 +36,7 @@ const zhCN: Record<string, string> = {
   'nav.files': '文件管理',
   'nav.security': '安全中心',
   'nav.models': '模型',
+  'nav.routes': '模型调配',
   'nav.rank': '模型排行',
   'nav.telegram': 'Telegram',
   'nav.keys': 'API 密钥',

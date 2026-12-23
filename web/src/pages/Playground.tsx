@@ -250,7 +250,7 @@ export default function Playground({ me }: { me: Me }) {
     try { await post('/chat/memories', { content: text.slice(0, 500) }); toast(t('chat.remembered')) } catch (e: any) { toast(e.message, 'err') }
   }
   const copyText = (t: string) => navigator.clipboard && window.isSecureContext ? navigator.clipboard.writeText(t) : Promise.resolve((() => { const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove() })())
-  const opt = (x: any) => `${x.name}${x.tps ? ` · ${x.tps.toFixed(1)} tok/s` : ''}${x.strengths ? ' · ' + x.strengths : ''}`
+  const opt = (x: any) => `${x.title ? `${x.title}（${x.name}）` : x.name}${x.tps ? ` · ${x.tps.toFixed(1)} tok/s` : ''}${x.strengths ? ' · ' + x.strengths : ''}`
 
   return (
     <div>
@@ -408,7 +408,7 @@ function EmbedTest({ models }: { models: any[] }) {
   return (
     <div className="card">
       <p className="small">向量模型（embedding）把一段文字转成一串数字（向量），意思相近的文字向量也相近。它们用在知识库检索、相似度搜索、去重等场景，<b>不能对话</b>。在 Open WebUI 等客户端里把它设成“嵌入模型”，或调用 <code>/v1/embeddings</code>、<code>/api/embed</code> 接口使用。</p>
-      <select value={model} onChange={e => setModel(e.target.value)}>{models.map((x: any) => <option key={x.name} value={x.name}>{x.name}</option>)}</select>
+      <select value={model} onChange={e => setModel(e.target.value)}>{models.map((x: any) => <option key={x.name} value={x.name}>{x.title || x.name}</option>)}</select>
       <div className="grid-2" style={{ marginTop: 8 }}>
         <textarea rows={3} value={a} onChange={e => setA(e.target.value)} placeholder="文字 1" />
         <textarea rows={3} value={b} onChange={e => setB(e.target.value)} placeholder="文字 2（可选，用来算相似度）" />

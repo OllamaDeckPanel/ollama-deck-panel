@@ -63,7 +63,7 @@ function Ranking({ isAdmin }: { isAdmin: boolean }) {
                     <label><input type="checkbox" checked={i >= 0} onChange={() => toggleOrder(m.name)} /> {i >= 0 ? i + 1 : ''}</label>
                     {i >= 0 && <><button className="ghost small" onClick={() => move(m.name, -1)}>↑</button><button className="ghost small" onClick={() => move(m.name, 1)}>↓</button></>}
                   </td>
-                  <td><b>{m.name}</b><div className="muted small">{m.details?.parameter_size} · {m.details?.quantization_level} · {fmtBytes(m.size)}</div></td>
+                  <td><b>{m.title || m.name}</b>{m.title && <> <code>{m.name}</code></>}{m.description && <div className="muted small">{m.description}</div>}{m.details?.parameter_size && <div className="muted small">{m.details.parameter_size} · {m.details.quantization_level} · {fmtBytes(m.size)}</div>}</td>
                   <td style={{ minWidth: 140 }}>
                     {m.tps > 0 ? <>
                       <div className="small"><b>{m.tps.toFixed(1)}</b> {t('rank.tps')}{m.ttft_ms ? <span className="muted">{t('rank.ttft', { s: (m.ttft_ms / 1000).toFixed(1) })}</span> : null}</div>
@@ -155,7 +155,7 @@ function Bench() {
       <Tasks types={['bench']} onFinish={res.reload} />
       <div className="card">
         <h3>选择要测试的模型</h3>
-        <ModelPicker models={all.data?.models || []} value={pick} onChange={setPick} />
+        <ModelPicker models={(all.data?.models || []).filter((m: any) => !m.route)} value={pick} onChange={setPick} />
         <div className="row gap-s wrap" style={{ marginTop: 8 }}>
           <button className="primary" disabled={!pick.length} onClick={async () => { try { await post('/bench/run', { models: pick }); toast(`已开始测试 ${pick.length} 个模型`) } catch (e: any) { toast(e.message, 'err') } }}>测试选中的 {pick.length} 个模型</button>
           <button onClick={async () => { if (!confirm('测试所有在线设备上的全部对话模型？CPU 机器上可能要很久。')) return; try { await post('/bench/run', {}); toast('已开始测试，所有在线设备上的对话模型都会跑一遍') } catch (e: any) { toast(e.message, 'err') } }}>测试全部模型</button>
