@@ -238,7 +238,7 @@ func (a *App) hRequestLogs(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	q := `SELECT id,ts,COALESCE(key_name,''),COALESCE(client_ip,''),COALESCE(entry,''),method,path,COALESCE(model,''),status,latency_ms,prompt_tokens,completion_tokens,COALESCE(error,'') FROM request_logs`
+	q := `SELECT id,ts,COALESCE(key_name,''),COALESCE(client_ip,''),COALESCE(entry,''),method,path,COALESCE(model,''),status,latency_ms,prompt_tokens,completion_tokens,COALESCE(error,''),COALESCE(upstream_model,''),COALESCE(device_id,0) FROM request_logs`
 	var args []any
 	var conds []string
 	if !u.isAdmin() {
@@ -259,13 +259,24 @@ func (a *App) hRequestLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
+	devName := map[int64]string{}
+	if u.isAdmin() {
+		devs, _ := a.devices.list()
+		for _, d := range devs {
+			devName[d.ID] = d.Name
+		}
+	}
 	out := []map[string]any{}
 	for rows.Next() {
-		var id, ts, status, lat, p, c int64
-		var key, ip, entry, method, path, model, e string
-		rows.Scan(&id, &ts, &key, &ip, &entry, &method, &path, &model, &status, &lat, &p, &c, &e)
-		out = append(out, map[string]any{"id": id, "ts": ts, "key": key, "ip": ip, "entry": entry, "method": method, "path": path,
-			"model": model, "status": status, "latency_ms": lat, "prompt_tokens": p, "completion_tokens": c, "error": e})
+		var id, ts, status, lat, p, c, dev int64
+		var key, ip, entry, method, path, model, e, upstream string
+		rows.Scan(&id, &ts, &key, &ip, &entry, &method, &path, &model, &status, &lat, &p, &c, &e, &upstream, &dev)
+		row := map[string]any{"id": id, "ts": ts, "key": key, "ip": ip, "entry": entry, "method": method, "path": path,
+			"model": model, "status": status, "latency_ms": lat, "prompt_tokens": p, "completion_tokens": c, "error": e}
+		if u.isAdmin() { // where the gateway sent it; users only see the name they called
+			row["upstream"], row["device"] = upstream, devName[dev]
+		}
+		out = append(out, row)
 	}
 	writeJSON(w, 200, out)
 }

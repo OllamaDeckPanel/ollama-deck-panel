@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"embed"
@@ -20,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -161,6 +163,7 @@ func (a *App) panelHandler() http.Handler {
 	api("POST /panel/api/devices/{id}/edge", "admin", a.hDeviceEdge)
 	a.sysRoutes(api)
 	a.libRoutes(api)
+	a.modelRouteRoutes(api)
 	a.tgRoutes(api)
 	api("POST /panel/api/models/upload-chunk", "admin", a.hUploadChunk)
 	api("GET /panel/api/endpoints", "user", a.hEndpoints)
@@ -828,11 +831,12 @@ func (a *App) hModels(w http.ResponseWriter, r *http.Request) {
 		ps.Models = []map[string]any{}
 	}
 	if u := currentUser(r); u != nil && !u.isAdmin() {
+		v, routes := a.userViewer(u), a.modelRoutes()
 		filter := func(in []map[string]any) []map[string]any {
 			out := []map[string]any{}
 			for _, m := range in {
 				n, _ := m["name"].(string)
-				if modelAllowed(u.AllowedModels, n) && a.commercialAllowed(u.ID, n) {
+				if a.mayUse(v, n, "") && !routes.covers(n, realHide, realBlock) {
 					out = append(out, m)
 				}
 			}
@@ -1267,7 +1271,15 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		msgs = append(msgs, out)
 	}
 	u := currentUser(r)
-	if u != nil && (!modelAllowed(u.AllowedModels, in.Model) || !a.commercialAllowed(u.ID, in.Model)) {
+	viewer := a.userViewer(u)
+	if strings.EqualFold(in.Model, "auto") {
+		if in.Model = a.autoChatModel(viewer, a.userModelOrder(u), chatNeeds(msgs)); in.Model == "" {
+			writeErr(w, 404, "没有能处理这条消息的模型")
+			return
+		}
+	}
+	picks, rt, perr := a.pickModel(viewer, in.Model)
+	if errors.Is(perr, errModelForbidden) {
 		writeErr(w, 403, "你的账号没有使用模型 "+in.Model+" 的权限")
 		return
 	}
@@ -1282,40 +1294,67 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 	if in.Think != nil {
 		body["think"] = *in.Think
 	}
-	b, _ := json.Marshal(body)
-	devs, _ := a.route(in.Model, a.userGroups(u))
 	if in.Device > 0 && u.isAdmin() {
-		devs = nil
-		if d, err := a.devices.get(in.Device); err == nil {
-			devs = []*Device{d}
+		var only []modelPick
+		for _, p := range picks {
+			if p.dev.ID == in.Device {
+				only = append(only, p)
+			}
 		}
+		if d, err := a.devices.get(in.Device); err == nil && len(only) == 0 && rt == nil {
+			only = []modelPick{{d, in.Model}}
+		}
+		picks = only
 	}
-	if len(devs) == 0 {
+	if len(picks) == 0 {
 		writeErr(w, 404, "没有在线设备上有模型 "+in.Model)
 		return
 	}
 	var resp *http.Response
 	var err error
-	var used *Device
-	for _, d := range devs {
-		c, cerr := a.devices.client(d.ID)
+	var used modelPick
+	for i, p := range picks {
+		c, cerr := a.devices.client(p.dev.ID)
 		if cerr != nil {
 			err = cerr
 			continue
 		}
-		req, _ := http.NewRequestWithContext(r.Context(), "POST", c.base+"/api/chat", strings.NewReader(string(b)))
+		inf := a.devices.inflightPtr(p.dev.ID)
+		atomic.AddInt64(inf, 1)
+		req, _ := http.NewRequestWithContext(r.Context(), "POST", c.base+"/api/chat", bytes.NewReader(withModel(body, p.model)))
 		req.Header.Set("Content-Type", "application/json")
 		resp, err = c.long().Do(req)
-		if err == nil {
-			used = d
+		if err == nil && (!tryNext(resp.StatusCode) || i == len(picks)-1) {
+			used = p
+			defer atomic.AddInt64(inf, -1) // busy until the answer is complete
 			break
 		}
+		atomic.AddInt64(inf, -1)
+		if r.Context().Err() != nil {
+			break
+		}
+		if err != nil {
+			a.cool.fail(p.dev.ID, "")
+			logPickFailure(p, err)
+		} else {
+			a.cool.fail(p.dev.ID, p.model)
+			logPickFailure(p, resp.Status)
+			resp.Body.Close()
+		}
 	}
-	if err != nil || resp == nil {
+	if err != nil || used.dev == nil {
 		writeErr(w, 502, "无法连接 Ollama: "+fmt.Sprint(err))
 		return
 	}
-	w.Header().Set("X-OllamaDeck-Device", url.QueryEscape(used.Name))
+	logModel, upstream := in.Model, ""
+	if rt != nil {
+		logModel, upstream = rt.Name, used.model
+		if !u.isAdmin() {
+			resp.Body = &usageReader{rc: resp.Body, u: &usageCounter{}, ren: newRenamer(used.model, rt.Name)}
+		}
+	}
+	w.Header().Set("X-OllamaDeck-Device", url.QueryEscape(used.dev.Name))
+	w.Header().Set("X-OllamaDeck-Model", url.QueryEscape(logModel))
 	defer resp.Body.Close()
 	var nu ndjsonUsage
 	status := resp.StatusCode
@@ -1323,8 +1362,11 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		nu.flush()
 		if r.Context().Err() != nil && nu.errMsg == "" {
 			nu.errMsg = "用户中断"
+			if est := (usageCounter{prompt: nu.prompt, completion: nu.compl, chunks: nu.chunks}); est.estimate(body) {
+				nu.prompt, nu.compl, nu.errMsg = est.prompt, est.completion, "用户中断，用量按已输出的内容估算"
+			}
 		}
-		a.recordUserUsage(userUsage{user: u, source: "web", model: in.Model, device: used.ID, ip: panelIP(r), path: "/api/chat",
+		a.recordUserUsage(userUsage{user: u, source: "web", model: logModel, upstream: upstream, device: used.dev.ID, ip: panelIP(r), path: "/api/chat",
 			status: status, start: start, prompt: nu.prompt, complete: nu.compl, errMsg: nu.errMsg})
 	}()
 	if resp.StatusCode >= 300 {

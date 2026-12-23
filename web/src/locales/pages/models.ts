@@ -25,5 +25,17 @@ const tbl: PageTable = {
   "cap.image": ["Image generation", "画像生成", "生成图片", "產生圖片", "이미지 생성"],
   "cap.embed_only": ["Embedding model: turns text into vectors for search / RAG; it cannot chat. You can run an embedding test on the Chat page.", "埋め込みモデル：テキストをベクトルに変換します（検索 / RAG 用）。会話はできません。「チャット」画面で埋め込みテストができます。", "向量模型：只能把文字转成向量（知识库检索 / RAG 用），不能对话；可在「对话」页做向量测试", "向量模型：只能把文字轉成向量（知識庫檢索 / RAG 用），不能對話；可在「對話」頁做向量測試", "임베딩 모델: 텍스트를 벡터로 바꿉니다 (검색 / RAG용). 대화는 할 수 없으며 \"채팅\" 화면에서 임베딩 테스트를 할 수 있습니다."],
   "cap.no_chat": [" (no chat)", "（会話不可）", "（不能对话）", "（不能對話）", " (대화 불가)"],
+  "kind.chat": ["Chat", "チャット", "文本对话", "文字對話", "텍스트 대화"],
+  "kind.code": ["Code", "コード", "代码", "程式碼", "코드"],
+  "kind.vision": ["Image understanding", "画像理解", "看图", "看圖", "이미지 이해"],
+  "kind.image": ["Image generation", "画像生成", "生成图片", "產生圖片", "이미지 생성"],
+  "kind.video": ["Video", "動画", "视频", "影片", "동영상"],
+  "kind.audio": ["Audio", "音声", "语音", "語音", "음성"],
+  "kind.reasoning": ["Reasoning", "推論", "推理", "推理", "추론"],
+  "kind.embed": ["Embedding", "埋め込み", "向量检索", "向量檢索", "임베딩"],
+  "chat.auto": ["Automatic", "自動選択", "自动匹配", "自動匹配", "자동 선택"],
+  "chat.auto_note": ["Automatic: messages with images or video go to a model that can see them, code goes to a coding model first, and everything else to the first model in your order.", "自動選択：画像や動画を含むメッセージは画像を理解できるモデルへ、コードはコード向けモデルを優先し、それ以外は優先順位の先頭のモデルへ送ります。", "自动匹配：带图片或视频的消息发给能看图的模型，带代码块的优先发给代码模型，其他发给你的排序里的第一个模型。", "自動匹配：帶圖片或影片的訊息發給能看圖的模型，帶程式碼區塊的優先發給程式碼模型，其他發給你的排序裡的第一個模型。", "자동 선택: 이미지나 동영상이 있으면 이미지를 이해하는 모델로, 코드가 있으면 코드 모델을 우선하고, 그 외에는 내 순서의 첫 번째 모델로 보냅니다."],
+  "chat.all_kinds": ["All", "すべて", "全部", "全部", "전체"],
+  "chat.n_devices": ["{n} servers, assigned automatically", "{n} 台のサーバーに自動で割り当て", "{n} 台设备自动分配", "{n} 台裝置自動分配", "서버 {n}대에 자동 배정"],
 }
 export default tbl
