@@ -43,14 +43,18 @@ type PortalConfig struct {
 	PublicURL        string              `json:"public_url"`        // https://example.com, used in mails and OAuth redirects
 	BlockedCountries []string            `json:"blocked_countries"` // ISO 3166-1 alpha-2
 	TermsVersion     string              `json:"terms_version"`
-	TrialProductID   int64               `json:"trial_product_id"` // granted once the email is verified; 0 = none
-	CommercialOnly   bool                `json:"commercial_only"`  // customers only see/call models marked commercial_ok
-	PostpaidPrice    float64             `json:"postpaid_price"`   // default USD per 1M tokens for approved B2B accounts
+	TrialProductID   int64               `json:"trial_product_id"`  // granted once the email is verified; 0 = none
+	TrialTokens      int64               `json:"trial_tokens"`      // or a plain token amount for new users (wins over the product)
+	TrialDays        int                 `json:"trial_days"`        // validity of trial_tokens, 1–180
+	TrialAdminUsers  bool                `json:"trial_admin_users"` // also for users an admin creates
+	CommercialOnly   bool                `json:"commercial_only"`   // customers only see/call models marked commercial_ok
+	PostpaidPrice    float64             `json:"postpaid_price"`    // default USD per 1M tokens for approved B2B accounts
 	Google           OAuthProviderConfig `json:"google"`
 	GitHub           OAuthProviderConfig `json:"github"`
 	LINE             OAuthProviderConfig `json:"line"`
 	SMTP             SMTPConfig          `json:"smtp"`
 	Stripe           StripeConfig        `json:"stripe"`
+	AutoBuy          bool                `json:"auto_buy"` // customers may turn on automatic purchase
 }
 
 // defaults: mainland China is not served for now; the rest are comprehensively sanctioned.
@@ -361,18 +365,33 @@ func (a *App) markVerified(uid int64) {
 	invalidatePlanCache(uid)
 }
 
+var trialNames = map[string]string{"ja": "お試しクレジット", "en": "Trial credits", "zh-CN": "测试额度", "zh-TW": "測試額度", "ko": "체험 크레딧"}
+
+// grantTrial gives a new user the trial set in 商用设置, once: a token amount or a product.
 func (a *App) grantTrial(uid int64) {
-	pid := a.portal().TrialProductID
-	if pid == 0 {
+	c := a.portal()
+	var pr Product
+	if c.TrialTokens > 0 {
+		var locale string
+		a.db.QueryRow(`SELECT locale FROM users WHERE id=?`, uid).Scan(&locale)
+		pr = Product{Name: trialNames[locale], TokenQuota: c.TrialTokens, ValidDays: c.TrialDays}
+		if pr.Name == "" {
+			pr.Name = trialNames[map[bool]string{true: "en", false: "zh-CN"}[a.isCustomer(uid)]]
+		}
+		if pr.ValidDays < 1 || pr.ValidDays > maxPrepaidDays {
+			pr.ValidDays = 30
+		}
+	} else if c.TrialProductID == 0 {
 		return
+	} else if p, err := a.productByID(c.TrialProductID); err != nil {
+		return
+	} else {
+		pr = p
 	}
 	var n int
 	a.db.QueryRow(`SELECT COUNT(*) FROM user_plans WHERE user_id=?`, uid).Scan(&n)
-	if n > 0 {
-		return
-	}
-	if pr, err := a.productByID(pid); err == nil {
-		a.grantPlan(uid, pr, "replace", "注册赠送")
+	if n == 0 {
+		a.grantPlan(uid, pr, "replace", "新用户赠送")
 	}
 }
 
@@ -642,6 +661,7 @@ func (a *App) hAccountExport(w http.ResponseWriter, r *http.Request) {
 	q("api_keys", `SELECT id,name,prefix,scopes,allowed_models,created_at,expires_at,revoked_at,last_used_at,last_used_ip FROM api_keys WHERE user_id=?`, u.ID)
 	q("plans", `SELECT product_name,token_quota,monthly_quota,price_usd,starts_at,expires_at,status,created_at FROM user_plans WHERE user_id=?`, u.ID)
 	q("orders", `SELECT id,product_name,amount_usd,status,created_at,paid_at FROM orders WHERE user_id=?`, u.ID)
+	q("automatic_purchase", `SELECT status,channel,terms,on_expiry,on_low,threshold_pct,cap_usd,token_label,consent_at FROM auto_buy WHERE user_id=?`, u.ID)
 	q("billing_account", `SELECT company,country,address,invoice_no,contact,phone,website,use_case,monthly_volume,status,created_at FROM billing_accounts WHERE user_id=?`, u.ID)
 	q("usage_daily", `SELECT date,model,src AS source,requests,prompt_tokens,completion_tokens FROM `+usageUnion+` WHERE uid=? ORDER BY date`, u.ID)
 	q("conversations", `SELECT * FROM conversations WHERE user_id=?`, u.ID)
@@ -669,6 +689,7 @@ func (a *App) hAccountDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.audit(u, panelIP(r), "account_delete", u.Username, nil)
+	a.forgetMethod(u.ID)
 	// orders stay for accounting (no foreign key); everything else cascades
 	a.db.Exec(`UPDATE orders SET username='(deleted)' WHERE user_id=?`, u.ID)
 	a.db.Exec(`DELETE FROM users WHERE id=?`, u.ID)
@@ -758,6 +779,13 @@ func (a *App) hPortalSave(w http.ResponseWriter, r *http.Request) {
 	if c.PostpaidPrice < 0 {
 		c.PostpaidPrice = 0
 	}
+	if c.TrialTokens < 0 || c.TrialTokens > 1e12 || (c.TrialTokens > 0 && (c.TrialDays < 1 || c.TrialDays > maxPrepaidDays)) {
+		writeErr(w, 400, "测试额度不能为负，有效期应为 1–180 天")
+		return
+	}
+	if c.TrialTokens > 0 {
+		c.TrialProductID = 0
+	}
 	if c.TrialProductID > 0 {
 		if _, err := a.productByID(c.TrialProductID); err != nil {
 			writeErr(w, 400, "注册赠送的商品不存在")
@@ -769,7 +797,7 @@ func (a *App) hPortalSave(w http.ResponseWriter, r *http.Request) {
 	planCache.Lock()
 	planCache.m = map[int64]planVerdict{}
 	planCache.Unlock()
-	a.audit(currentUser(r), panelIP(r), "portal_save", "", map[string]any{"signup": c.SignupEnabled, "blocked": c.BlockedCountries, "commercial_only": c.CommercialOnly})
+	a.audit(currentUser(r), panelIP(r), "portal_save", "", map[string]any{"signup": c.SignupEnabled, "blocked": c.BlockedCountries, "commercial_only": c.CommercialOnly, "trial_tokens": c.TrialTokens, "trial_days": c.TrialDays, "auto_buy": c.AutoBuy})
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -1075,6 +1103,7 @@ func (a *App) portalRoutes(mux *http.ServeMux, api func(string, string, func(htt
 	mux.HandleFunc("GET /panel/api/auth/oauth/{provider}/callback", a.hOAuthCallback)
 	mux.HandleFunc("GET /panel/api/legal/{kind}", a.hLegalPublic)
 	mux.HandleFunc("POST /panel/api/billing/stripe/webhook", a.hStripeWebhook)
+	a.payRoutes(mux, api)
 	// signed-in customers
 	api("GET /panel/api/account", "user", a.hAccount)
 	api("PUT /panel/api/account", "user", a.hAccountSave)
@@ -1087,6 +1116,10 @@ func (a *App) portalRoutes(mux *http.ServeMux, api func(string, string, func(htt
 	api("GET /panel/api/billing/shop", "user", a.hShop)
 	api("POST /panel/api/billing/checkout", "user", a.hCheckout)
 	api("GET /panel/api/billing/orders", "user", a.hMyOrders)
+	api("GET /panel/api/billing/orders/{id}", "user", a.hMyOrder)
+	api("GET /panel/api/billing/autobuy", "user", a.hAutoBuy)
+	api("POST /panel/api/billing/autobuy", "user", a.hAutoBuySave)
+	api("POST /panel/api/billing/autobuy/off", "user", a.hAutoBuyOff)
 	api("GET /panel/api/billing/postpaid", "user", a.hMyPostpaid)
 	api("POST /panel/api/billing/postpaid", "user", a.hPostpaidApply)
 	api("GET /panel/api/billing/statements", "user", a.hMyStatements)
