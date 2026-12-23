@@ -47,6 +47,15 @@ button.block { width: 100%; }
 .brand { font-weight: 700; font-size: 17px; padding: 18px 16px; color: #fff; display: flex; align-items: center; gap: 8px; }
 .logo { display: inline-flex; width: 26px; height: 26px; border-radius: 6px; background: var(--primary); color: #fff; font-size: 12px; font-weight: 700; align-items: center; justify-content: center; }
 .sidebar nav { flex: 1; overflow: auto; }
+.nav-search { padding: 0 12px 10px; }
+.nav-search input { background: rgba(255,255,255,.08); border-color: rgba(255,255,255,.14); color: #fff; color-scheme: dark; padding: 6px 10px; }
+.nav-search input::placeholder { color: #9ca3af; }
+.nav-results button { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 8px 18px; border: 0; border-radius: 0; background: none; color: #d1d5db; text-align: left; }
+.nav-results button:hover, .nav-results button.active { background: rgba(255,255,255,.1); color: #fff; }
+.nav-hit { min-width: 0; overflow-wrap: anywhere; }
+.nav-hit small { display: block; font-size: 11.5px; color: #9ca3af; margin-top: 2px; }
+.nav-none { padding: 10px 18px; color: #9ca3af; font-size: 13px; }
+.find-hit { outline: 2px solid var(--primary); outline-offset: 4px; border-radius: 6px; }
 .sidebar nav a { display: flex; align-items: center; gap: 10px; padding: 9px 18px; color: #d1d5db; text-decoration: none; }
 .sidebar nav a:hover { background: rgba(255,255,255,.06); }
 .sidebar nav a.active { background: rgba(37,99,235,.25); color: #fff; border-left: 3px solid var(--primary); padding-left: 15px; }
@@ -259,6 +268,12 @@ label.block { display: block; margin: 6px 0; }
 .chat-layout > .card:first-child { position: sticky; top: 16px; }
 @media (max-width: 860px) { .chat-layout { grid-template-columns: minmax(0, 1fr); } .chat-main { height: calc(100vh - 90px); } .chat-layout > .card:first-child { position: static; } }
 /* customer portal */
+.oauth-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 16px; }
+.oauth-grid .sub-card { min-width: 0; }
+.oauth-grid .sub-card > .field { margin-bottom: 4px; }
+.oauth-callback { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; margin-top: auto; }
+.wrap-code code { overflow-wrap: anywhere; }
+.oauth-callback code { flex: 1 0 100%; min-width: 0; padding: 4px 6px; overflow-wrap: anywhere; }
 .auth-lang { position: absolute; top: 14px; right: 16px; }
 .auth-lang select { width: auto; }
 .auth-card h3 { margin-top: 4px; }

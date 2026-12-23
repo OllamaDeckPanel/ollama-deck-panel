@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react'
 import { get, post, put, fmtBytes, fmtTime } from '../api'
 import { Badge, ErrorBox, Field, useLoad, useToast } from '../ui'
+import { useHashTab } from '../SettingsSearch'
 import { Tasks } from './Models'
 import { DeviceSelect, q, useDevicePick } from './SysCommon'
 
 const lvl = (l: string) => l === 'high' ? <Badge kind="err">高危</Badge> : l === 'medium' ? <Badge kind="warn">注意</Badge> : <Badge kind="info">信息</Badge>
 
 export default function Security() {
-  const [tab, setTab] = useState(location.hash.includes('guard') ? 'guard' : 'events')
+  const [tab, setTab] = useHashTab(['events', 'inspect', 'scan', 'attacks', 'models', 'guard'])
   const [dev, setDev, devs] = useDevicePick()
   return (
     <div>

@@ -27,6 +27,7 @@ import Commercial from './pages/Commercial'
 import Legal from './pages/Legal'
 import { AuthScreen, OnboardScreen, ResetScreen, VerifyScreen } from './pages/Auth'
 import { t, useLang, setLang, matchLang } from './i18n'
+import { SettingsSearch, useFindTarget } from './SettingsSearch'
 
 export type Me = { id: number; username: string; role: 'admin' | 'user'; system_prompt?: string; allowed_models?: string[]; totp_enabled?: boolean }
 
@@ -75,6 +76,7 @@ export default function App() {
   const [navOpen, setNavOpen] = useState(false)
   const [account, setAccount] = useState<any>(null)
   useLang()
+  useFindTarget(state === 'ready' && me?.role === 'admin')
 
   const check = async () => {
     try {
@@ -139,17 +141,20 @@ export default function App() {
     billing: <Billing />,
     account: <Account />,
   }
+  const menu = (
+    <nav>
+      {nav.map(n => (
+        <a key={n.id} className={current === n.id ? 'active' : ''} href={'#/' + n.id} onClick={() => setNavOpen(false)}>
+          <span className="nav-icon">{n.icon}</span>{n.label}
+        </a>
+      ))}
+    </nav>
+  )
   return (
     <div className="layout">
       <aside className={'sidebar' + (navOpen ? ' open' : '')}>
         <div className="brand"><Logo brand={brand} /> {brand.name}</div>
-        <nav>
-          {nav.map(n => (
-            <a key={n.id} className={current === n.id ? 'active' : ''} href={'#/' + n.id} onClick={() => setNavOpen(false)}>
-              <span className="nav-icon">{n.icon}</span>{n.label}
-            </a>
-          ))}
-        </nav>
+        {isAdmin ? <SettingsSearch nav={nav} onOpen={() => setNavOpen(false)} onFocusKey={() => setNavOpen(true)}>{menu}</SettingsSearch> : menu}
         <div className="sidebar-foot">
           <div>{account?.display_name || me.username} · {isAdmin ? t('common.admin') : t('common.user')}</div>
           <div className="row gap-s">

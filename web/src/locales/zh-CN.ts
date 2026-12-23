@@ -50,6 +50,8 @@ const zhCN: Record<string, string> = {
   'nav.settings': '设置',
   'nav.billing': '购买与账单',
   'nav.account': '账户',
+  'nav.search': '搜索设置项',
+  'nav.search_none': '没有匹配的设置项',
 
   'auth.login': '登录',
   'auth.logging_in': '登录中…',
