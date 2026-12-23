@@ -318,3 +318,58 @@ func adminRouteSources(t *testing.T) []string {
 	}
 	return out
 }
+
+// A backup brings its own domains with it. Restoring one on another server must not shut the admin
+// out, and the admin is told when the separation changed.
+func TestSitesAfterRestore(t *testing.T) {
+	app, at := sitesApp(t)
+	sec, _ := app.encrypt("sk")
+	pass, _ := app.encrypt("correct horse battery")
+	app.setSettingJSON("backup", BackupSettings{Endpoint: memS3(t), Bucket: "bkt", Region: "auto", AccessKey: "ak", SecretEnc: sec, PassEnc: pass, Prefix: "odk/"})
+	split := SiteConfig{AdminHosts: []string{"panel.old.example"}, UserHosts: []string{"app.old.example"}}
+	set := func(sc SiteConfig) {
+		app.setSettingJSON("sites", sc)
+		app.invalidateSites()
+	}
+	admin := func(host string) *siteClient {
+		c := at(host)
+		st, _ := login(c, "boss")
+		want(t, "login on "+host, st, 200)
+		app.db.Exec(`UPDATE sessions SET totp_at=?`, time.Now().Unix())
+		return c
+	}
+	backup := func(c *siteClient) any {
+		time.Sleep(1100 * time.Millisecond) // backup names have a resolution of one second
+		st, m, _ := c.do("POST", "/panel/api/backup/run", nil)
+		want(t, "backup", st, 200)
+		time.Sleep(1100 * time.Millisecond)
+		return m["key"]
+	}
+	restore := func(c *siteClient, key any, note string) {
+		t.Helper()
+		st, m, _ := c.do("POST", "/panel/api/backup/restore", map[string]any{"key": key, "confirm": "RESTORE"})
+		want(t, "restore", st, 200)
+		if b, _ := json.Marshal(m["notes"]); !strings.Contains(string(b), note) {
+			t.Fatalf("notes %s, want %q", b, note)
+		}
+	}
+	plain := backup(admin("panel.new.example"))
+	set(split)
+	separated := backup(admin("panel.old.example"))
+
+	// new server, reached by a name the backup does not know
+	set(SiteConfig{})
+	restore(admin("panel.new.example"), separated, "已按备份分离")
+	admin("panel.new.example")
+	admin("panel.old.example")
+	st, _ := login(at("app.old.example"), "boss")
+	want(t, "admin on the customer domain", st, 401)
+
+	// the name in use is a customer domain in the backup
+	set(SiteConfig{})
+	restore(admin("app.old.example"), separated, "是用户端域名")
+	admin("192.0.2.1")
+
+	// a backup from before the separation
+	restore(admin("panel.old.example"), plain, "所有域名都能打开后台")
+}

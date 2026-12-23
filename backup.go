@@ -15,6 +15,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -25,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,10 +59,20 @@ func (a *App) backupSettings() BackupSettings {
 	return s
 }
 
+// backupTables lists every table that is backed up, parents before the tables that refer to them.
+// A new table must be added here or to notBackedUp; TestEveryTableIsBackedUp checks that.
 var backupTables = []string{"users", "settings", "device_groups", "devices", "api_keys", "ip_rules",
 	"usage_daily", "audit_logs", "model_meta", "model_stats", "bench_results", "conversations", "memories", "vast_rentals",
 	"security_events", "telegram_links", "usage_user_daily", "model_marks", "model_library", "domains", "sec_baselines",
-	"inspections", "backups", "products", "user_plans", "request_logs"}
+	"inspections", "backups", "products", "user_plans", "user_identities", "orders", "pay_channels", "auto_buy",
+	"billing_accounts", "postpaid_statements", "model_licenses", "request_logs"}
+
+// notBackedUp: short-lived login and mail tokens. A restore signs everyone out.
+var notBackedUp = []string{"sessions", "email_tokens"}
+
+// laterTables did not exist, or were left out, in backups made by older versions, and lose their rows
+// when users are replaced. Restoring such a backup keeps the current rows, see importDB.
+var laterTables = []string{"user_plans", "user_identities", "auto_buy", "billing_accounts", "postpaid_statements"}
 
 type backupFile struct {
 	Format    string                      `json:"format"`
@@ -72,46 +84,70 @@ type backupFile struct {
 	Tables    map[string][]map[string]any `json:"tables"`
 }
 
-// exportDB dumps the tables to JSON.
+// readRows returns the rows of a query as column → value maps.
+func readRows(tx *Tx, q string) ([]map[string]any, error) {
+	rows, err := tx.Tx.Query(q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	list := []map[string]any{}
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		m := map[string]any{}
+		for i, c := range cols {
+			v := vals[i]
+			switch x := v.(type) {
+			case []byte:
+				v = string(x)
+			case time.Time:
+				v = x.Unix()
+			}
+			m[c] = v
+		}
+		list = append(list, m)
+	}
+	return list, rows.Err()
+}
+
+// exportDB dumps the tables to JSON. All tables are read from one snapshot, so that rows never
+// refer to a user or key that is missing from the same backup.
 func (a *App) exportDB(includeLogs bool) ([]byte, error) {
 	host, _ := os.Hostname()
 	f := backupFile{Format: "ollamadeck-backup-1", Version: Version, CreatedAt: time.Now().Unix(), Host: host,
 		MasterKey: hex.EncodeToString(a.masterKey), Tables: map[string][]map[string]any{}}
-	a.db.QueryRow(`SELECT hash FROM audit_logs WHERE hash<>'' ORDER BY id DESC LIMIT 1`).Scan(&f.AuditHead)
+	tx, err := a.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if tx.pg { // a SQLite transaction always reads one snapshot
+		if _, err := tx.Exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.QueryRow(`SELECT hash FROM audit_logs WHERE hash<>'' ORDER BY id DESC LIMIT 1`).Scan(&f.AuditHead); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
 	for _, t := range backupTables {
 		if t == "request_logs" && !includeLogs {
 			continue
 		}
-		rows, err := a.db.Query("SELECT * FROM " + t)
+		list, err := readRows(tx, "SELECT * FROM "+t)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("读取 %s: %w", t, err) // an incomplete backup must not look like a good one
 		}
-		cols, _ := rows.Columns()
-		list := []map[string]any{}
-		for rows.Next() {
-			vals := make([]any, len(cols))
-			ptrs := make([]any, len(cols))
-			for i := range vals {
-				ptrs[i] = &vals[i]
-			}
-			if err := rows.Scan(ptrs...); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			m := map[string]any{}
-			for i, c := range cols {
-				v := vals[i]
-				switch x := v.(type) {
-				case []byte:
-					v = string(x)
-				case time.Time:
-					v = x.Unix()
-				}
-				m[c] = v
-			}
-			list = append(list, m)
-		}
-		rows.Close()
 		f.Tables[t] = list
 	}
 	return json.Marshal(f)
@@ -171,24 +207,108 @@ func openBackup(data []byte, pass string) (*backupFile, error) {
 	return &f, nil
 }
 
+// missing lists the tables this backup does not contain (request logs are optional).
+func (f *backupFile) missing() []string {
+	var out []string
+	for _, t := range backupTables {
+		if _, ok := f.Tables[t]; !ok && t != "request_logs" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// sameInstall: the backup was made by this installation, so ids mean the same thing in both.
+func (a *App) sameInstall(f *backupFile) bool {
+	return strings.EqualFold(f.MasterKey, hex.EncodeToString(a.masterKey))
+}
+
 // importDB replaces every table with the backup's rows in one transaction.
+//
+// Backups of older versions lack some tables. When the backup is from this installation, their
+// current rows stay, as far as the user they belong to is in the backup. When it is from another
+// one, the current rows belong to other people and are not attached to the restored users.
 func (a *App) importDB(f *backupFile) (map[string]int, error) {
+	for t, rows := range f.Tables {
+		if len(rows) > 0 && !slices.Contains(backupTables, t) {
+			return nil, fmt.Errorf("备份来自更新的版本（%s），包含当前版本没有的数据 %s，请先更新面板再恢复", f.Version, t)
+		}
+	}
+	same := a.sameInstall(f)
 	tx, err := a.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	// first, so that SQLite takes the write lock before anything is read
+	if _, err := tx.Exec("DELETE FROM sessions"); err != nil {
+		return nil, err
+	}
+	kept := map[string][]map[string]any{}
+	created := map[string]string{} // user id → created_at before the restore
+	if same {
+		for _, t := range laterTables {
+			if _, ok := f.Tables[t]; ok {
+				continue
+			}
+			if kept[t], err = readRows(tx, "SELECT * FROM "+t); err != nil {
+				return nil, fmt.Errorf("读取 %s: %w", t, err)
+			}
+		}
+		users, err := readRows(tx, "SELECT id,created_at FROM users")
+		if err != nil {
+			return nil, err
+		}
+		for _, u := range users {
+			created[fmt.Sprint(u["id"])] = fmt.Sprint(u["created_at"])
+		}
+	}
 	counts := map[string]int{}
 	for i := len(backupTables) - 1; i >= 0; i-- {
 		t := backupTables[i]
-		if _, ok := f.Tables[t]; !ok {
+		_, ok := f.Tables[t]
+		if !ok && !slices.Contains(laterTables, t) && (same || t != "orders") {
 			continue
 		}
 		if _, err := tx.Exec("DELETE FROM " + t); err != nil {
 			return nil, fmt.Errorf("清空 %s: %w", t, err)
 		}
 	}
-	tx.Exec("DELETE FROM sessions")
+	if !same {
+		if _, ok := f.Tables["request_logs"]; !ok {
+			if _, err := tx.Exec("UPDATE request_logs SET user_id=NULL, api_key_id=NULL"); err != nil {
+				return nil, err
+			}
+		}
+		if _, ok := f.Tables["pay_channels"]; !ok { // their secrets can't be read with the backup's key
+			if _, err := tx.Exec("UPDATE pay_channels SET enabled=0"); err != nil {
+				return nil, err
+			}
+		}
+	}
+	insert := func(t string, existing map[string]bool, row map[string]any) error {
+		var cols []string
+		var vals []any
+		for c, v := range row {
+			if !existing[c] {
+				continue // column from a newer version
+			}
+			if n, ok := v.(json.Number); ok {
+				if iv, err := n.Int64(); err == nil {
+					v = iv
+				} else if fv, err := n.Float64(); err == nil {
+					v = fv
+				}
+			}
+			cols = append(cols, c)
+			vals = append(vals, v)
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(cols)), ",")
+		if _, err := tx.Exec("INSERT INTO "+t+"("+strings.Join(cols, ",")+") VALUES("+ph+")", vals...); err != nil {
+			return fmt.Errorf("%s: %w", t, err)
+		}
+		return nil
+	}
 	for _, t := range backupTables {
 		rows, ok := f.Tables[t]
 		if !ok {
@@ -196,33 +316,130 @@ func (a *App) importDB(f *backupFile) (map[string]int, error) {
 		}
 		existing := a.tableCols(t)
 		for _, row := range rows {
-			var cols []string
-			var vals []any
-			for c, v := range row {
-				if !existing[c] {
-					continue // column from a newer version
-				}
-				if n, ok := v.(json.Number); ok {
-					if iv, err := n.Int64(); err == nil {
-						v = iv
-					} else if fv, err := n.Float64(); err == nil {
-						v = fv
-					}
-				}
-				cols = append(cols, c)
-				vals = append(vals, v)
-			}
-			ph := strings.TrimSuffix(strings.Repeat("?,", len(cols)), ",")
-			if _, err := tx.Exec("INSERT INTO "+t+"("+strings.Join(cols, ",")+") VALUES("+ph+")", vals...); err != nil {
-				return nil, fmt.Errorf("%s: %w", t, err)
+			if err := insert(t, existing, row); err != nil {
+				return nil, err
 			}
 			counts[t]++
 		}
 		if a.db.pg && existing["id"] {
-			tx.Exec("SELECT setval(pg_get_serial_sequence('" + t + "','id'), COALESCE((SELECT MAX(id) FROM " + t + "),0)+1, false)")
+			// never move the sequence back: the id of an order or user made after the backup may still
+			// be known to a payment provider and must not be given to a new one
+			if _, err := tx.Exec("SELECT setval(pg_get_serial_sequence('" + t + "','id'), GREATEST(COALESCE((SELECT MAX(id) FROM " + t + "),0)+1, nextval(pg_get_serial_sequence('" + t + "','id'))), false)"); err != nil {
+				return nil, fmt.Errorf("%s: %w", t, err)
+			}
 		}
 	}
+	// put back what older backups don't contain, for users who are in the backup
+	restored := map[string]bool{}
+	for _, u := range f.Tables["users"] {
+		id := fmt.Sprint(u["id"])
+		restored[id] = created[id] != "" && created[id] == fmt.Sprint(u["created_at"])
+	}
+	accounts := map[string]bool{}
+	for _, t := range laterTables {
+		existing := a.tableCols(t)
+		for _, row := range kept[t] {
+			if t == "postpaid_statements" && !accounts[fmt.Sprint(row["account_id"])] || t != "postpaid_statements" && !restored[fmt.Sprint(row["user_id"])] {
+				continue
+			}
+			if err := insert(t, existing, row); err != nil {
+				return nil, err
+			}
+			if t == "billing_accounts" {
+				accounts[fmt.Sprint(row["id"])] = true
+			}
+		}
+	}
+	if err := holdAutoBuy(tx); err != nil {
+		return nil, err
+	}
 	return counts, tx.Commit()
+}
+
+// holdAutoBuy switches automatic purchase off for the whole site when a customer uses it. The restored
+// plans may have been renewed since the backup, and buying again would charge customers twice.
+func holdAutoBuy(tx *Tx) error {
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM auto_buy WHERE status='on'`).Scan(&n); err != nil || n == 0 {
+		return err
+	}
+	var raw string
+	if err := tx.QueryRow(`SELECT value FROM settings WHERE key='portal'`).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	portal := map[string]json.RawMessage{}
+	if err := json.Unmarshal([]byte(raw), &portal); err != nil {
+		return fmt.Errorf("settings portal: %w", err)
+	}
+	if string(portal["auto_buy"]) != "true" {
+		return nil
+	}
+	portal["auto_buy"] = json.RawMessage("false")
+	b, err := json.Marshal(portal)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE settings SET value=? WHERE key='portal'`, string(b))
+	return err
+}
+
+// paidAfter lists orders paid after the backup was made: their plans are not in it.
+func (a *App) paidAfter(f *backupFile) []string {
+	out := []string{}
+	if !a.sameInstall(f) {
+		return out
+	}
+	rows, err := a.db.Query(`SELECT id,username FROM orders WHERE status='paid' AND paid_at>=? ORDER BY id`, f.CreatedAt)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var name string
+		rows.Scan(&id, &name)
+		out = append(out, fmt.Sprintf("#%d（%s）", id, name))
+	}
+	return out
+}
+
+// autoBuyOn: automatic purchase was switched on in the backup.
+func (f *backupFile) autoBuyOn() bool {
+	for _, row := range f.Tables["settings"] {
+		if row["key"] == "portal" {
+			var c PortalConfig
+			v, _ := row["value"].(string)
+			json.Unmarshal([]byte(v), &c)
+			return c.AutoBuy
+		}
+	}
+	return false
+}
+
+// restoreNotes tells the admin what to check after a restore.
+func restoreNotes(f *backupFile, same, autoWasOn, autoOn bool, late []string) []string {
+	notes := []string{}
+	if len(late) > 0 {
+		list := strings.Join(late[:min(len(late), 20)], "、")
+		if len(late) > 20 {
+			list += " 等"
+		}
+		notes = append(notes, fmt.Sprintf("有 %d 笔订单在这份备份之后付款：%s。对应的套餐不在备份里，请核对后手动补发。", len(late), list))
+	}
+	if autoWasOn && !autoOn {
+		notes = append(notes, "客户的自动购买已暂停，避免重复扣款。核对套餐后，请到「商用设置」重新打开。")
+	}
+	if len(f.missing()) > 0 {
+		if same {
+			notes = append(notes, "这份备份由旧版本生成，不含订单、支付渠道、第三方登录绑定等数据。这些数据已保留恢复前的内容；备份之后才注册的用户除外。")
+		} else {
+			notes = append(notes, "这份备份由旧版本生成，不含订单、支付渠道、第三方登录绑定等数据，无法从中恢复。支付渠道需要重新填写密钥并启用。")
+		}
+	}
+	return notes
 }
 
 func (a *App) tableCols(t string) map[string]bool {
@@ -642,6 +859,9 @@ func (a *App) hBackupRestore(w http.ResponseWriter, r *http.Request) {
 	ip := panelIP(r)
 	curSK, _ := a.decrypt(s.SecretEnc)
 	curPass, _ := a.decrypt(s.PassEnc)
+	same := a.sameInstall(f)
+	late := a.paidAfter(f)
+	before, _ := a.sites()
 	counts, err := a.importDB(f)
 	if err != nil {
 		writeErr(w, 500, "恢复失败（数据库未改动）: "+err.Error())
@@ -665,8 +885,13 @@ func (a *App) hBackupRestore(w http.ResponseWriter, r *http.Request) {
 	a.auditMu.Unlock()
 	a.audit(u, ip, "backup_restore", in.Key, counts)
 	a.acl.invalidate()
+	commercialCache.reset()
+	planCache.Lock()
+	clear(planCache.m)
+	planCache.Unlock()
 	a.direct.apply()
-	writeJSON(w, 200, map[string]any{"ok": true, "counts": counts, "message": "已恢复。请重新登录；建议执行 systemctl restart ollamadeck 让所有服务按新数据重启"})
+	notes := append(restoreNotes(f, same, f.autoBuyOn(), a.portal().AutoBuy, late), a.restoredSites(r, before)...)
+	writeJSON(w, 200, map[string]any{"ok": true, "counts": counts, "notes": notes, "message": "已恢复。请重新登录；建议执行 systemctl restart ollamadeck 让所有服务按新数据重启"})
 }
 
 // hBackupExport downloads an encrypted backup directly (no R2 needed).

@@ -405,6 +405,28 @@ func (a *App) keepCurrentHost(r *http.Request) error {
 	return a.setSettingJSON("sites", sc)
 }
 
+// restoredSites runs after a backup was restored: the domains now come from the backup, which may be
+// from another server. The address in use must keep working, and the admin has to know what changed.
+func (a *App) restoredSites(r *http.Request, before siteMap) []string {
+	if err := a.keepCurrentHost(r); err != nil {
+		return []string{"检查域名设置失败：" + err.Error()}
+	}
+	a.invalidateSites()
+	m, err := a.sites()
+	if err != nil {
+		return []string{"检查域名设置失败：" + err.Error()}
+	}
+	switch {
+	case before.split && !m.split:
+		return []string{"这份备份里后台和用户端没有分离，现在所有域名都能打开后台。需要分离时，请到「外网访问」重新设置用户端域名。"}
+	case m.kind(normHost(r.Host)) == siteUser:
+		return []string{"你正在用的 " + normHost(r.Host) + " 在这份备份里是用户端域名，不能再从这里登录后台。请用后台域名或服务器 IP 打开后台。"}
+	case !before.split && m.split:
+		return []string{"这份备份里后台和用户端使用不同的域名，现在已按备份分离。请到「外网访问」核对域名是否已经指向这台服务器。"}
+	}
+	return nil
+}
+
 func cleanHosts(in []string) ([]string, error) {
 	out := []string{}
 	for _, h := range in {
