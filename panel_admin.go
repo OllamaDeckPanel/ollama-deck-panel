@@ -645,6 +645,7 @@ func (a *App) hTunnelPanelHost(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Subdomain string `json:"subdomain"` // API mode: sub-domain; manual mode: full hostname
 		ZoneID    string `json:"zone_id"`   // API mode: another domain of the same account (optional)
+		Site      string `json:"site"`      // "user" = customer domain, else the admin panel
 		Force     bool   `json:"force"`
 	}
 	if err := readJSON(r, &in); err != nil {
@@ -653,13 +654,20 @@ func (a *App) hTunnelPanelHost(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
-	c, err := a.tunnel.setPanelHostname(ctx, in.Subdomain, in.ZoneID, in.Force)
+	role := "admin"
+	if in.Site == "user" {
+		role = "user"
+	}
+	c, err := a.tunnel.setHostname(ctx, role, in.Subdomain, in.ZoneID, in.Force, func(host string) error { return a.checkPanelHost(r, host, role) })
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	a.audit(currentUser(r), panelIP(r), "tunnel_panel_host", c.PanelHostname, nil)
-	writeJSON(w, 200, map[string]any{"ok": true, "panel_hostname": c.PanelHostname})
+	if role == "user" || c.Mode != "api" { // in API mode a replaced admin name is gone for good and may be given to customers
+		a.keepCurrentHost(r)
+	}
+	a.audit(currentUser(r), panelIP(r), "tunnel_panel_host", *c.slot(role).host, map[string]string{"site": role})
+	writeJSON(w, 200, map[string]any{"ok": true, "hostname": *c.slot(role).host, "panel_hostname": c.PanelHostname})
 }
 
 func (a *App) hTunnelTestPanel(w http.ResponseWriter, r *http.Request) {
@@ -718,7 +726,8 @@ func (a *App) hTunnelSetup(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	var steps []string
-	c, err := a.tunnel.setupAPI(ctx, in, func(s string) { steps = append(steps, s) })
+	c, err := a.tunnel.setupAPI(ctx, in, func(s string) { steps = append(steps, s) }, func(host, role string) error { return a.checkPanelHost(r, host, role) })
+	a.keepCurrentHost(r)
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error(), "steps": steps})
 		return

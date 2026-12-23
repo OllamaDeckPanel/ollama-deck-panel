@@ -176,6 +176,11 @@ func (a *App) hOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		finishRedirect(w, "/#/account?linked="+name)
 		return
 	}
+	if !siteOf(r).allows(a.userRole(uid)) {
+		a.audit(nil, panelIP(r), "login_failed", prof.Email, "管理员账号不能从用户端域名登录")
+		oauthFail(w, r, "admin_site")
+		return
+	}
 	a.newSession(w, r, uid)
 	a.audit(&User{ID: uid, Username: prof.Email}, panelIP(r), "login", name, nil)
 	finishRedirect(w, "/#/")

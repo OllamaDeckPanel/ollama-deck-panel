@@ -71,6 +71,9 @@ func (a *App) portal() PortalConfig {
 	if c.BlockedCountries == nil {
 		c.BlockedCountries = []string{}
 	}
+	if m, err := a.sites(); err == nil { // customers' links and callbacks never point at the admin domain
+		c.PublicURL = m.customerURL(c.PublicURL)
+	}
 	return c
 }
 
@@ -103,11 +106,7 @@ func (a *App) baseURL(r *http.Request) string {
 	if u := strings.TrimRight(strings.TrimSpace(a.portal().PublicURL), "/"); u != "" {
 		return u
 	}
-	scheme := "http"
-	if isHTTPS(r) {
-		scheme = "https"
-	}
-	return scheme + "://" + r.Host
+	return requestBase(r)
 }
 
 // requestCountry is the visitor's country as Cloudflare reports it (only when the request
@@ -215,6 +214,9 @@ func (a *App) hPortalPublic(w http.ResponseWriter, r *http.Request) {
 		if pc := c.provider(p); pc.Enabled && pc.ClientID != "" && pc.SecretEnc != "" {
 			providers = append(providers, p)
 		}
+	}
+	if siteOf(r) == siteAdmin { // customers sign up and sign in on their own domain
+		c.SignupEnabled, providers = false, []string{}
 	}
 	legal := map[string]bool{}
 	var texts map[string]map[string]string
@@ -448,12 +450,20 @@ func (a *App) hForgot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var uid int64
-	var locale string
+	var locale, role string
 	var disabled bool
 	// same answer whether or not the address exists
-	if a.db.QueryRow(`SELECT id,locale,disabled FROM users WHERE email=?`, email).Scan(&uid, &locale, &disabled) == nil && !disabled {
+	if a.db.QueryRow(`SELECT id,locale,disabled,role FROM users WHERE email=?`, email).Scan(&uid, &locale, &disabled, &role) == nil && !disabled &&
+		!(siteOf(r) == siteUser && role == "admin") {
 		if in.Locale != "" && locale == "" {
 			locale = normLocale(in.Locale)
+		}
+		if siteOf(r) == siteAdmin && role == "admin" {
+			if base = a.adminBase(r); base == "" { // no admin domain to link to: use "ollamadeck reset-password"
+				a.audit(&User{ID: uid, Username: email}, panelIP(r), "password_reset_skipped", email, "没有登记后台域名")
+				writeJSON(w, 200, map[string]any{"ok": true})
+				return
+			}
 		}
 		tok := a.newEmailToken(uid, "reset", email, time.Hour)
 		go a.sendTemplateMail(email, locale, "reset", base+"/#/reset?token="+url.QueryEscape(tok))
@@ -468,6 +478,14 @@ func (a *App) hReset(w http.ResponseWriter, r *http.Request) {
 	if len(in.Password) < 8 || len(in.Password) > 200 {
 		writeCode(w, 400, "weak_password", "密码至少 8 位")
 		return
+	}
+	if siteOf(r) == siteUser {
+		var role string
+		a.db.QueryRow(`SELECT u.role FROM email_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?`, sha256hex(strings.TrimSpace(in.Token))).Scan(&role)
+		if role == "admin" { // an admin's reset link belongs to the admin domain
+			writeCode(w, 400, "bad_token", "链接无效或已过期")
+			return
+		}
 	}
 	uid, email, ok := a.useEmailToken(in.Token, "reset")
 	if !ok {
@@ -799,6 +817,9 @@ func (a *App) hPortalSave(w http.ResponseWriter, r *http.Request) {
 	if c.PublicURL != "" {
 		if u, err := url.Parse(c.PublicURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 			writeErr(w, 400, "对外地址格式应为 https://域名")
+			return
+		} else if m, err := a.sites(); err == nil && m.split && !m.has(normHost(u.Host), "user") {
+			writeErr(w, 400, "后台和用户端已分离，对外地址要用用户端域名："+m.byRole("user")[0].URL)
 			return
 		}
 	}
@@ -1136,12 +1157,12 @@ func (a *App) hLicenseSeed(w http.ResponseWriter, r *http.Request) {
 func (a *App) portalRoutes(mux *http.ServeMux, api func(string, string, func(http.ResponseWriter, *http.Request))) {
 	// public
 	mux.HandleFunc("GET /panel/api/portal", a.hPortalPublic)
-	mux.HandleFunc("POST /panel/api/auth/signup", a.csrf(a.hSignup))
+	mux.HandleFunc("POST /panel/api/auth/signup", customerOnly(a.csrf(a.hSignup)))
 	mux.HandleFunc("POST /panel/api/auth/verify", a.csrf(a.hVerifyEmail))
 	mux.HandleFunc("POST /panel/api/auth/forgot", a.csrf(a.hForgot))
 	mux.HandleFunc("POST /panel/api/auth/reset", a.csrf(a.hReset))
-	mux.HandleFunc("GET /panel/api/auth/oauth/{provider}/start", a.hOAuthStart)
-	mux.HandleFunc("GET /panel/api/auth/oauth/{provider}/callback", a.hOAuthCallback)
+	mux.HandleFunc("GET /panel/api/auth/oauth/{provider}/start", customerOnly(a.hOAuthStart))
+	mux.HandleFunc("GET /panel/api/auth/oauth/{provider}/callback", customerOnly(a.hOAuthCallback))
 	mux.HandleFunc("GET /panel/api/legal/{kind}", a.hLegalPublic)
 	mux.HandleFunc("POST /panel/api/billing/stripe/webhook", a.hStripeWebhook)
 	a.payRoutes(mux, api)

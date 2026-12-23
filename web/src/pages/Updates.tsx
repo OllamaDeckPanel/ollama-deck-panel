@@ -12,7 +12,6 @@ type Info = {
   status: Status | null; running_tasks: number; quick_panel: boolean
 }
 
-export const newestTag = (u: Info) => u.check.newer?.[0]?.tag || ''
 const pubDate = (s: string) => fmtTime(Math.floor(Date.parse(s) / 1000))
 
 export default function Updates({ onInfo }: { onInfo: (u: Info) => void }) {

@@ -96,6 +96,7 @@ func usage() {
   ollamadeck serve                         启动面板与网关（systemd 默认）
   ollamadeck reset-password <用户名> <新密码>  重置面板用户密码
   ollamadeck reset-acl                     清空全局 IP 规则（被自己锁在外面时用）
+  ollamadeck reset-sites                   关闭后台与用户端的域名分离（打不开后台时用）
   ollamadeck setup-code                    显示首次初始化码
   ollamadeck reset-totp <用户名>             解除用户的谷歌验证器绑定（手机丢失时用）
   ollamadeck migrate-to-postgres <URL>      把 SQLite 数据复制到 PostgreSQL（目标库需为空）
@@ -133,6 +134,15 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Printf("已删除 %d 条全局 IP 规则（重启服务或等待几秒后生效）\n", n)
+	case "reset-sites":
+		app := mustOpenApp(cfg)
+		var sc SiteConfig
+		app.getSettingJSON("sites", &sc)
+		sc.Off = true
+		if err := app.setSettingJSON("sites", sc); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("已关闭后台与用户端的域名分离，所有域名恢复为都能打开（几秒后生效）。域名设置保留，可在「外网访问」里重新开启")
 	case "reset-totp":
 		if len(os.Args) != 3 {
 			usage()

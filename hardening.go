@@ -149,20 +149,10 @@ func (a *App) linkBase(r *http.Request) (string, bool) {
 		return own(), true
 	}
 	var known []string
-	if c, ok := a.tunnel.config(); ok && c.PanelHostname != "" {
-		known = append(known, "https://"+strings.ToLower(c.PanelHostname))
-	}
-	hp, _ := a.direct.ports()
-	_, dport, _ := net.SplitHostPort(hp)
-	for _, d := range a.direct.list() {
-		if d.Target != "panel" {
-			continue
+	if m, err := a.sites(); err == nil {
+		for _, h := range m.hosts {
+			known = append(known, h.URL)
 		}
-		u := "https://" + d.Host
-		if dport != "" && dport != "443" {
-			u += ":" + dport
-		}
-		known = append(known, u)
 	}
 	if q := a.quick.status()["panel"]; q.Running && q.URL != "" {
 		known = append(known, strings.TrimRight(q.URL, "/"))
