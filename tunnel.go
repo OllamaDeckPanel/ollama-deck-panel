@@ -29,9 +29,22 @@ type TunnelConfig struct {
 	DNSRecordIDs   []string `json:"dns_record_ids,omitempty"`
 	PanelZoneID    string   `json:"panel_zone_id,omitempty"` // panel hostname may be on another domain of the account
 	PanelDNSID     string   `json:"panel_dns_id,omitempty"`
+	UserHostname   string   `json:"user_hostname,omitempty"` // customer site, separate from the admin panel
+	UserZoneID     string   `json:"user_zone_id,omitempty"`
+	UserDNSID      string   `json:"user_dns_id,omitempty"`
 	APITokenEnc    string   `json:"api_token_enc,omitempty"`
 	TunnelTokenEnc string   `json:"tunnel_token_enc"`
 	CreatedAt      int64    `json:"created_at"`
+}
+
+// hostSlot points at the stored fields of the admin or the customer host name.
+type hostSlot struct{ host, zone, dns *string }
+
+func (c *TunnelConfig) slot(role string) hostSlot {
+	if role == "user" {
+		return hostSlot{&c.UserHostname, &c.UserZoneID, &c.UserDNSID}
+	}
+	return hostSlot{&c.PanelHostname, &c.PanelZoneID, &c.PanelDNSID}
 }
 
 type TunnelManager struct {
@@ -301,13 +314,14 @@ type TunnelSetupInput struct {
 	ZoneID    string `json:"zone_id"`
 	Subdomain string `json:"subdomain"`
 	PanelSub  string `json:"panel_subdomain"`
+	UserSub   string `json:"user_subdomain"`
 	Force     bool   `json:"force"`
 }
 
 var reSub = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // setupAPI creates a remotely-managed tunnel, ingress, DNS records; rolls back on failure.
-func (tm *TunnelManager) setupAPI(ctx context.Context, in TunnelSetupInput, logf func(string)) (*TunnelConfig, error) {
+func (tm *TunnelManager) setupAPI(ctx context.Context, in TunnelSetupInput, logf func(string), check func(host, role string) error) (*TunnelConfig, error) {
 	if _, ok := tm.config(); ok {
 		return nil, errors.New("已经绑定了隧道，请先解除绑定")
 	}
@@ -318,6 +332,10 @@ func (tm *TunnelManager) setupAPI(ctx context.Context, in TunnelSetupInput, logf
 	}
 	if in.PanelSub != "" && (!reSub.MatchString(in.PanelSub) || in.PanelSub == in.Subdomain) {
 		return nil, errors.New("面板子域名格式错误或与 API 子域名重复")
+	}
+	in.UserSub = strings.ToLower(strings.TrimSpace(in.UserSub))
+	if in.UserSub != "" && (!reSub.MatchString(in.UserSub) || in.UserSub == in.Subdomain || in.UserSub == in.PanelSub) {
+		return nil, errors.New("用户端子域名格式错误，或与 API、后台子域名重复")
 	}
 	tok := strings.TrimSpace(in.APIToken)
 	var zone cfZone
@@ -334,7 +352,17 @@ func (tm *TunnelManager) setupAPI(ctx context.Context, in TunnelSetupInput, logf
 	}
 	hosts := []string{c.Hostname}
 	if c.PanelHostname != "" {
+		if err := check(c.PanelHostname, "admin"); err != nil {
+			return nil, err
+		}
 		hosts = append(hosts, c.PanelHostname)
+	}
+	if in.UserSub != "" {
+		c.UserHostname = in.UserSub + "." + zone.Name
+		if err := check(c.UserHostname, "user"); err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, c.UserHostname)
 	}
 	for _, h := range hosts {
 		var recs []struct {
@@ -383,7 +411,7 @@ func (tm *TunnelManager) setupAPI(ctx context.Context, in TunnelSetupInput, logf
 		}
 	}
 	logf("写入入口规则")
-	ingress := tm.ingressFor(c.Hostname, c.PanelHostname)
+	ingress := tm.ingressFor(c.Hostname, c.PanelHostname, c.UserHostname)
 	if err := cfAPI(ctx, tok, "PUT", "/accounts/"+accountID+"/cfd_tunnel/"+t.ID+"/configurations", map[string]any{"config": map[string]any{"ingress": ingress}}, nil); err != nil {
 		rollback()
 		return nil, err
@@ -448,13 +476,17 @@ func (tm *TunnelManager) remove(ctx context.Context) []string {
 	c, ok := tm.config()
 	if ok && c.Mode == "api" {
 		tok, _ := tm.app.decrypt(c.APITokenEnc)
-		if c.PanelDNSID != "" {
-			pz := c.PanelZoneID
+		for _, role := range []string{"admin", "user"} {
+			s := c.slot(role)
+			if *s.dns == "" {
+				continue
+			}
+			pz := *s.zone
 			if pz == "" {
 				pz = c.ZoneID
 			}
-			if err := cfAPI(ctx, tok, "DELETE", "/zones/"+pz+"/dns_records/"+c.PanelDNSID, nil, nil); err != nil {
-				warns = append(warns, "删除面板 DNS 记录失败: "+err.Error())
+			if err := cfAPI(ctx, tok, "DELETE", "/zones/"+pz+"/dns_records/"+*s.dns, nil, nil); err != nil {
+				warns = append(warns, "删除 "+*s.host+" 的 DNS 记录失败: "+err.Error())
 			}
 		}
 		for _, id := range c.DNSRecordIDs {
@@ -471,6 +503,7 @@ func (tm *TunnelManager) remove(ctx context.Context) []string {
 		}
 	}
 	tm.app.db.Exec(`DELETE FROM settings WHERE key='tunnel'`)
+	tm.app.invalidateSites()
 	tm.mu.Lock()
 	tm.logs = nil
 	tm.mu.Unlock()
@@ -522,12 +555,20 @@ func (tm *TunnelManager) test(ctx context.Context) TunnelTest {
 	return TunnelTest{Message: fmt.Sprintf("返回 %d：%s%s", resp.StatusCode, shortBody(b), hint)}
 }
 
-// setPanelHostname adds (sub != "") or removes (sub == "") the panel hostname on an
-// API-mode tunnel that is already bound, so the panel can get its own fixed domain later.
 func (tm *TunnelManager) setPanelHostname(ctx context.Context, sub, zoneID string, force bool) (*TunnelConfig, error) {
+	return tm.setHostname(ctx, "admin", sub, zoneID, force, func(string) error { return nil })
+}
+
+// setHostname adds (sub != "") or removes (sub == "") the admin or customer hostname on a
+// tunnel that is already bound. check may refuse the new name before anything changes.
+func (tm *TunnelManager) setHostname(ctx context.Context, role, sub, zoneID string, force bool, check func(host string) error) (*TunnelConfig, error) {
 	c, ok := tm.config()
 	if !ok {
 		return nil, errors.New("还没有绑定隧道")
+	}
+	slot, other := c.slot(role), c.slot("user")
+	if role == "user" {
+		other = c.slot("admin")
 	}
 	if c.Mode != "api" {
 		// manual mode: the hostname is added in the Cloudflare dashboard; we only remember it
@@ -538,7 +579,13 @@ func (tm *TunnelManager) setPanelHostname(ctx context.Context, sub, zoneID strin
 		if h != "" && h == strings.ToLower(c.Hostname) {
 			return nil, errors.New("面板域名不能和 API 域名相同")
 		}
-		c.PanelHostname = h
+		if h != "" && h == *other.host {
+			return nil, errors.New("后台和用户端不能用同一个域名")
+		}
+		if err := check(h); err != nil {
+			return nil, err
+		}
+		*slot.host = h
 		return c, tm.app.setSettingJSON("tunnel", c)
 	}
 	tok, err := tm.app.decrypt(c.APITokenEnc)
@@ -562,9 +609,15 @@ func (tm *TunnelManager) setPanelHostname(ctx context.Context, sub, zoneID strin
 		if newHost == c.Hostname {
 			return nil, errors.New("面板子域名不能和 API 子域名相同")
 		}
+		if newHost == *other.host {
+			return nil, errors.New("后台和用户端不能用同一个域名")
+		}
 	}
-	if newHost == c.PanelHostname {
+	if newHost == *slot.host {
 		return c, nil
+	}
+	if err := check(newHost); err != nil {
+		return nil, err
 	}
 	listRecs := func(zid, h string) ([]string, error) {
 		var recs []struct {
@@ -594,20 +647,20 @@ func (tm *TunnelManager) setPanelHostname(ctx context.Context, sub, zoneID strin
 		}
 	}
 	// write the new ingress first
-	ingress := tm.ingressFor(c.Hostname, newHost)
+	ingress := tm.ingressFor(c.Hostname, newHost, *other.host)
 	if err := cfAPI(ctx, tok, "PUT", "/accounts/"+c.AccountID+"/cfd_tunnel/"+c.TunnelID+"/configurations", map[string]any{"config": map[string]any{"ingress": ingress}}, nil); err != nil {
 		return nil, err
 	}
-	// remove the old panel record
-	if c.PanelDNSID != "" {
-		oz := c.PanelZoneID
+	// remove the old record
+	if *slot.dns != "" {
+		oz := *slot.zone
 		if oz == "" {
 			oz = c.ZoneID
 		}
-		cfAPI(ctx, tok, "DELETE", "/zones/"+oz+"/dns_records/"+c.PanelDNSID, nil, nil)
-		c.PanelDNSID, c.PanelZoneID = "", ""
-	} else if c.PanelHostname != "" { // created by an older version: its id is in DNSRecordIDs
-		if ids, err := listRecs(c.ZoneID, c.PanelHostname); err == nil {
+		cfAPI(ctx, tok, "DELETE", "/zones/"+oz+"/dns_records/"+*slot.dns, nil, nil)
+		*slot.dns, *slot.zone = "", ""
+	} else if *slot.host != "" { // created together with the tunnel: its id is in DNSRecordIDs
+		if ids, err := listRecs(c.ZoneID, *slot.host); err == nil {
 			keep := []string{}
 			for _, id := range c.DNSRecordIDs {
 				drop := false
@@ -630,13 +683,13 @@ func (tm *TunnelManager) setPanelHostname(ctx context.Context, sub, zoneID strin
 			ID string `json:"id"`
 		}
 		if err := cfAPI(ctx, tok, "POST", "/zones/"+zone.ID+"/dns_records", map[string]any{
-			"type": "CNAME", "name": newHost, "content": c.TunnelID + ".cfargotunnel.com", "proxied": true, "comment": "OllamaDeck panel",
+			"type": "CNAME", "name": newHost, "content": c.TunnelID + ".cfargotunnel.com", "proxied": true, "comment": "OllamaDeck " + map[string]string{"admin": "panel", "user": "customer site"}[role],
 		}, &rec); err != nil {
 			return nil, err
 		}
-		c.PanelDNSID, c.PanelZoneID = rec.ID, zone.ID
+		*slot.dns, *slot.zone = rec.ID, zone.ID
 	}
-	c.PanelHostname = newHost
+	*slot.host = newHost
 	if err := tm.app.setSettingJSON("tunnel", c); err != nil {
 		return nil, err
 	}

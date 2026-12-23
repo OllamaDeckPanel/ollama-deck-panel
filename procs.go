@@ -348,6 +348,16 @@ type QuickStatus struct {
 	Logs    []string `json:"logs"`
 }
 
+// panelURL is the current temporary address of the panel, "" when there is none.
+func (q *QuickTunnels) panelURL() string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if t := q.tunnels["panel"]; t != nil {
+		return t.url
+	}
+	return ""
+}
+
 func (q *QuickTunnels) status() map[string]QuickStatus {
 	var enabled map[string]bool
 	q.app.getSettingJSON("quick_tunnels", &enabled)

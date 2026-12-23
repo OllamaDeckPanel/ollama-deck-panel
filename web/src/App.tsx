@@ -1,32 +1,34 @@
-import React, { useEffect, useState } from 'react'
+import React, { lazy, Suspense, useEffect, useState } from 'react'
 import { get, post, ApiError } from './api'
 import { Field, ErrorBox, useToast } from './ui'
-import Overview from './pages/Overview'
 import Models from './pages/Models'
 import Keys from './pages/Keys'
-import Access from './pages/Access'
-import Tunnel from './pages/Tunnel'
 import Home from './pages/Home'
-import Products from './pages/Products'
 import Usage from './pages/Usage'
-import OllamaPage from './pages/Ollama'
-import Users from './pages/Users'
-import Settings from './pages/Settings'
 import Playground from './pages/Playground'
-import Monitor from './pages/Monitor'
-import Devices from './pages/Devices'
 import Rank from './pages/Rank'
-import ModelRoutes from './pages/ModelRoutes'
-import Files from './pages/Files'
-import Procs from './pages/Procs'
-import Security from './pages/Security'
 import Telegram from './pages/Telegram'
 import Account from './pages/Account'
 import Billing from './pages/Billing'
-import Commercial from './pages/Commercial'
 import Legal from './pages/Legal'
 import { AuthScreen, OnboardScreen, ResetScreen, VerifyScreen } from './pages/Auth'
 import { t, useLang, setLang, matchLang } from './i18n'
+
+// management pages are separate files under assets/admin/, which the customer domain does not serve
+const Products = lazy(() => import('./pages/Products'))
+const Tunnel = lazy(() => import('./pages/Tunnel'))
+const Access = lazy(() => import('./pages/Access'))
+const OllamaPage = lazy(() => import('./pages/Ollama'))
+const Users = lazy(() => import('./pages/Users'))
+const Settings = lazy(() => import('./pages/Settings'))
+const Monitor = lazy(() => import('./pages/Monitor'))
+const Devices = lazy(() => import('./pages/Devices'))
+const ModelRoutes = lazy(() => import('./pages/ModelRoutes'))
+const Files = lazy(() => import('./pages/Files'))
+const Procs = lazy(() => import('./pages/Procs'))
+const Security = lazy(() => import('./pages/Security'))
+const Commercial = lazy(() => import('./pages/Commercial'))
+const Overview = lazy(() => import('./pages/Overview'))
 
 export type Me = { id: number; username: string; role: 'admin' | 'user'; system_prompt?: string; allowed_models?: string[]; totp_enabled?: boolean }
 
@@ -72,6 +74,7 @@ export default function App() {
   const [version, setVersion] = useState('')
   const [brand, setBrand] = useState<Brand>(defaultBrand)
   const [page, go] = useHash()
+  const [userURL, setUserURL] = useState('')
   const [navOpen, setNavOpen] = useState(false)
   const [account, setAccount] = useState<any>(null)
   useLang()
@@ -80,6 +83,10 @@ export default function App() {
     try {
       const s = await get('/setup/status')
       if (s.brand) { setBrand(s.brand); applyBrand(s.brand) }
+      // old links to customer pages on what is now the admin domain
+      const at = location.hash.replace(/^#\/?/, '').split(/[?/]/)[0]
+      if (s.site === 'admin' && s.user_url && ['signup', 'verify', 'billing'].includes(at)) { location.replace(s.user_url + '/' + location.hash); return }
+      setUserURL(s.user_url || '')
       if (s.needs_setup) { setState('setup'); return }
       const u = await get<Me>('/auth/me')
       const ac = await get('/account').catch(() => null)
@@ -107,7 +114,7 @@ export default function App() {
   if (page === 'verify') return <VerifyScreen brand={brand} />
   if (page === 'reset') return <ResetScreen brand={brand} />
   if (state === 'setup') return <SetupScreen onDone={check} brand={brand} />
-  if (state === 'login' || !me) return <AuthScreen onDone={check} brand={brand} initial={page === 'signup' ? 'signup' : 'login'} />
+  if (state === 'login' || !me) return <AuthScreen onDone={check} brand={brand} userURL={userURL} initial={page === 'signup' ? 'signup' : 'login'} />
   if (account && (account.needs_onboarding || account.needs_terms)) return <OnboardScreen brand={brand} account={account} onDone={check} />
 
   const isAdmin = me.role === 'admin'
@@ -163,7 +170,7 @@ export default function App() {
       <main>
         <button className="menu-btn ghost" onClick={() => setNavOpen(!navOpen)}>☰</button>
         {account?.source && account.email && !account.email_verified && <VerifyBanner email={account.email} />}
-        {pages[current]}
+        <Suspense fallback={<div className="muted">{t('common.loading')}</div>}>{pages[current]}</Suspense>
       </main>
     </div>
   )

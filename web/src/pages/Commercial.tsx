@@ -78,7 +78,7 @@ function PortalSettings({ part }: { part: string }) {
         <h3>用户端</h3>
         <label className="check-line"><input type="checkbox" checked={c.signup_enabled} onChange={e => set('signup_enabled', e.target.checked)} /><span><b>开放注册</b>（关闭时只有管理员创建的用户能登录；已注册的客户不受影响）</span></label>
         <label className="check-line"><input type="checkbox" checked={c.email_signup} onChange={e => set('email_signup', e.target.checked)} /><span>允许邮箱注册（需要先配置邮件，否则只显示第三方登录）</span></label>
-        <Field label="对外地址" hint="邮件链接和第三方登录回调用的地址，例如 https://ai.example.com 。留空时用当前访问的地址。"><input value={c.public_url} onChange={e => set('public_url', e.target.value)} placeholder="https://" /></Field>
+        <Field label="对外地址" hint="邮件链接和第三方登录回调用的地址，例如 https://ai.example.com 。留空时用当前访问的地址。后台和用户端分离后必须是用户端域名，会自动填好。"><input value={c.public_url} onChange={e => set('public_url', e.target.value)} placeholder="https://" /></Field>
         <Field label="禁止的国家 / 地区（ISO 代码，空格分隔）" hint={<>默认 CN（暂不面向中国大陆）以及受全面制裁的 CU IR KP SY。注册、第三方登录、购买、企业申请都会检查用户选择的国家和 Cloudflare 识别的访问国家。当前：{c.blocked_text.split(/\s+/).filter(Boolean).map((x: string) => countryName(x.toUpperCase(), 'zh-CN')).join('、')}</>}>
           <input value={c.blocked_text} onChange={e => set('blocked_text', e.target.value)} />
         </Field>

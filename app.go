@@ -45,6 +45,8 @@ type App struct {
 	loginFail  sync.Map // ip -> *failInfo
 	auditMu    sync.Mutex
 	auditLast  string
+
+	siteCache siteCache
 }
 
 func NewApp(cfg *Config) (*App, error) {
@@ -178,6 +180,7 @@ func (a *App) getSetting(key string) string {
 
 func (a *App) setSetting(key, value string) error {
 	_, err := a.db.Exec(`INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	a.invalidateSites()
 	return err
 }
 

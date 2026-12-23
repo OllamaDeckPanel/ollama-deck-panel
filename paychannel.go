@@ -490,7 +490,8 @@ func (a *App) hPayReturn(w http.ResponseWriter, r *http.Request) {
 	} else if oid > 0 {
 		to += "?order=" + strconv.FormatInt(oid, 10)
 	}
-	http.Redirect(w, r, to, http.StatusSeeOther)
+	// a payment started before the domains were separated may come back to the old address
+	http.Redirect(w, r, a.customerBase()+to, http.StatusSeeOther)
 }
 
 // queryOrder asks the gateway about an order.
