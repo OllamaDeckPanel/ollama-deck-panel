@@ -51,6 +51,8 @@ const zhTW: Record<string, string> = {
   'nav.updates': '系統更新',
   'nav.billing': '購買與帳單',
   'nav.account': '帳戶',
+  'nav.search': '搜尋設定項目',
+  'nav.search_none': '沒有符合的設定項目',
 
   'auth.login': '登入',
   'auth.logging_in': '登入中…',

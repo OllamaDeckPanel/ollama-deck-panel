@@ -51,6 +51,8 @@ const ja: Record<string, string> = {
   'nav.updates': 'アップデート',
   'nav.billing': 'お支払い',
   'nav.account': 'アカウント',
+  'nav.search': '設定を検索',
+  'nav.search_none': '一致する設定がありません',
 
   'auth.login': 'ログイン',
   'auth.logging_in': 'ログイン中…',

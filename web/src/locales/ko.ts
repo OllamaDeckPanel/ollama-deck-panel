@@ -51,6 +51,8 @@ const ko: Record<string, string> = {
   'nav.updates': '업데이트',
   'nav.billing': '결제',
   'nav.account': '계정',
+  'nav.search': '설정 검색',
+  'nav.search_none': '일치하는 설정이 없습니다',
 
   'auth.login': '로그인',
   'auth.logging_in': '로그인 중…',

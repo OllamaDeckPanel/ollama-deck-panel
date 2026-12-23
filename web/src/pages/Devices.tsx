@@ -1,6 +1,7 @@
 import { lazy, Suspense, useState } from 'react'
 import { get, post, put, del, fmtBytes, fmtTime } from '../api'
 import { Badge, Copy, Empty, ErrorBox, Field, Modal, useLoad, useToast } from '../ui'
+import { useHashTab } from '../SettingsSearch'
 import { Tasks } from './Models'
 import Vast from './Vast'
 import SSHHarden from './SSHHarden'
@@ -20,7 +21,7 @@ function Bar({ label, value, text }: { label: string; value: number; text: strin
 }
 
 export default function Devices() {
-  const [tab, setTab] = useState(location.hash.includes('vast') ? 'vast' : 'list')
+  const [tab, setTab] = useHashTab(['list', 'vast'])
   return (
     <div>
       <div className="tabs">

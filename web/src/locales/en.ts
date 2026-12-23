@@ -51,6 +51,8 @@ const en: Record<string, string> = {
   'nav.updates': 'Updates',
   'nav.billing': 'Billing',
   'nav.account': 'Account',
+  'nav.search': 'Search settings',
+  'nav.search_none': 'No matching settings',
 
   'auth.login': 'Sign in',
   'auth.logging_in': 'Signing in…',

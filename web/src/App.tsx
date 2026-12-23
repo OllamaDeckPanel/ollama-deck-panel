@@ -13,6 +13,7 @@ import Billing from './pages/Billing'
 import Legal from './pages/Legal'
 import { AuthScreen, OnboardScreen, ResetScreen, VerifyScreen } from './pages/Auth'
 import { t, useLang, setLang, matchLang } from './i18n'
+import { SettingsSearch, useFindTarget } from './SettingsSearch'
 
 // management pages are separate files under assets/admin/, which the customer domain does not serve
 const Products = lazy(() => import('./pages/Products'))
@@ -84,6 +85,7 @@ export default function App() {
   const [account, setAccount] = useState<any>(null)
   const [newVersion, setNewVersion] = useState('') // newest OllamaDeck release, '' = up to date
   useLang()
+  useFindTarget(state === 'ready' && me?.role === 'admin')
 
   const check = async () => {
     try {
@@ -163,17 +165,20 @@ export default function App() {
     billing: <Billing />,
     account: <Account />,
   }
+  const menu = (
+    <nav>
+      {nav.map(n => (
+        <a key={n.id} className={current === n.id ? 'active' : ''} href={'#/' + n.id} onClick={() => setNavOpen(false)}>
+          <span className="nav-icon">{n.icon}</span>{n.label}{n.id === 'updates' && newVersion && <span className="nav-new">{newVersion}</span>}
+        </a>
+      ))}
+    </nav>
+  )
   return (
     <div className="layout">
       <aside className={'sidebar' + (navOpen ? ' open' : '')}>
         <div className="brand"><Logo brand={brand} /> {brand.name}</div>
-        <nav>
-          {nav.map(n => (
-            <a key={n.id} className={current === n.id ? 'active' : ''} href={'#/' + n.id} onClick={() => setNavOpen(false)}>
-              <span className="nav-icon">{n.icon}</span>{n.label}{n.id === 'updates' && newVersion && <span className="nav-new">{newVersion}</span>}
-            </a>
-          ))}
-        </nav>
+        {isAdmin ? <SettingsSearch nav={nav} onOpen={() => setNavOpen(false)} onFocusKey={() => setNavOpen(true)}>{menu}</SettingsSearch> : menu}
         <div className="sidebar-foot">
           <div>{account?.display_name || me.username} · {isAdmin ? t('common.admin') : t('common.user')}</div>
           <div className="row gap-s">
