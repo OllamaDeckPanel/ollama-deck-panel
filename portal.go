@@ -7,6 +7,7 @@ package main
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -146,8 +147,12 @@ func rateOK(key string, max int, window time.Duration) bool {
 		return false
 	}
 	rateHits.m[key] = append(list, now)
-	if len(rateHits.m) > 50000 { // crude bound
-		rateHits.m = map[string][]time.Time{}
+	if len(rateHits.m) > 50000 { // drop what has not been used lately, keep the active limits
+		for k, l := range rateHits.m {
+			if len(l) == 0 || now.Sub(l[len(l)-1]) > time.Hour {
+				delete(rateHits.m, k)
+			}
+		}
 	}
 	return true
 }
@@ -157,7 +162,7 @@ func writeCode(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg, "code": code})
 }
 
-var reEmail = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
+var reEmail = regexp.MustCompile(`^[^\s@<>()\[\]\\,;:"\x00-\x1f\x7f]+@[^\s@<>()\[\]\\,;:"\x00-\x1f\x7f]+\.[^\s@<>()\[\]\\,;:"\x00-\x1f\x7f]+$`)
 
 func normEmail(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
@@ -330,8 +335,12 @@ func (a *App) useEmailToken(tok, purpose string) (int64, string, bool) {
 }
 
 func (a *App) sendVerifyMail(r *http.Request, uid int64, email, locale string) error {
+	base, ok := a.linkBase(r)
+	if !ok {
+		return errNoLinkBase
+	}
 	tok := a.newEmailToken(uid, "verify", email, 48*time.Hour)
-	link := a.baseURL(r) + "/#/verify?token=" + url.QueryEscape(tok)
+	link := base + "/#/verify?token=" + url.QueryEscape(tok)
 	return a.sendTemplateMail(email, locale, "verify", link)
 }
 
@@ -419,7 +428,11 @@ func (a *App) hForgot(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Email, Locale string }
 	readJSON(r, &in)
 	email := normEmail(in.Email)
-	if !rateOK("forgot:"+panelIP(r), 5, time.Hour) || !rateOK("forgot:"+email, 3, time.Hour) {
+	if !reEmail.MatchString(email) || len(email) > 200 {
+		writeCode(w, 400, "bad_email", "邮箱格式不正确")
+		return
+	}
+	if !rateOK("forgot:"+failKey(panelIP(r)), 5, time.Hour) || !rateOK("forgot:"+email, 3, time.Hour) {
 		writeCode(w, 429, "rate_limited", "操作太频繁，请稍后再试")
 		return
 	}
@@ -427,16 +440,23 @@ func (a *App) hForgot(w http.ResponseWriter, r *http.Request) {
 		writeCode(w, 503, "mail_off", "邮件服务未配置，请联系管理员重置密码")
 		return
 	}
+	base, ok := a.linkBase(r)
+	if !ok {
+		log.Printf("password reset mail: %v", errNoLinkBase)
+		a.audit(nil, panelIP(r), "mail_failed", "", errNoLinkBase.Error())
+		writeCode(w, 503, "mail_off", "邮件服务未配置，请联系管理员重置密码")
+		return
+	}
 	var uid int64
 	var locale string
 	var disabled bool
 	// same answer whether or not the address exists
-	if reEmail.MatchString(email) && a.db.QueryRow(`SELECT id,locale,disabled FROM users WHERE email=?`, email).Scan(&uid, &locale, &disabled) == nil && !disabled {
+	if a.db.QueryRow(`SELECT id,locale,disabled FROM users WHERE email=?`, email).Scan(&uid, &locale, &disabled) == nil && !disabled {
 		if in.Locale != "" && locale == "" {
 			locale = normLocale(in.Locale)
 		}
 		tok := a.newEmailToken(uid, "reset", email, time.Hour)
-		go a.sendTemplateMail(email, locale, "reset", a.baseURL(r)+"/#/reset?token="+url.QueryEscape(tok))
+		go a.sendTemplateMail(email, locale, "reset", base+"/#/reset?token="+url.QueryEscape(tok))
 		a.audit(&User{ID: uid, Username: email}, panelIP(r), "password_reset_requested", email, nil)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -454,15 +474,31 @@ func (a *App) hReset(w http.ResponseWriter, r *http.Request) {
 		writeCode(w, 400, "bad_token", "链接无效或已过期")
 		return
 	}
+	var cur, source string
+	var verified bool
+	a.db.QueryRow(`SELECT email,email_verified,signup_source FROM users WHERE id=?`, uid).Scan(&cur, &verified, &source)
+	if cur != email {
+		writeCode(w, 400, "bad_token", "链接无效或已过期")
+		return
+	}
 	a.db.Exec(`UPDATE users SET password_hash=? WHERE id=?`, hashPassword(in.Password), uid)
 	a.db.Exec(`DELETE FROM sessions WHERE user_id=?`, uid)
-	var cur string
-	a.db.QueryRow(`SELECT email FROM users WHERE id=?`, uid).Scan(&cur)
-	if cur == email {
-		a.markVerified(uid) // they proved they own the inbox
+	if !verified && source != "" {
+		a.resetUnverified(uid, email)
 	}
+	a.clearFails(accountFailKey(email))
+	a.markVerified(uid) // they proved they own the inbox
 	a.audit(&User{ID: uid, Username: email}, panelIP(r), "password_reset", email, nil)
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// resetUnverified starts a self-registered account afresh when its address is confirmed through a
+// password reset for the first time: whatever was attached before that is not kept.
+func (a *App) resetUnverified(uid int64, email string) {
+	a.db.Exec(`DELETE FROM user_identities WHERE user_id=? AND email<>?`, uid, email)
+	a.db.Exec(`UPDATE api_keys SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL`, time.Now().Unix(), uid)
+	a.db.Exec(`DELETE FROM telegram_links WHERE user_id=?`, uid)
+	a.db.Exec(`UPDATE users SET totp_enabled=0, totp_secret_enc='', totp_last=0 WHERE id=?`, uid)
 }
 
 // ---------- signed-in: account ----------
@@ -561,8 +597,12 @@ func (a *App) hAccountSave(w http.ResponseWriter, r *http.Request) {
 		var cur, locale string
 		a.db.QueryRow(`SELECT email,locale FROM users WHERE id=?`, u.ID).Scan(&cur, &locale)
 		if e != cur {
-			if !reEmail.MatchString(e) {
+			if !reEmail.MatchString(e) || len(e) > 200 {
 				writeCode(w, 400, "bad_email", "邮箱格式不正确")
+				return
+			}
+			if !rateOK("email_change:"+strconv.FormatInt(u.ID, 10), 5, time.Hour) {
+				writeCode(w, 429, "rate_limited", "操作太频繁，请稍后再试")
 				return
 			}
 			if !a.portal().mailReady() {
@@ -576,6 +616,7 @@ func (a *App) hAccountSave(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			a.db.Exec(`UPDATE users SET email=?, email_verified=0 WHERE id=?`, e, u.ID)
+			a.db.Exec(`DELETE FROM email_tokens WHERE user_id=?`, u.ID) // links sent to the old address
 			invalidatePlanCache(u.ID)
 			a.sendVerifyMail(r, u.ID, e, locale)
 			a.audit(u, panelIP(r), "email_change", e, map[string]string{"old": cur})

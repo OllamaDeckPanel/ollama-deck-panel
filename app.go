@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -42,7 +43,8 @@ type App struct {
 	direct     *DirectServer
 	limiter    *Limiter
 	acl        *ACLCache
-	loginFail  sync.Map // ip -> *failInfo
+	loginFail  sync.Map // failKey -> *failInfo
+	failSeen   atomic.Int64
 	auditMu    sync.Mutex
 	auditLast  string
 }
@@ -150,7 +152,9 @@ func randString(n int) string {
 func hashPassword(pw string) string {
 	salt := make([]byte, 16)
 	rand.Read(salt)
+	pwSlots <- struct{}{}
 	h := argon2.IDKey([]byte(pw), salt, 2, 64*1024, 2, 32)
+	<-pwSlots
 	return fmt.Sprintf("argon2id$%s$%s", base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(h))
 }
 
@@ -164,7 +168,9 @@ func checkPassword(hash, pw string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
+	pwSlots <- struct{}{}
 	got := argon2.IDKey([]byte(pw), salt, 2, 64*1024, 2, 32)
+	<-pwSlots
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 

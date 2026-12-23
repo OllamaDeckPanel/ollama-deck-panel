@@ -104,6 +104,7 @@ func isHTTPS(r *http.Request) bool {
 type failInfo struct {
 	mu    sync.Mutex
 	count int
+	last  time.Time
 	until time.Time
 }
 
@@ -300,11 +301,18 @@ func (a *App) panelHandler() http.Handler {
 	return securityHeaders(mux)
 }
 
+// panelCSP: scripts only from the panel itself; pages may post to payment gateways (https) but
+// not be framed. Pictures come from the panel, uploads and data URLs, never from other sites.
+const panelCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; " +
+	"font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self' https:"
+
 func securityHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set("Content-Security-Policy", panelCSP)
 		h.ServeHTTP(w, r)
 	})
 }
@@ -426,6 +434,10 @@ func (a *App) hSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "已经初始化过了")
 		return
 	}
+	if a.loginBlocked(panelIP(r)) {
+		writeErr(w, 429, "失败次数过多，请稍后再试")
+		return
+	}
 	if !a.checkSetupCode(in.Code) {
 		a.recordLoginFail(panelIP(r))
 		writeErr(w, 403, "初始化码错误（在服务器上运行 sudo ollamadeck setup-code 查看）")
@@ -447,27 +459,9 @@ func (a *App) hSetup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-func (a *App) loginBlocked(ip string) bool {
-	v, ok := a.loginFail.Load(ip)
-	if !ok {
-		return false
-	}
-	f := v.(*failInfo)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return time.Now().Before(f.until)
-}
+func (a *App) loginBlocked(ip string) bool { return a.attemptsBlocked(ip) }
 
-func (a *App) recordLoginFail(ip string) {
-	v, _ := a.loginFail.LoadOrStore(ip, &failInfo{})
-	f := v.(*failInfo)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.count++
-	if f.count >= 5 {
-		f.until = time.Now().Add(time.Duration(f.count-4) * 2 * time.Minute)
-	}
-}
+func (a *App) recordLoginFail(ip string) { a.recordFail(ip, maxFailsIP) }
 
 func (a *App) hLogin(w http.ResponseWriter, r *http.Request) {
 	ip := panelIP(r)
@@ -486,13 +480,20 @@ func (a *App) hLogin(w http.ResponseWriter, r *http.Request) {
 	// customers sign in with their email; it is also their username unless they came from OAuth
 	err := a.db.QueryRow(`SELECT id,password_hash,disabled FROM users WHERE username=? OR (email<>'' AND email=?) ORDER BY CASE WHEN username=? THEN 0 ELSE 1 END LIMIT 1`,
 		strings.TrimSpace(in.Username), normEmail(in.Username), strings.TrimSpace(in.Username)).Scan(&id, &hash, &disabled)
-	if err != nil || disabled || !checkPassword(hash, in.Password) {
+	acct := accountFailKey(in.Username)
+	if a.attemptsBlocked(acct) && !(err == nil && a.knownLoginIP(id, ip)) {
+		writeErr(w, 429, "失败次数过多，请稍后再试")
+		return
+	}
+	if ok := checkPasswordOrDummy(err == nil, hash, in.Password); !ok || disabled {
 		a.recordLoginFail(ip)
-		a.audit(nil, ip, "login_failed", in.Username, nil)
+		a.recordFail(acct, maxFailsAccount)
+		a.audit(nil, ip, "login_failed", clip(in.Username, 200), nil)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
-	a.loginFail.Delete(ip)
+	a.clearFails(ip)
+	a.clearFails(acct)
 	a.newSession(w, r, id)
 	a.audit(&User{ID: id, Username: in.Username}, ip, "login", in.Username, nil)
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -519,7 +520,13 @@ func (a *App) hChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	var hash string
 	a.db.QueryRow(`SELECT password_hash FROM users WHERE id=?`, u.ID).Scan(&hash)
+	pwKey := "pw:" + strconv.FormatInt(u.ID, 10)
+	if a.attemptsBlocked(pwKey) {
+		writeErr(w, 429, "失败次数过多，请稍后再试")
+		return
+	}
 	if !checkPassword(hash, in.Old) {
+		a.recordFail(pwKey, maxFailsIP)
 		writeErr(w, 400, "原密码错误")
 		return
 	}

@@ -36,7 +36,7 @@ func classifyPath(method, p string) string {
 	if strings.HasPrefix(p, "/v1/models/") {
 		return "read"
 	}
-	if strings.HasPrefix(p, "/api/blobs/") {
+	if reBlobPath.MatchString(p) {
 		return "models:write"
 	}
 	return ""
@@ -89,6 +89,7 @@ func (a *App) writeReqLog(l *reqLog) {
 		keyName = "(局域网免 Key)"
 	}
 	lat := time.Since(l.ts).Milliseconds()
+	l.method, l.path, l.model, l.errMsg = clip(l.method, 20), clip(l.path, 200), clip(l.model, 300), clip(l.errMsg, 2000)
 	_, err := a.db.Exec(`INSERT INTO request_logs(ts,api_key_id,key_name,client_ip,entry,method,path,model,status,latency_ms,prompt_tokens,completion_tokens,error,device_id,upstream_model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		l.ts.Unix(), keyID, keyName, l.ip, l.entry, l.method, l.path, l.model, l.status, lat, l.promptTok, l.complTok, l.errMsg, l.device, l.upstream)
 	if err != nil {
@@ -198,9 +199,11 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 				fail(403, "permission_denied", "此 Key "+why)
 				return
 			}
-			if err := a.planAllows(k.UserID); err != nil && classifyPath(r.Method, r.URL.Path) == "inference" {
-				fail(planStatus(err), "insufficient_quota", err.Error())
-				return
+			if sc := classifyPath(r.Method, r.URL.Path); sc == "inference" || sc == "embed" {
+				if err := a.planAllows(k.UserID); err != nil {
+					fail(planStatus(err), "insufficient_quota", err.Error())
+					return
+				}
 			}
 		}
 		// async jobs: submit / poll / cancel (only after the IP rules and the key were checked)
@@ -218,13 +221,21 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 			fail(403, "permission_denied", "此 Key 没有 "+scope+" 权限")
 			return
 		}
+		if !methodAllowed(r.Method, r.URL.Path) {
+			fail(405, "invalid_request_error", "这个接口不支持 "+clip(r.Method, 20)+" 方法")
+			return
+		}
 		// 4. model permission (read JSON body)
 		injectedUsage := false
 		viewer := a.keyViewer(key)
+		if scope == "models:write" && !viewer.admin { // the owner may have lost the role since
+			fail(403, "permission_denied", "只有管理员的 Key 可以管理模型")
+			return
+		}
 		var reqBody map[string]any // parsed JSON body, nil when there is none
 		hbk := hbNone
 		var bodyBytes []byte
-		if r.Body != nil && r.Method == http.MethodPost && !strings.HasPrefix(r.URL.Path, "/api/blobs/") {
+		if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead && !strings.HasPrefix(r.URL.Path, "/api/blobs/") {
 			body, err := io.ReadAll(io.LimitReader(r.Body, maxGatewayBody+1))
 			if err != nil {
 				fail(400, "invalid_request_error", "读取请求体失败")
@@ -236,60 +247,83 @@ func (a *App) gatewayHandler(entry string) http.Handler {
 			}
 			var m map[string]any
 			forceRewrite := false
-			if len(body) > 0 && json.Unmarshal(body, &m) == nil {
-				model, _ := m["model"].(string)
+			if err := json.Unmarshal(body, &m); err != nil || m == nil {
+				fail(400, "invalid_request_error", "请求体不是有效的 JSON 对象")
+				return
+			}
+			if f := oddField(m); f != "" {
+				fail(400, "invalid_request_error", "字段名大小写不正确: "+clip(f, 40))
+				return
+			}
+			model, _ := m["model"].(string)
+			if model == "" {
+				model, _ = m["name"].(string)
+			}
+			if model == "" && scope != "models:write" {
+				fail(400, "invalid_request_error", "缺少 model")
+				return
+			}
+			if scope == "models:write" {
+				for _, k := range []string{"source", "destination", "from"} {
+					if s, _ := m[k].(string); s != "" && !a.mayUse(viewer, s, "") {
+						fail(403, "permission_denied", "此 Key 或所属用户不允许使用模型 "+clip(s, 200))
+						return
+					}
+				}
+			}
+			if strings.EqualFold(model, "auto") && scope != "models:write" {
+				model = a.pickAuto(viewer, key, scope == "inference")
 				if model == "" {
-					model, _ = m["name"].(string)
-				}
-				if strings.EqualFold(model, "auto") && scope != "models:write" {
-					model = a.pickAuto(viewer, key, scope == "inference")
-					if model == "" {
-						fail(404, "model_not_found", "model=auto：没有可用的模型")
-						return
-					}
-					if _, has := m["model"]; has || m["name"] == nil {
-						m["model"] = model
-					} else {
-						m["name"] = model
-					}
-					forceRewrite = true
-				}
-				l.model = model
-				hbk = heartbeatKind(r.URL.Path, m)
-				if model != "" && scope != "models:write" {
-					switch err := a.checkModel(viewer, model); err {
-					case nil:
-					case errModelForbidden:
-						fail(403, "permission_denied", "此 Key 或所属用户不允许使用模型 "+model)
-						return
-					default:
-						fail(404, "model_not_found", "没有在线设备上有模型 "+model)
-						return
-					}
-				} else if model != "" && !a.mayUse(viewer, model, "") {
-					fail(403, "permission_denied", "此 Key 或所属用户不允许使用模型 "+model)
+					fail(404, "model_not_found", "model=auto：没有可用的模型")
 					return
 				}
-				reqBody = m
-				changed := forceRewrite
-				if key != nil {
-					if p := key.presetPrompt(); p != "" && applyPresetPrompt(r.URL.Path, m, p) {
-						changed = true
-					}
+				if _, has := m["model"]; has || m["name"] == nil {
+					m["model"] = model
+				} else {
+					m["name"] = model
 				}
-				// ask Ollama for usage in OpenAI streams so we can count tokens
-				if r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/completions" {
-					if s, _ := m["stream"].(bool); s {
-						if _, has := m["stream_options"]; !has {
-							m["stream_options"] = map[string]any{"include_usage": true}
-							changed = true
-							injectedUsage = true
+				forceRewrite = true
+			}
+			l.model = model
+			hbk = heartbeatKind(r.URL.Path, m)
+			if model != "" && scope != "models:write" {
+				switch err := a.checkModel(viewer, model); err {
+				case nil:
+				case errModelForbidden:
+					fail(403, "permission_denied", "此 Key 或所属用户不允许使用模型 "+model)
+					return
+				default:
+					fail(404, "model_not_found", "没有在线设备上有模型 "+model)
+					return
+				}
+			} else if model != "" && !a.mayUse(viewer, model, "") {
+				fail(403, "permission_denied", "此 Key 或所属用户不允许使用模型 "+model)
+				return
+			}
+			reqBody = m
+			changed := forceRewrite
+			if key != nil {
+				if p := key.presetPrompt(); p != "" && applyPresetPrompt(r.URL.Path, m, p) {
+					changed = true
+				}
+			}
+			// ask Ollama for usage in OpenAI streams so we can count tokens
+			if r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/completions" {
+				if s, _ := m["stream"].(bool); s {
+					so, _ := m["stream_options"].(map[string]any)
+					if on, _ := so["include_usage"].(bool); !on {
+						if so == nil {
+							so = map[string]any{}
 						}
+						so["include_usage"] = true
+						m["stream_options"] = so
+						changed = true
+						injectedUsage = true
 					}
 				}
-				if changed {
-					body, _ = json.Marshal(m)
-				}
+			}
+			if changed {
+				body, _ = json.Marshal(m)
 			}
 			bodyBytes = body
 			r.ContentLength = int64(len(body))

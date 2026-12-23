@@ -580,7 +580,7 @@ func (a *App) hBackupDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", "attachment; filename="+filepath.Base(key))
+	w.Header().Set("Content-Disposition", attachment(key))
 	w.Write(b)
 }
 
@@ -607,6 +607,10 @@ func (a *App) hBackupRestore(w http.ResponseWriter, r *http.Request) {
 	c, err := a.s3(s)
 	if err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	if !strings.HasPrefix(in.Key, s.Prefix) || strings.Contains(in.Key, "..") {
+		writeErr(w, 400, "路径错误")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Minute)

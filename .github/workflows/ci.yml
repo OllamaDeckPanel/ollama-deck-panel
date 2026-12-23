@@ -16,5 +16,6 @@ jobs:
           node-version: 20
       - run: cd web && npm ci --no-audit --no-fund && npm run build
       - run: go vet ./...
+      - run: go test ./...
       - run: CGO_ENABLED=0 go build -o /tmp/ollamadeck .
       - run: bash -n scripts/install.sh

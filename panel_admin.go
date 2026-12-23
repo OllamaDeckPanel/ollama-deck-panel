@@ -62,11 +62,7 @@ func (a *App) hCreateKey(w http.ResponseWriter, r *http.Request) {
 	}
 	// creating a key always needs a fresh Google Authenticator code
 	if err := a.verifyTOTP(r, u, in.TOTPCode); err != nil {
-		code := 400
-		if err == errTOTPNeedSetup {
-			code = 428
-		}
-		writeJSON(w, code, map[string]any{"error": err.Error(), "code": totpErrCode(err), "need_totp": true, "totp_enabled": err != errTOTPNeedSetup})
+		writeJSON(w, totpErrStatus(err), map[string]any{"error": err.Error(), "code": totpErrCode(err), "need_totp": true, "totp_enabled": err != errTOTPNeedSetup})
 		return
 	}
 	owner := u.ID
@@ -160,7 +156,7 @@ func (a *App) hRevealKey(w http.ResponseWriter, r *http.Request) {
 	}
 	readJSON(r, &in)
 	if err := a.verifyTOTP(r, u, in.Code); err != nil {
-		writeCode(w, 400, totpErrCode(err), err.Error())
+		writeCode(w, totpErrStatus(err), totpErrCode(err), err.Error())
 		return
 	}
 	var enc string
