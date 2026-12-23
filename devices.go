@@ -788,6 +788,8 @@ type ModelEntry struct {
 	Name         string   `json:"name"`
 	Title        string   `json:"title,omitempty"`
 	Description  string   `json:"description,omitempty"`
+	Kinds        []string `json:"kinds"`
+	Icon         string   `json:"icon,omitempty"`
 	Route        bool     `json:"route,omitempty"` // a model route, not a real model
 	Size         float64  `json:"size"`
 	Family       string   `json:"family"`
@@ -862,6 +864,7 @@ func (a *App) allModels(groupFilter []int64) []*ModelEntry {
 	out := make([]*ModelEntry, 0, len(by))
 	for k, e := range by {
 		m := meta[k]
+		e.Kinds = detectKinds(e.Name, e.Capabilities)
 		e.Weight = 1
 		if m.Weight > 0 {
 			e.Weight = m.Weight

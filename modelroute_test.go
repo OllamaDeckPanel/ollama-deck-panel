@@ -368,3 +368,62 @@ func TestRouteValidationSuggestEdge(t *testing.T) {
 		t.Fatalf("%+v", rs[0].Members)
 	}
 }
+
+func TestKindsAndAutoChat(t *testing.T) {
+	for _, c := range []struct {
+		name, caps, want string
+	}{
+		{"qwen3:8b", "completion,tools,thinking", "chat,reasoning"},
+		{"qwen2.5vl:7b", "completion,vision", "vision,video,chat"},
+		{"gemma3:4b", "completion,vision", "vision,chat"},
+		{"qwen3-coder:30b", "completion,tools", "code,chat"},
+		{"bge-m3", "embedding", "embed"},
+		{"x/flux2-klein", "image", "image"},
+		{"bge-m3", "", "embed"},
+		{"deepseek-r1:7b", "", "chat,reasoning"},
+	} {
+		var caps []string
+		if c.caps != "" {
+			caps = strings.Split(c.caps, ",")
+		}
+		if got := strings.Join(detectKinds(c.name, caps), ","); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
+	}
+	e := newRouteEnv(t)
+	addFakeDevice(t, e.app, "a", "qwen3:8b", "qwen3-coder:30b", "gemma3:4b")
+	e.app.devices.mu.Lock()
+	for _, st := range e.app.devices.status {
+		for _, tag := range st.Tags {
+			if tag["name"] == "gemma3:4b" {
+				tag["capabilities"] = []any{"completion", "vision"}
+			}
+		}
+	}
+	e.app.devices.mu.Unlock()
+	rt := &ModelRoute{Name: "eyes", Icon: "🚀", RealNames: realBlock, Members: []RouteMember{{Model: "gemma3:4b"}}}
+	e.set(t, rt)
+	v := e.app.userViewer(&User{ID: e.uid, Role: "user"})
+	order := []string{"qwen3:8b"}
+	for need, want := range map[string]string{"": "qwen3:8b", "code": "qwen3-coder:30b", "vision": "eyes"} {
+		if got := e.app.autoChatModel(v, order, need); got != want {
+			t.Errorf("%q: %s, want %s", need, got, want)
+		}
+	}
+	for _, m := range e.app.visibleModels(v) {
+		if m.Name == "eyes" && (m.Icon != "🚀" || strings.Join(m.Kinds, ",") != "vision,chat") {
+			t.Errorf("%+v", m)
+		}
+	}
+	rt.Kinds = []string{"video", "chat"}
+	e.set(t, rt)
+	if got := e.app.routeEntry(v, rt, e.app.allModels(nil), ModelMeta{}).Kinds; strings.Join(got, ",") != "video,chat" {
+		t.Error(got)
+	}
+	if e.app.validRoute(&ModelRoute{Name: "z", Kinds: []string{"nope"}, Members: rt.Members}, nil) == nil {
+		t.Error("unknown kind accepted")
+	}
+	if n := chatNeeds([]map[string]any{{"role": "user", "content": "see ```x```"}}); n != "code" {
+		t.Error(n)
+	}
+}

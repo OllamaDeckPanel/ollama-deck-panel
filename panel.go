@@ -1271,7 +1271,14 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		msgs = append(msgs, out)
 	}
 	u := currentUser(r)
-	picks, rt, perr := a.pickModel(a.userViewer(u), in.Model)
+	viewer := a.userViewer(u)
+	if strings.EqualFold(in.Model, "auto") {
+		if in.Model = a.autoChatModel(viewer, a.userModelOrder(u), chatNeeds(msgs)); in.Model == "" {
+			writeErr(w, 404, "没有能处理这条消息的模型")
+			return
+		}
+	}
+	picks, rt, perr := a.pickModel(viewer, in.Model)
 	if errors.Is(perr, errModelForbidden) {
 		writeErr(w, 403, "你的账号没有使用模型 "+in.Model+" 的权限")
 		return
@@ -1347,6 +1354,7 @@ func (a *App) hPlayground(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("X-OllamaDeck-Device", url.QueryEscape(used.dev.Name))
+	w.Header().Set("X-OllamaDeck-Model", url.QueryEscape(logModel))
 	defer resp.Body.Close()
 	var nu ndjsonUsage
 	status := resp.StatusCode

@@ -4,6 +4,7 @@ import { get, post, put, del, fmtTime } from '../api'
 import { Badge, Empty, ErrorBox, Modal, useLoad, useToast } from '../ui'
 import Markdown from './Markdown'
 import type { Me } from '../App'
+import { KINDS, KindIcons, kindIcon, modelIcon } from './ModelKind'
 
 // images: full-size base64 (no data: prefix) sent to the model; thumbs: small data URLs for display
 type Msg = { role: 'user' | 'assistant' | 'system'; content: string; thinking?: string; stats?: string; images?: string[]; thumbs?: string[]; note?: string }
@@ -84,8 +85,6 @@ export function canChat(m: any) {
   return !/(^|[-_/:])(embed|embedding|bge|minilm)/i.test(m.name)
 }
 
-const CAP: Record<string, string> = { completion: '文字对话', vision: '看图', tools: '工具调用', thinking: '思考', embedding: '向量', insert: '补全', image: '生成图片' }
-
 export default function Playground({ me }: { me: Me }) {
   const toast = useToast()
   const models = useLoad(() => get('/models/all'), [])
@@ -94,6 +93,7 @@ export default function Playground({ me }: { me: Me }) {
   if (mem && mem.uid !== me.id) mem = null
   const [mode, setMode] = useState<'chat' | 'embed'>('chat')
   const [model, setModel] = useState<string>(saved.model || '')
+  const [kind, setKind] = useState('')
   const [system, setSystem] = useState<string>(saved.system || '')
   const [think, setThink] = useState<string>(saved.think || 'default')
   const [convId, setConvIdRaw] = useState<number>(mem?.convId || 0)
@@ -121,10 +121,19 @@ export default function Playground({ me }: { me: Me }) {
   const all = models.data?.models || []
   const list = all.filter(canChat)
   const embedModels = all.filter((x: any) => !canChat(x))
-  const m = list.find((x: any) => x.name === model) ? model : list[0]?.name || ''
+  // 'auto' lets the server choose by content; it is also the default when there is a choice
+  const auto = list.length > 1 && (model === 'auto' || !list.find((x: any) => x.name === model))
+  const m = auto ? 'auto' : list.find((x: any) => x.name === model) ? model : list[0]?.name || ''
+  const kinds = KINDS.map(k => k[0]).filter(k => list.some((x: any) => x.kinds?.includes(k)))
+  const shown = kind && kinds.includes(kind) ? list.filter((x: any) => x.kinds?.includes(kind)) : list
+  const pickKind = (k: string) => {
+    setKind(k)
+    const l = list.filter((x: any) => !k || x.kinds?.includes(k))
+    if (k && l.length && !l.find((x: any) => x.name === m)) setModel(l[0].name)
+  }
   const cur = list.find((x: any) => x.name === m)
-  const vision = isVision(cur)
   const visionModels = list.filter(isVision).map((x: any) => x.name)
+  const vision = auto ? visionModels.length > 0 : isVision(cur)
 
   const addFiles = async (files: FileList | File[] | null) => {
     if (!files) return
@@ -140,7 +149,7 @@ export default function Playground({ me }: { me: Me }) {
     } catch (e: any) { setErr(e.message) } finally { setReading(false); if (fileRef.current) fileRef.current.value = '' }
   }
 
-  useEffect(() => { persist(me.id, { model: m, system, think, frames }) }, [m, system, think, frames])
+  useEffect(() => { if (list.length) persist(me.id, { model: m, system, think, frames }) }, [m, system, think, frames])
   useEffect(() => { chatRef.current?.scrollTo(0, chatRef.current.scrollHeight) }, [msgs])
   useEffect(() => () => abortRef.current?.abort(), [])
 
@@ -165,7 +174,7 @@ export default function Playground({ me }: { me: Me }) {
 
   const send = async () => {
     if ((!input.trim() && !atts.length) || !m || busy || reading) return
-    if (atts.length && !vision) { setErr(t('chat.need_vision', { m, list: visionModels.length ? ': ' + visionModels.join(', ') : ' (qwen2.5vl, gemma3, llava, minicpm-v…)' })); return }
+    if (atts.length && !vision) { setErr(t('chat.need_vision', { m: auto ? t('chat.auto') : m, list: visionModels.length ? ': ' + visionModels.join(', ') : ' (qwen2.5vl, gemma3, llava, minicpm-v…)' })); return }
     const notes = atts.filter(a => a.note).map(a => a.note)
     const text = input.trim() || (atts.some(a => a.kind === 'video') ? t('chat.describe_video') : t('chat.describe_image'))
     const userMsg: Msg = { role: 'user', content: text }
@@ -181,7 +190,7 @@ export default function Playground({ me }: { me: Me }) {
     abortRef.current = ac
     const started = performance.now()
     let firstTok = 0
-    let content = '', thinking = '', device = ''
+    let content = '', thinking = '', device = '', used = m
     let final: Msg[] = history
     try {
       const payload = (system ? [{ role: 'system', content: system }] : []).concat(history.map(({ role, content, images, note }) => {
@@ -200,6 +209,7 @@ export default function Playground({ me }: { me: Me }) {
         throw new Error(msg)
       }
       device = decodeURIComponent(res.headers.get('X-OllamaDeck-Device') || '')
+      used = decodeURIComponent(res.headers.get('X-OllamaDeck-Model') || '') || m
       const reader = res.body.getReader()
       const dec = new TextDecoder()
       let buf = ''
@@ -227,7 +237,7 @@ export default function Playground({ me }: { me: Me }) {
       if (fin) {
         const tps = fin.eval_count && fin.eval_duration ? (fin.eval_count / (fin.eval_duration / 1e9)).toFixed(1) : '-'
         const load = fin.load_duration > 1e9 ? t('chat.load', { s: (fin.load_duration / 1e9).toFixed(1) }) : ''
-        stats = `${m}${device ? ' @ ' + device : ''} · ` + t('chat.stats', { a: ((firstTok - started) / 1000).toFixed(1), b: ((performance.now() - started) / 1000).toFixed(1), n: fin.eval_count || 0, tps }) + load
+        stats = `${used}${device ? ' @ ' + device : ''} · ` + t('chat.stats', { a: ((firstTok - started) / 1000).toFixed(1), b: ((performance.now() - started) / 1000).toFixed(1), n: fin.eval_count || 0, tps }) + load
       }
       final = [...history, { role: 'assistant', content, thinking, stats }]
       setMsgs(final)
@@ -250,7 +260,7 @@ export default function Playground({ me }: { me: Me }) {
     try { await post('/chat/memories', { content: text.slice(0, 500) }); toast(t('chat.remembered')) } catch (e: any) { toast(e.message, 'err') }
   }
   const copyText = (t: string) => navigator.clipboard && window.isSecureContext ? navigator.clipboard.writeText(t) : Promise.resolve((() => { const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove() })())
-  const opt = (x: any) => `${x.title ? `${x.title}（${x.name}）` : x.name}${x.tps ? ` · ${x.tps.toFixed(1)} tok/s` : ''}${x.strengths ? ' · ' + x.strengths : ''}`
+  const opt = (x: any) => `${modelIcon(x)} ${x.title ? `${x.title}（${x.name}）` : x.name}${x.tps ? ` · ${x.tps.toFixed(1)} tok/s` : ''}${x.strengths ? ' · ' + x.strengths : ''}`
 
   return (
     <div>
@@ -279,10 +289,16 @@ export default function Playground({ me }: { me: Me }) {
           <div className="chat-top">
             <select className="model-pick" value={m} onChange={e => setModel(e.target.value)} disabled={busy}>
               {list.length === 0 && <option value="">{t('chat.no_models')}</option>}
-              {list.map((x: any) => <option key={x.name} value={x.name}>{opt(x)}</option>)}
+              {list.length > 1 && (!kind || auto) && <option value="auto">✨ {t('chat.auto')}</option>}
+              {shown.map((x: any) => <option key={x.name} value={x.name}>{opt(x)}</option>)}
             </select>
+            {kinds.length > 1 && <span className="row gap-s">
+              <button className={'ghost small' + (!kind ? ' active' : '')} aria-pressed={!kind} disabled={busy} onClick={() => pickKind('')}>{t('chat.all_kinds')}</button>
+              {kinds.map(k => <button key={k} className={'ghost small' + (kind === k ? ' active' : '')} aria-pressed={kind === k} aria-label={t('kind.' + k)} title={t('kind.' + k)} disabled={busy} onClick={() => pickKind(kind === k ? '' : k)}>{kindIcon(k)}</button>)}
+            </span>}
             {cur && <span className="row gap-s small">
-              {(cur.capabilities?.length ? cur.capabilities : ['completion']).filter((c: string) => c !== 'completion').map((c: string) => <span key={c} className={'badge ' + (c === 'vision' ? 'ok' : 'muted')}>{CAP[c] || c}</span>)}
+              <KindIcons kinds={cur.kinds} />
+              {cur.devices?.length > 1 && <span className="badge ok">{t('chat.n_devices', { n: cur.devices.length })}</span>}
               {cur.tps > 0 && <span className="badge info">{cur.tps.toFixed(1)} tok/s</span>}
             </span>}
             <span style={{ flex: 1 }} />
@@ -301,6 +317,7 @@ export default function Playground({ me }: { me: Me }) {
             </div>
             <textarea rows={2} placeholder={t('chat.system_ph')} value={system} onChange={e => setSystem(e.target.value)} />
             <div className="small muted">
+              {auto && <div>{t('chat.auto_note')}</div>}
               {cur?.strengths && <div>{t('chat.strengths', { s: cur.strengths })}</div>}
               {!vision && <div>{visionModels.length ? t('chat.text_only_switch', { m: visionModels.join(', ') }) : t('chat.text_only')}</div>}
               {embedModels.length > 0 && <div>{t('chat.embed_note', { m: embedModels.map((x: any) => x.name).join(', ') })}</div>}

@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 const (
@@ -44,6 +45,8 @@ type ModelRoute struct {
 	Name        string        `json:"name"`        // what callers put in "model"
 	Title       string        `json:"title"`       // label shown in the panel, optional
 	Description string        `json:"description"` // shown to users, optional
+	Kinds       []string      `json:"kinds"`       // what it is for; empty = detected
+	Icon        string        `json:"icon"`        // custom symbol; empty = the symbol of the first kind
 	Strategy    string        `json:"strategy"`    // fastest | least_busy | weighted | priority
 	RealNames   string        `json:"real_names"`  // show | hide | block
 	Enabled     bool          `json:"enabled"`
@@ -529,9 +532,10 @@ func (a *App) routeEntry(v modelViewer, rt *ModelRoute, entries []*ModelEntry, m
 				if e == nil {
 					first = x
 					e = &ModelEntry{Name: rt.Name, Title: rt.Title, Description: rt.Description, Route: true, Size: x.Size, Family: x.Family,
-						Params: x.Params, Quant: x.Quant, Capabilities: append([]string{}, x.Capabilities...)}
+						Params: x.Params, Quant: x.Quant, Capabilities: append([]string{}, x.Capabilities...), Kinds: append([]string{}, x.Kinds...), Icon: rt.Icon}
 				} else { // only promise what every member can do
 					e.Capabilities = intersect(e.Capabilities, x.Capabilities)
+					e.Kinds = intersect(e.Kinds, x.Kinds)
 				}
 				if i, ok := onDevice[d.ID]; ok {
 					e.Devices[i].TPS = max(e.Devices[i].TPS, d.TPS)
@@ -547,6 +551,11 @@ func (a *App) routeEntry(v modelViewer, rt *ModelRoute, entries []*ModelEntry, m
 	}
 	if e == nil {
 		return nil
+	}
+	if len(rt.Kinds) > 0 {
+		e.Kinds = rt.Kinds
+	} else if len(e.Kinds) == 0 {
+		e.Kinds = detectKinds("", e.Capabilities)
 	}
 	e.Weight = 1
 	if meta.Weight > 0 {
@@ -658,6 +667,15 @@ func (a *App) validRoute(r *ModelRoute, all modelRoutes) error {
 	if len([]rune(r.Title)) > 60 || len([]rune(r.Description)) > 300 {
 		return errors.New("显示名最多 60 字，说明最多 300 字")
 	}
+	kinds, ok := validKinds(r.Kinds)
+	if !ok {
+		return errors.New("未知的用途")
+	}
+	r.Kinds = kinds
+	r.Icon = strings.TrimSpace(r.Icon)
+	if len([]rune(r.Icon)) > 10 || strings.ContainsFunc(r.Icon, unicode.IsControl) {
+		return errors.New("符号太长，请用一个表情或一两个字")
+	}
 	for _, x := range all {
 		if x.ID != r.ID && normModel(x.Name) == normModel(r.Name) {
 			return errors.New("已经有同名的调配：" + x.Name)
@@ -729,6 +747,11 @@ type routeTarget struct {
 
 func (a *App) hModelRoutes(w http.ResponseWriter, r *http.Request) {
 	routes := a.modelRoutes()
+	entries := a.allModels(nil)
+	detected := map[string][]string{}
+	for _, e := range entries {
+		detected[e.Name] = e.Kinds
+	}
 	out := []map[string]any{}
 	admin := modelViewer{uid: currentUser(r).ID, admin: true}
 	for _, rt := range routes {
@@ -737,7 +760,11 @@ func (a *App) hModelRoutes(w http.ResponseWriter, r *http.Request) {
 		for _, c := range cs {
 			targets = append(targets, routeTarget{c, c.dev.ID, c.dev.Name, c.model})
 		}
-		out = append(out, map[string]any{"route": rt, "targets": targets})
+		kinds := rt.Kinds
+		if e := a.routeEntry(admin, rt, entries, ModelMeta{}); e != nil {
+			kinds = e.Kinds
+		}
+		out = append(out, map[string]any{"route": rt, "targets": targets, "kinds": orEmpty(kinds)})
 	}
 	devs, _ := a.devices.list()
 	dl := []map[string]any{}
@@ -745,7 +772,7 @@ func (a *App) hModelRoutes(w http.ResponseWriter, r *http.Request) {
 		st := a.devices.getStatus(d.ID)
 		dl = append(dl, map[string]any{"id": d.ID, "name": d.Name, "group": d.GroupName, "enabled": d.Enabled, "online": st.Online, "models": st.Models, "inflight": st.Inflight})
 	}
-	writeJSON(w, 200, map[string]any{"routes": out, "devices": dl, "suggestions": a.suggestRoutes(routes)})
+	writeJSON(w, 200, map[string]any{"routes": out, "devices": dl, "detected": detected, "suggestions": a.suggestRoutes(routes)})
 }
 
 func (a *App) hModelRouteSave(w http.ResponseWriter, r *http.Request) {

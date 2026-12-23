@@ -1,9 +1,11 @@
 import { useMemo, useState } from 'react'
 import { get, post, put, del } from '../api'
+import { t as tr } from '../i18n'
+import { KINDS, KindIcons } from './ModelKind'
 import { Badge, Copy, Empty, ErrorBox, Field, Modal, useLoad, useToast } from '../ui'
 
 type Member = { device_id: number; model: string; weight: number; max_inflight: number; enabled: boolean }
-type Route = { id: string; name: string; title: string; description: string; strategy: string; real_names: string; enabled: boolean; members: Member[] }
+type Route = { id: string; name: string; title: string; description: string; kinds: string[]; icon: string; strategy: string; real_names: string; enabled: boolean; members: Member[] }
 
 const STRATEGY: [string, string, string][] = [
   ['fastest', '最快优先', '按测速结果和当前负载选最快的设备（没测过速的排在后面，可到「模型排行 → 自动测试」测速）'],
@@ -17,14 +19,14 @@ const REAL: [string, string, string][] = [
   ['show', '两种名字都显示', '自定义名和真实名都能看到、都能调用'],
 ]
 const label = (l: [string, string, string][], v: string) => l.find(x => x[0] === v)?.[1] || v
-const blank = (): Route => ({ id: '', name: '', title: '', description: '', strategy: 'fastest', real_names: 'hide', enabled: true, members: [] })
+const blank = (): Route => ({ id: '', name: '', title: '', description: '', kinds: [], icon: '', strategy: 'fastest', real_names: 'hide', enabled: true, members: [] })
 
 export default function ModelRoutes() {
   const toast = useToast()
   const d = useLoad(() => get('/admin/model-routes'), [], 10000)
   const [edit, setEdit] = useState<Route | null>(null)
   if (!d.data) return <div><h1>模型调配</h1><ErrorBox error={d.error} /></div>
-  const routes: { route: Route; targets: any[] }[] = d.data.routes
+  const routes: { route: Route; targets: any[]; kinds: string[] }[] = d.data.routes
   const devices: any[] = d.data.devices
   const devName = (id: number) => id === 0 ? '所有设备' : devices.find(x => x.id === id)?.name || `已删除的设备 #${id}`
   const save = async (r: Route, msg: string) => { try { await put('/admin/model-routes/' + r.id, r); toast(msg); d.reload() } catch (e: any) { toast(e.message, 'err') } }
@@ -36,11 +38,11 @@ export default function ModelRoutes() {
         <p className="muted small">没有加入调配的模型仍按原名显示。同名模型装在多台设备上时，本来就会自动分配，不需要在这里设置。API、网页对话、Telegram 和直连入口都会使用这里的设置（直连入口只用那台设备自己的模型）。</p>
       </div>
       {routes.length === 0 && <div className="card"><Empty>还没有调配。点「新建」，或从下面的建议开始。</Empty></div>}
-      {routes.map(({ route: r, targets }) => (
+      {routes.map(({ route: r, targets, kinds }) => (
         <div className="card" key={r.id}>
           <div className="row between wrap">
             <div>
-              <b>{r.title || r.name}</b> <code>{r.name}</code> <Copy text={r.name} />{' '}
+              {r.icon ? r.icon + ' ' : ''}<KindIcons kinds={kinds} /><b>{r.title || r.name}</b> <code>{r.name}</code> <Copy text={r.name} />{' '}
               {!r.enabled ? <Badge>已停用</Badge> : targets.length ? <Badge kind="ok">{targets.length} 个可用</Badge> : <Badge kind="err">没有可用设备</Badge>}{' '}
               <Badge kind="info">{label(STRATEGY, r.strategy)}</Badge> <Badge>{label(REAL, r.real_names)}</Badge>
               {r.description && <div className="muted small">{r.description}</div>}
@@ -74,12 +76,12 @@ export default function ModelRoutes() {
           <td><button className="small" onClick={() => setEdit({ ...blank(), name: s.name, members: s.members.map((m: Member) => ({ ...m })) })}>用它新建</button></td>
         </tr>)}</tbody></table></div>
       </div>}
-      {edit && <Editor init={edit} devices={devices} onClose={ok => { setEdit(null); if (ok) { toast('已保存，立即生效'); d.reload() } }} />}
+      {edit && <Editor init={edit} devices={devices} detected={d.data.detected} onClose={ok => { setEdit(null); if (ok) { toast('已保存，立即生效'); d.reload() } }} />}
     </div>
   )
 }
 
-function Editor({ init, devices, onClose }: { init: Route; devices: any[]; onClose: (ok: boolean) => void }) {
+function Editor({ init, devices, detected, onClose }: { init: Route; devices: any[]; detected: Record<string, string[]>; onClose: (ok: boolean) => void }) {
   const [f, setF] = useState<Route>({ ...init, members: init.members.map(m => ({ ...m })) })
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
@@ -89,6 +91,15 @@ function Editor({ init, devices, onClose }: { init: Route; devices: any[]; onClo
     for (const d of devices) for (const m of d.models || []) (by[m] ||= []).push(d)
     return Object.entries(by).sort((a, b) => a[0].localeCompare(b[0]))
   }, [devices])
+  // same rule as the server: what every selected model can do
+  const autoKinds = useMemo(() => {
+    const l = f.members.filter(m => m.enabled).map(m => detected[m.model]).filter(Boolean)
+    if (!l.length) return []
+    const both = l.reduce((a, b) => a.filter(k => b.includes(k)))
+    return both.length ? both : ['chat']
+  }, [f.members, detected])
+  const kinds = f.kinds?.length ? f.kinds : autoKinds
+  const toggleKind = (k: string) => setF({ ...f, kinds: kinds.includes(k) ? kinds.filter(x => x !== k) : [...kinds, k] })
   const setM = (i: number, p: Partial<Member>) => setF({ ...f, members: f.members.map((m, j) => j === i ? { ...m, ...p } : m) })
   const move = (i: number, d: number) => { const l = [...f.members], j = i + d; if (j < 0 || j >= l.length) return; [l[i], l[j]] = [l[j], l[i]]; setF({ ...f, members: l }) }
   const addMember = (v: string) => {
@@ -111,6 +122,12 @@ function Editor({ init, devices, onClose }: { init: Route; devices: any[]; onClo
         <Field label="显示名（可选）" hint="面板里显示给用户的名字，可以用中文和空格"><input value={f.title} onChange={e => setF({ ...f, title: e.target.value })} placeholder="专业对话模型" /></Field>
       </div>
       <Field label="说明（可选）" hint="显示给用户，例如擅长什么"><input value={f.description} onChange={e => setF({ ...f, description: e.target.value })} /></Field>
+      <div className="field">
+        <span className="field-label">用途 {f.kinds?.length ? <button className="ghost small" onClick={() => setF({ ...f, kinds: [] })}>恢复自动识别</button> : <Badge kind="info">自动识别</Badge>}</span>
+        <div className="row gap-s wrap">{KINDS.map(([k, ic]) => <button key={k} aria-pressed={kinds.includes(k)} className={'small' + (kinds.includes(k) ? ' primary' : '')} onClick={() => toggleKind(k)}>{ic} {tr('kind.' + k)}</button>)}</div>
+        <span className="hint">先选模型会自动识别，点一下可以改。用途只决定显示的符号和对话页的筛选，不会让模型多出它没有的能力。</span>
+      </div>
+      <Field label="自定义符号（可选）" hint="显示在模型名前面，可以填一个表情或一两个字；留空就用用途的符号"><input style={{ width: 120 }} maxLength={16} value={f.icon || ''} onChange={e => setF({ ...f, icon: e.target.value })} placeholder="🚀" /></Field>
       <Field label="由哪些模型来回答">
         <select value={add} onChange={e => addMember(e.target.value)}>
           <option value="">＋ 添加模型…</option>

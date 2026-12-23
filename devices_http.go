@@ -71,6 +71,7 @@ func (a *App) hModelsAll(w http.ResponseWriter, r *http.Request) {
 		for k, v := range e.Raw {
 			m[k] = v
 		}
+		m["kinds"], m["icon"] = e.Kinds, e.Icon
 		if e.Route {
 			m["route"], m["title"], m["description"] = true, e.Title, e.Description
 		}
