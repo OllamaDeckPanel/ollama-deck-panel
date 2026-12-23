@@ -96,7 +96,7 @@ export default function Usage({ me }: { me: Me }) {
                 <tr key={l.id}>
                   <td className="small">{fmtTime(l.ts)}</td><td className="small">{l.key || '-'}</td><td className="small">{l.ip}</td>
                   <td className="small">{({ tunnel: t('usage.entry_tunnel'), lan: t('usage.entry_lan'), web: t('usage.entry_web'), telegram: 'Telegram', edge: t('usage.entry_edge') } as any)[l.entry] || l.entry}</td>
-                  <td className="small"><code>{l.method} {l.path}</code></td><td className="small">{l.model}</td>
+                  <td className="small"><code>{l.method} {l.path}</code></td><td className="small">{l.model}{l.upstream && <div className="muted">→ {l.upstream}</div>}{l.device && <div className="muted">@ {l.device}</div>}</td>
                   <td>{l.status < 400 ? <Badge kind="ok">{l.status}</Badge> : <Badge kind="err">{l.status}</Badge>}{l.error && <div className="err-text small">{l.error}</div>}</td>
                   <td className="num small">{(l.latency_ms / 1000).toFixed(1)}s</td>
                   <td className="num small">{l.prompt_tokens} / {l.completion_tokens}</td>

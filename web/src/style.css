@@ -257,7 +257,7 @@ label.block { display: block; margin: 6px 0; }
 .send-btn { width: 34px; height: 34px; border-radius: 50%; border: 0; background: var(--primary); color: #fff; font-size: 18px; font-weight: 700; cursor: pointer; padding: 0; }
 .send-btn:disabled { opacity: .35; cursor: default; } .send-btn.stop { background: var(--text); font-size: 12px; }
 .chat-layout > .card:first-child { position: sticky; top: 16px; }
-@media (max-width: 860px) { .chat-main { height: calc(100vh - 90px); } .chat-layout > .card:first-child { position: static; } }
+@media (max-width: 860px) { .chat-layout { grid-template-columns: minmax(0, 1fr); } .chat-main { height: calc(100vh - 90px); } .chat-layout > .card:first-child { position: static; } }
 /* customer portal */
 .auth-lang { position: absolute; top: 14px; right: 16px; }
 .auth-lang select { width: auto; }

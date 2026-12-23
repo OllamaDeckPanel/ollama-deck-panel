@@ -142,7 +142,7 @@ function KeyEditor({ me, k, onClose, onSaved }: { me: Me; k: any; onClose: () =>
             {!allModels && (
               <div className="checks scroll">
                 {(models.data?.models || []).map((m: any) => (
-                  <label key={m.name}><input type="checkbox" checked={selModels.includes(m.name)} onChange={() => setSelModels(toggle(selModels, m.name))} /> {m.name}</label>
+                  <label key={m.name}><input type="checkbox" checked={selModels.includes(m.name)} onChange={() => setSelModels(toggle(selModels, m.name))} /> {m.name}{m.title && <span className="muted"> · {m.title}</span>}</label>
                 ))}
               </div>
             )}

@@ -36,6 +36,7 @@ const ja: Record<string, string> = {
   'nav.files': 'ファイル',
   'nav.security': 'セキュリティ',
   'nav.models': 'モデル',
+  'nav.routes': 'モデル割り当て',
   'nav.rank': 'モデルランキング',
   'nav.telegram': 'Telegram',
   'nav.keys': 'API キー',

@@ -36,6 +36,7 @@ const en: Record<string, string> = {
   'nav.files': 'Files',
   'nav.security': 'Security',
   'nav.models': 'Models',
+  'nav.routes': 'Model routing',
   'nav.rank': 'Model ranking',
   'nav.telegram': 'Telegram',
   'nav.keys': 'API keys',

@@ -38,6 +38,7 @@ type App struct {
 	edge       edgeState
 	tgate      tunnelGate
 	aliases    aliasSet
+	cool       coolMap
 	direct     *DirectServer
 	limiter    *Limiter
 	acl        *ACLCache
