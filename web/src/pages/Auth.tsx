@@ -74,7 +74,7 @@ function TermsCheck({ checked, onChange, legal }: { checked: boolean; onChange: 
   )
 }
 
-export function AuthScreen({ brand, onDone, initial }: { brand: Brand; onDone: () => void; initial?: 'login' | 'signup' | 'forgot' }) {
+export function AuthScreen({ brand, onDone, initial, userURL }: { brand: Brand; onDone: () => void; userURL?: string; initial?: 'login' | 'signup' | 'forgot' }) {
   const portal = usePortal()
   const [mode, setMode] = useState<'login' | 'signup' | 'forgot'>(initial || 'login')
   const oauthErr = hashParams().get('oauth_error')
@@ -141,6 +141,7 @@ export function AuthScreen({ brand, onDone, initial }: { brand: Brand; onDone: (
 
   return (
     <AuthShell brand={brand} notice>
+      {userURL && <p className="center small muted">{t('auth.admin_only')} <a href={userURL}>{t('auth.go_user_site')}</a></p>}
       <form onSubmit={run(async () => { await post('/auth/login', { username: u, password: p }); onDone() })}>
         <Field label={t('auth.username_or_email')}><input value={u} onChange={e => setU(e.target.value)} autoFocus required autoComplete="username" /></Field>
         <Field label={t('common.password')}><input type="password" value={p} onChange={e => setP(e.target.value)} required autoComplete="current-password" /></Field>

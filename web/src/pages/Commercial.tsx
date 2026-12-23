@@ -2,6 +2,7 @@ import type React from 'react'
 import { useEffect, useState } from 'react'
 import { get, post, put, del, fmtTime } from '../api'
 import { Badge, Copy, Empty, ErrorBox, Field, Modal, useLoad, useToast } from '../ui'
+import { useHashTab } from '../SettingsSearch'
 import { countryName } from '../i18n'
 import { fmtTok } from './Home'
 import PayFiles from './PayFiles'
@@ -13,7 +14,7 @@ const TABS = [
 ] as const
 
 export default function Commercial() {
-  const [tab, setTab] = useState<string>(new URLSearchParams(location.hash.split('?')[1] || '').get('tab') || 'settings')
+  const [tab, setTab] = useHashTab(TABS.map(x => x[0]))
   return (
     <div>
       <h1>商用设置</h1>
@@ -67,7 +68,7 @@ function PortalSettings({ part }: { part: string }) {
     <div className="sub-card" key={id}>
       <div className="row between"><span><b>{name}</b> {provLive(id)}</span><label className="small"><input type="checkbox" checked={!!c[id]?.enabled} onChange={e => set(id + '.enabled', e.target.checked)} /> 启用</label></div>
       <div className="small muted">{help}</div>
-      <div className="small">回调地址：<code>{c.callback_base}{id}/callback</code> <Copy text={c.callback_base + id + '/callback'} /></div>
+      <div className="oauth-callback small"><span>回调地址</span><Copy text={c.callback_base + id + '/callback'} /><code>{c.callback_base}{id}/callback</code></div>
       <Field label="Client ID / Channel ID"><input value={c[id]?.client_id || ''} onChange={e => set(id + '.client_id', e.target.value)} /></Field>
       {secret(c[id + '_secret'], id + '_secret_new', 'Client Secret / Channel Secret')}
     </div>
@@ -78,7 +79,7 @@ function PortalSettings({ part }: { part: string }) {
         <h3>用户端</h3>
         <label className="check-line"><input type="checkbox" checked={c.signup_enabled} onChange={e => set('signup_enabled', e.target.checked)} /><span><b>开放注册</b>（关闭时只有管理员创建的用户能登录；已注册的客户不受影响）</span></label>
         <label className="check-line"><input type="checkbox" checked={c.email_signup} onChange={e => set('email_signup', e.target.checked)} /><span>允许邮箱注册（需要先配置邮件，否则只显示第三方登录）</span></label>
-        <Field label="对外地址" hint="邮件链接和第三方登录回调用的地址，例如 https://ai.example.com 。留空时用当前访问的地址。"><input value={c.public_url} onChange={e => set('public_url', e.target.value)} placeholder="https://" /></Field>
+        <Field label="对外地址" hint="邮件链接和第三方登录回调用的地址，例如 https://ai.example.com 。留空时用当前访问的地址。后台和用户端分离后必须是用户端域名，会自动填好。"><input value={c.public_url} onChange={e => set('public_url', e.target.value)} placeholder="https://" /></Field>
         <Field label="禁止的国家 / 地区（ISO 代码，空格分隔）" hint={<>默认 CN（暂不面向中国大陆）以及受全面制裁的 CU IR KP SY。注册、第三方登录、购买、企业申请都会检查用户选择的国家和 Cloudflare 识别的访问国家。当前：{c.blocked_text.split(/\s+/).filter(Boolean).map((x: string) => countryName(x.toUpperCase(), 'zh-CN')).join('、')}</>}>
           <input value={c.blocked_text} onChange={e => set('blocked_text', e.target.value)} />
         </Field>
@@ -103,7 +104,7 @@ function PortalSettings({ part }: { part: string }) {
       {part === 'login' && <div className="card">
         <h3>第三方登录</h3>
         <p className="muted small">每个登录方式单独开关：勾选“启用”并保存 Client ID 和 Secret 后，登录页才会出现对应按钮，没配好的不会显示，也不影响其他方式。只申请最基本的权限（用户 ID、邮箱、名字）。第一次登录会自动注册；同一邮箱已有账号时，只有双方邮箱都已验证才会自动合并，否则要求用户先用密码登录再绑定。</p>
-        <div className="grid3" style={{ gap: 16 }}>
+        <div className="oauth-grid">
           {prov('google', 'Google', <>在 Google Cloud Console 创建 OAuth 客户端（Web 应用），作用域 openid email profile；上线前完成品牌验证。</>)}
           {prov('github', 'GitHub', <>在 GitHub Settings → Developer settings → OAuth Apps 新建应用。</>)}
           {prov('line', 'LINE', <>在 LINE Developers 新建 LINE Login 渠道，并单独申请“OpenID Connect · email”权限（需提交隐私政策截图），否则拿不到邮箱。</>)}
@@ -118,7 +119,7 @@ function PortalSettings({ part }: { part: string }) {
             {secret(c.stripe_secret, 'stripe_secret_new', 'Secret key（sk_live_… 或 sk_test_…，建议用受限密钥）')}
             {secret(c.stripe_webhook, 'stripe_webhook_new', 'Webhook signing secret（whsec_…）')}
           </div>
-          <div className="small">Webhook 地址：<code>{c.webhook_url}</code> <Copy text={c.webhook_url} /> · 事件选 <code>checkout.session.completed</code>、<code>checkout.session.async_payment_succeeded</code>、<code>checkout.session.async_payment_failed</code>、<code>checkout.session.expired</code>；开放自动购买时再加 <code>payment_intent.succeeded</code>、<code>payment_intent.payment_failed</code></div>
+          <div className="small wrap-code">Webhook 地址：<code>{c.webhook_url}</code> <Copy text={c.webhook_url} /> · 事件选 <code>checkout.session.completed</code>、<code>checkout.session.async_payment_succeeded</code>、<code>checkout.session.async_payment_failed</code>、<code>checkout.session.expired</code>；开放自动购买时再加 <code>payment_intent.succeeded</code>、<code>payment_intent.payment_failed</code></div>
         </div>
         <div className="card">
           <h3>自动购买 {data.auto_buy ? <Badge kind="ok">已开放</Badge> : <Badge kind="muted">未开放</Badge>}</h3>
@@ -135,7 +136,7 @@ function PortalSettings({ part }: { part: string }) {
             {secret(c.smtp_pass, 'smtp_pass_new', '密码')}
             <Field label="发件人" hint="例如 OllamaDeck <noreply@example.com>"><input value={c.smtp?.from || ''} onChange={e => set('smtp.from', e.target.value)} /></Field>
           </div>
-          <div className="row gap-s"><input value={testTo} onChange={e => setTestTo(e.target.value)} placeholder="测试收件邮箱" style={{ width: 240 }} />
+          <div className="row gap-s wrap"><input value={testTo} onChange={e => setTestTo(e.target.value)} placeholder="测试收件邮箱" style={{ width: 240 }} />
             <button onClick={async () => { try { await post('/admin/portal/test-mail', { to: testTo }); toast('测试邮件已发送') } catch (e: any) { toast(e.message, 'err') } }}>发送测试邮件（先保存）</button></div>
         </div>
       </>}

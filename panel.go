@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -104,6 +105,7 @@ func isHTTPS(r *http.Request) bool {
 type failInfo struct {
 	mu    sync.Mutex
 	count int
+	last  time.Time
 	until time.Time
 }
 
@@ -112,11 +114,15 @@ type failInfo struct {
 func (a *App) panelHandler() http.Handler {
 	mux := http.NewServeMux()
 	api := func(pattern string, role string, h func(w http.ResponseWriter, r *http.Request)) {
-		mux.HandleFunc(pattern, a.withAuth(role, h))
+		hh := a.withAuth(role, h)
+		if role == "admin" {
+			hh = adminOnly(hh)
+		}
+		mux.HandleFunc(pattern, hh)
 	}
 	// public
 	mux.HandleFunc("GET /panel/api/setup/status", a.hSetupStatus)
-	mux.HandleFunc("POST /panel/api/setup", a.csrf(a.hSetup))
+	mux.HandleFunc("POST /panel/api/setup", adminOnly(a.csrf(a.hSetup)))
 	mux.HandleFunc("POST /panel/api/auth/login", a.csrf(a.hLogin))
 	mux.HandleFunc("POST /panel/api/auth/logout", a.csrf(a.hLogout))
 	// any logged-in user
@@ -161,10 +167,14 @@ func (a *App) panelHandler() http.Handler {
 	api("DELETE /panel/api/devices/{id}", "admin", a.hDeleteDevice)
 	api("POST /panel/api/devices/{id}/action", "admin", a.hDeviceAction)
 	api("POST /panel/api/devices/{id}/edge", "admin", a.hDeviceEdge)
+	api("GET /panel/api/admin/sites", "admin", a.hSitesGet)
+	api("PUT /panel/api/admin/sites", "admin", a.hSitesSave)
+	api("POST /panel/api/admin/sites/test", "admin", a.hSitesTest)
 	a.sysRoutes(api)
 	a.libRoutes(api)
 	a.modelRouteRoutes(api)
 	a.tgRoutes(api)
+	a.updateRoutes(api)
 	api("POST /panel/api/models/upload-chunk", "admin", a.hUploadChunk)
 	api("GET /panel/api/endpoints", "user", a.hEndpoints)
 	api("GET /panel/api/vast", "admin", a.hVastGet)
@@ -279,6 +289,10 @@ func (a *App) panelHandler() http.Handler {
 	files := http.FileServer(http.FS(sub))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(r.URL.Path, "/")
+		if strings.HasPrefix(path.Clean("/"+p), "/assets/admin") && siteOf(r) == siteUser {
+			http.NotFound(w, r) // code of the management pages
+			return
+		}
 		if p != "" {
 			if _, err := fs.Stat(sub, p); err == nil {
 				if strings.HasPrefix(p, "assets/") {
@@ -297,14 +311,21 @@ func (a *App) panelHandler() http.Handler {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Write(a.brandIndex(b))
 	})
-	return securityHeaders(mux)
+	return securityHeaders(a.siteGate(mux))
 }
+
+// panelCSP: scripts only from the panel itself; pages may post to payment gateways (https) but
+// not be framed. Pictures come from the panel, uploads and data URLs, never from other sites.
+const panelCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; " +
+	"font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self' https:"
 
 func securityHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set("Content-Security-Policy", panelCSP)
 		h.ServeHTTP(w, r)
 	})
 }
@@ -332,7 +353,7 @@ func (a *App) sessionUser(r *http.Request) *User {
 	var models string
 	err = a.db.QueryRow(`SELECT u.id,u.username,u.role,u.disabled,u.created_at,u.last_login_at,u.system_prompt,u.allowed_models,u.totp_enabled FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`,
 		sha256hex(c.Value), time.Now().Unix()).Scan(&u.ID, &u.Username, &u.Role, &u.Disabled, &u.Created, &ll, &u.SystemPrompt, &models, &u.TOTPEnabled)
-	if err != nil || u.Disabled {
+	if err != nil || u.Disabled || !siteOf(r).allows(u.Role) {
 		return nil
 	}
 	u.AllowedModels = parseModelList(models)
@@ -367,7 +388,12 @@ func (a *App) newSession(w http.ResponseWriter, r *http.Request, uid int64) {
 
 func (a *App) hSetupStatus(w http.ResponseWriter, r *http.Request) {
 	// no version number here: the login page is public and should not tell scanners what is running
-	writeJSON(w, 200, map[string]any{"needs_setup": a.userCount() == 0, "brand": a.brand()})
+	k := siteOf(r)
+	out := map[string]any{"needs_setup": a.userCount() == 0 && k != siteUser, "brand": a.brand(), "site": k.String()}
+	if k == siteAdmin { // never the other way round: the customer domain does not reveal the admin domain
+		out["user_url"] = a.customerBase()
+	}
+	writeJSON(w, 200, out)
 }
 
 type Brand struct {
@@ -426,6 +452,10 @@ func (a *App) hSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "已经初始化过了")
 		return
 	}
+	if a.loginBlocked(panelIP(r)) {
+		writeErr(w, 429, "失败次数过多，请稍后再试")
+		return
+	}
 	if !a.checkSetupCode(in.Code) {
 		a.recordLoginFail(panelIP(r))
 		writeErr(w, 403, "初始化码错误（在服务器上运行 sudo ollamadeck setup-code 查看）")
@@ -447,27 +477,9 @@ func (a *App) hSetup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-func (a *App) loginBlocked(ip string) bool {
-	v, ok := a.loginFail.Load(ip)
-	if !ok {
-		return false
-	}
-	f := v.(*failInfo)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return time.Now().Before(f.until)
-}
+func (a *App) loginBlocked(ip string) bool { return a.attemptsBlocked(ip) }
 
-func (a *App) recordLoginFail(ip string) {
-	v, _ := a.loginFail.LoadOrStore(ip, &failInfo{})
-	f := v.(*failInfo)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.count++
-	if f.count >= 5 {
-		f.until = time.Now().Add(time.Duration(f.count-4) * 2 * time.Minute)
-	}
-}
+func (a *App) recordLoginFail(ip string) { a.recordFail(ip, maxFailsIP) }
 
 func (a *App) hLogin(w http.ResponseWriter, r *http.Request) {
 	ip := panelIP(r)
@@ -481,18 +493,37 @@ func (a *App) hLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var id int64
-	var hash string
+	var hash, role string
 	var disabled bool
 	// customers sign in with their email; it is also their username unless they came from OAuth
-	err := a.db.QueryRow(`SELECT id,password_hash,disabled FROM users WHERE username=? OR (email<>'' AND email=?) ORDER BY CASE WHEN username=? THEN 0 ELSE 1 END LIMIT 1`,
-		strings.TrimSpace(in.Username), normEmail(in.Username), strings.TrimSpace(in.Username)).Scan(&id, &hash, &disabled)
-	if err != nil || disabled || !checkPassword(hash, in.Password) {
+	err := a.db.QueryRow(`SELECT id,password_hash,disabled,role FROM users WHERE username=? OR (email<>'' AND email=?) ORDER BY CASE WHEN username=? THEN 0 ELSE 1 END LIMIT 1`,
+		strings.TrimSpace(in.Username), normEmail(in.Username), strings.TrimSpace(in.Username)).Scan(&id, &hash, &disabled, &role)
+	acct := accountFailKey(in.Username)
+	if a.attemptsBlocked(acct) && !(err == nil && a.knownLoginIP(id, ip)) {
+		writeErr(w, 429, "失败次数过多，请稍后再试")
+		return
+	}
+	passOK := checkPasswordOrDummy(err == nil, hash, in.Password) && !disabled
+	site := siteOf(r)
+	// an admin account on the customer domain gets the answer of a wrong password: the public
+	// site must not help anyone guess admin passwords. The audit log tells the owner why.
+	if !passOK || (site == siteUser && role == "admin") {
 		a.recordLoginFail(ip)
-		a.audit(nil, ip, "login_failed", in.Username, nil)
+		a.recordFail(acct, maxFailsAccount)
+		var why any
+		if passOK {
+			why = "管理员账号不能从用户端域名登录"
+		}
+		a.audit(nil, ip, "login_failed", clip(in.Username, 200), why)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
-	a.loginFail.Delete(ip)
+	a.clearFails(ip)
+	a.clearFails(acct)
+	if !site.allows(role) {
+		writeJSON(w, 403, map[string]any{"error": "这里只允许管理员登录，请到用户端登录", "code": "use_user_site", "user_url": a.customerBase()})
+		return
+	}
 	a.newSession(w, r, id)
 	a.audit(&User{ID: id, Username: in.Username}, ip, "login", in.Username, nil)
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -519,7 +550,13 @@ func (a *App) hChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	var hash string
 	a.db.QueryRow(`SELECT password_hash FROM users WHERE id=?`, u.ID).Scan(&hash)
+	pwKey := "pw:" + strconv.FormatInt(u.ID, 10)
+	if a.attemptsBlocked(pwKey) {
+		writeErr(w, 429, "失败次数过多，请稍后再试")
+		return
+	}
 	if !checkPassword(hash, in.Old) {
+		a.recordFail(pwKey, maxFailsIP)
 		writeErr(w, 400, "原密码错误")
 		return
 	}
@@ -568,9 +605,18 @@ func (a *App) endpoints() Endpoints {
 	return e
 }
 
+// endpointsFor leaves the panel's own addresses out for customers.
+func (a *App) endpointsFor(r *http.Request) Endpoints {
+	e := a.endpoints()
+	if siteOf(r) == siteUser {
+		e.PanelURL, e.QuickPanelURL = "", ""
+	}
+	return e
+}
+
 func (a *App) hOverview(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	out := map[string]any{"endpoints": a.endpoints(), "version": Version, "container_mode": a.cfg.ManageOllama}
+	out := map[string]any{"endpoints": a.endpointsFor(r), "version": Version, "container_mode": a.cfg.ManageOllama}
 	if u.isAdmin() {
 		out["system"] = a.systemInfo()
 		out["ollama"] = a.ollamaStatus(r.Context())

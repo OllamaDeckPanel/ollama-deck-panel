@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { get, put, post, del, fmtBytes, fmtTime } from '../api'
 import { Badge, Empty, ErrorBox, Field, Modal, useLoad, useToast } from '../ui'
+import { useHashTab } from '../SettingsSearch'
 import type { Me } from '../App'
 import { KindIcons } from './ModelKind'
 import { Tasks } from './Models'
@@ -11,12 +12,12 @@ import { t, has, useLang } from '../i18n'
 export default function Rank({ me }: { me: Me }) {
   useLang()
   const isAdmin = me.role === 'admin'
-  const [tab, setTab] = useState('rank')
+  const [tab, setTab] = useHashTab(['rank', 'bench'])
   return (
     <div>
       <h1>{t('rank.title')}</h1>
       {isAdmin && <div className="tabs">
-        {[['rank', t('rank.tab_rank')], ['bench', t('rank.tab_bench')]].map(([id, l]) => <button key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>{l}</button>)}
+        {([['rank', t('rank.tab_rank')], ['bench', t('rank.tab_bench')]] as const).map(([id, l]) => <button key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>{l}</button>)}
       </div>}
       {tab === 'rank' ? <Ranking isAdmin={isAdmin} /> : <Bench />}
     </div>

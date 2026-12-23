@@ -36,7 +36,7 @@ import (
 type Domain struct {
 	ID        int64  `json:"id"`
 	Host      string `json:"host"`
-	Target    string `json:"target"`    // api | panel
+	Target    string `json:"target"`    // api | panel | user (customer site)
 	CertMode  string `json:"cert_mode"` // acme | cf_origin | custom
 	CertPEM   string `json:"-"`
 	KeyEnc    string `json:"-"`
@@ -116,6 +116,7 @@ func (ds *DirectServer) load() error {
 	ds.mu.Lock()
 	ds.domains, ds.certs = doms, certs
 	ds.mu.Unlock()
+	ds.app.invalidateSites()
 	return rows.Err()
 }
 
@@ -241,7 +242,7 @@ func (ds *DirectServer) handler() http.Handler {
 		}
 		r = r.WithContext(context.WithValue(r.Context(), directCtxKey{}, true))
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000")
-		if d.Target == "panel" {
+		if d.Target == "panel" || d.Target == "user" {
 			panel.ServeHTTP(w, r)
 		} else {
 			api.ServeHTTP(w, r)
@@ -529,8 +530,12 @@ func (a *App) hDomainAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "域名格式错误，例如 api.example.com")
 		return
 	}
-	if in.Target != "panel" {
+	if in.Target != "panel" && in.Target != "user" {
 		in.Target = "api"
+	}
+	if err := a.checkPanelHost(r, in.Host, siteRole(in.Target)); err != nil {
+		writeErr(w, 400, err.Error())
+		return
 	}
 	d := Domain{Host: in.Host, Target: in.Target, CertMode: in.CertMode, CreatedAt: time.Now().Unix()}
 	switch in.CertMode {
@@ -580,6 +585,7 @@ func (a *App) hDomainAdd(w http.ResponseWriter, r *http.Request) {
 	}
 	a.audit(currentUser(r), panelIP(r), "domain_add", d.Host, map[string]string{"target": d.Target, "cert": d.CertMode})
 	a.direct.apply()
+	a.keepCurrentHost(r)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -599,7 +605,11 @@ func (a *App) hDomainUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "域名不存在")
 		return
 	}
-	if in.Target == "api" || in.Target == "panel" {
+	if in.Target == "api" || in.Target == "panel" || in.Target == "user" {
+		if err := a.checkDomainTarget(r, id, host, in.Target); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
 		a.db.Exec(`UPDATE domains SET target=? WHERE id=?`, in.Target, id)
 	}
 	if in.CertPEM != "" {
@@ -616,6 +626,7 @@ func (a *App) hDomainUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	a.audit(currentUser(r), panelIP(r), "domain_update", host, map[string]string{"target": in.Target})
 	a.direct.apply()
+	a.keepCurrentHost(r)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -697,7 +708,7 @@ func (a *App) hDomainTest(w http.ResponseWriter, r *http.Request) {
 	defer tr.CloseIdleConnections()
 	cl := &http.Client{Transport: tr, Timeout: 60 * time.Second}
 	path := "/health"
-	if target == "panel" {
+	if target != "api" {
 		path = "/panel/api/setup/status"
 	}
 	resp, err := cl.Get("https://" + host + path)

@@ -121,7 +121,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
   else
     systemctl disable --now ollamadeck 2>/dev/null || true
   fi
-  rm -f "$UNIT" "$SUDOERS" "$BIN"
+  rm -f "$UNIT" "$SUDOERS" "$BIN" "$BIN.prev"
+  rm -rf /var/lib/ollamadeck-update
   if [ "$MODE" = systemd ]; then systemctl daemon-reload; fi
   if [ "$PURGE" -eq 1 ]; then
     rm -rf "$DATA" "$ETC"

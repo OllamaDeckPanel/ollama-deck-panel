@@ -1,32 +1,39 @@
-import React, { useEffect, useState } from 'react'
+import React, { lazy, Suspense, useEffect, useState } from 'react'
 import { get, post, ApiError } from './api'
 import { Field, ErrorBox, useToast } from './ui'
-import Overview from './pages/Overview'
 import Models from './pages/Models'
 import Keys from './pages/Keys'
-import Access from './pages/Access'
-import Tunnel from './pages/Tunnel'
 import Home from './pages/Home'
-import Products from './pages/Products'
 import Usage from './pages/Usage'
-import OllamaPage from './pages/Ollama'
-import Users from './pages/Users'
-import Settings from './pages/Settings'
 import Playground from './pages/Playground'
-import Monitor from './pages/Monitor'
-import Devices from './pages/Devices'
 import Rank from './pages/Rank'
-import ModelRoutes from './pages/ModelRoutes'
-import Files from './pages/Files'
-import Procs from './pages/Procs'
-import Security from './pages/Security'
 import Telegram from './pages/Telegram'
 import Account from './pages/Account'
 import Billing from './pages/Billing'
-import Commercial from './pages/Commercial'
 import Legal from './pages/Legal'
 import { AuthScreen, OnboardScreen, ResetScreen, VerifyScreen } from './pages/Auth'
 import { t, useLang, setLang, matchLang } from './i18n'
+import { SettingsSearch, useFindTarget } from './SettingsSearch'
+
+// management pages are separate files under assets/admin/, which the customer domain does not serve
+const Products = lazy(() => import('./pages/Products'))
+const Tunnel = lazy(() => import('./pages/Tunnel'))
+const Access = lazy(() => import('./pages/Access'))
+const OllamaPage = lazy(() => import('./pages/Ollama'))
+const Users = lazy(() => import('./pages/Users'))
+const Settings = lazy(() => import('./pages/Settings'))
+const Monitor = lazy(() => import('./pages/Monitor'))
+const Devices = lazy(() => import('./pages/Devices'))
+const ModelRoutes = lazy(() => import('./pages/ModelRoutes'))
+const Files = lazy(() => import('./pages/Files'))
+const Procs = lazy(() => import('./pages/Procs'))
+const Security = lazy(() => import('./pages/Security'))
+const Commercial = lazy(() => import('./pages/Commercial'))
+const Updates = lazy(() => import('./pages/Updates'))
+const Overview = lazy(() => import('./pages/Overview'))
+
+// not in Updates.tsx, so that page stays out of the main file
+const newestTag = (u: any): string => u.check.newer?.[0]?.tag || ''
 
 export type Me = { id: number; username: string; role: 'admin' | 'user'; system_prompt?: string; allowed_models?: string[]; totp_enabled?: boolean }
 
@@ -51,6 +58,7 @@ const NAV: { id: string; label: string; admin?: boolean; icon: string }[] = [
   { id: 'ollama', label: 'Ollama 服务', admin: true, icon: '⚙' },
   { id: 'users', label: '用户', admin: true, icon: '☺' },
   { id: 'settings', label: '设置', admin: true, icon: '≡' },
+  { id: 'updates', label: '系统更新', admin: true, icon: '⬆' },
   { id: 'billing', label: '购买与账单', icon: '¤' },
   { id: 'account', label: '账户', icon: '☺' },
 ]
@@ -72,14 +80,21 @@ export default function App() {
   const [version, setVersion] = useState('')
   const [brand, setBrand] = useState<Brand>(defaultBrand)
   const [page, go] = useHash()
+  const [userURL, setUserURL] = useState('')
   const [navOpen, setNavOpen] = useState(false)
   const [account, setAccount] = useState<any>(null)
+  const [newVersion, setNewVersion] = useState('') // newest OllamaDeck release, '' = up to date
   useLang()
+  useFindTarget(state === 'ready' && me?.role === 'admin')
 
   const check = async () => {
     try {
       const s = await get('/setup/status')
       if (s.brand) { setBrand(s.brand); applyBrand(s.brand) }
+      // old links to customer pages on what is now the admin domain
+      const at = location.hash.replace(/^#\/?/, '').split(/[?/]/)[0]
+      if (s.site === 'admin' && s.user_url && ['signup', 'verify', 'billing'].includes(at)) { location.replace(s.user_url + '/' + location.hash); return }
+      setUserURL(s.user_url || '')
       if (s.needs_setup) { setState('setup'); return }
       const u = await get<Me>('/auth/me')
       const ac = await get('/account').catch(() => null)
@@ -101,13 +116,23 @@ export default function App() {
     return () => window.removeEventListener('odk-unauthorized', on)
   }, [])
 
+  // new-version mark in the sidebar; the server itself asks GitHub every few hours
+  const watchUpdates = state === 'ready' && me?.role === 'admin'
+  useEffect(() => {
+    if (!watchUpdates) return
+    const load = () => get('/update').then(u => setNewVersion(newestTag(u))).catch(() => {})
+    load()
+    const timer = setInterval(load, 30 * 60 * 1000)
+    return () => clearInterval(timer)
+  }, [watchUpdates])
+
   // public pages that work signed in or out
   if (page.startsWith('legal/')) return <Legal kind={page.slice(6)} />
   if (state === 'loading') return <div className="center-screen">{t('common.loading')}</div>
   if (page === 'verify') return <VerifyScreen brand={brand} />
   if (page === 'reset') return <ResetScreen brand={brand} />
   if (state === 'setup') return <SetupScreen onDone={check} brand={brand} />
-  if (state === 'login' || !me) return <AuthScreen onDone={check} brand={brand} initial={page === 'signup' ? 'signup' : 'login'} />
+  if (state === 'login' || !me) return <AuthScreen onDone={check} brand={brand} userURL={userURL} initial={page === 'signup' ? 'signup' : 'login'} />
   if (account && (account.needs_onboarding || account.needs_terms)) return <OnboardScreen brand={brand} account={account} onDone={check} />
 
   const isAdmin = me.role === 'admin'
@@ -135,21 +160,25 @@ export default function App() {
     ollama: <OllamaPage />,
     users: <Users me={me} />,
     settings: <Settings />,
+    updates: <Updates onInfo={u => setNewVersion(newestTag(u))} />,
     commercial: <Commercial />,
     billing: <Billing />,
     account: <Account />,
   }
+  const menu = (
+    <nav>
+      {nav.map(n => (
+        <a key={n.id} className={current === n.id ? 'active' : ''} href={'#/' + n.id} onClick={() => setNavOpen(false)}>
+          <span className="nav-icon">{n.icon}</span>{n.label}{n.id === 'updates' && newVersion && <span className="nav-new">{newVersion}</span>}
+        </a>
+      ))}
+    </nav>
+  )
   return (
     <div className="layout">
       <aside className={'sidebar' + (navOpen ? ' open' : '')}>
         <div className="brand"><Logo brand={brand} /> {brand.name}</div>
-        <nav>
-          {nav.map(n => (
-            <a key={n.id} className={current === n.id ? 'active' : ''} href={'#/' + n.id} onClick={() => setNavOpen(false)}>
-              <span className="nav-icon">{n.icon}</span>{n.label}
-            </a>
-          ))}
-        </nav>
+        {isAdmin ? <SettingsSearch nav={nav} onOpen={() => setNavOpen(false)} onFocusKey={() => setNavOpen(true)}>{menu}</SettingsSearch> : menu}
         <div className="sidebar-foot">
           <div>{account?.display_name || me.username} · {isAdmin ? t('common.admin') : t('common.user')}</div>
           <div className="row gap-s">
@@ -163,7 +192,7 @@ export default function App() {
       <main>
         <button className="menu-btn ghost" onClick={() => setNavOpen(!navOpen)}>☰</button>
         {account?.source && account.email && !account.email_verified && <VerifyBanner email={account.email} />}
-        {pages[current]}
+        <Suspense fallback={<div className="muted">{t('common.loading')}</div>}>{pages[current]}</Suspense>
       </main>
     </div>
   )

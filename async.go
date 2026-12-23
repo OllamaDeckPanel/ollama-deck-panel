@@ -146,7 +146,7 @@ func (a *App) handleAsync(w http.ResponseWriter, r *http.Request, entry string, 
 	}
 	model := ""
 	var m map[string]any
-	if json.Unmarshal(body, &m) == nil {
+	if json.Unmarshal(body, &m) == nil && m != nil {
 		model, _ = m["model"].(string)
 		if _, has := m["stream"]; has || strings.HasPrefix(inner, "/api/") {
 			m["stream"] = false

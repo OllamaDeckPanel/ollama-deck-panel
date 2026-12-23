@@ -16,18 +16,18 @@ export default function Domains() {
   const s = d.data
   return (
     <div className="card">
-      <p>把自己的域名直接解析（A/AAAA 记录）到本机公网 IP，由 OllamaDeck 在 <code>{s.https_addr}</code> 提供 HTTPS，按域名分到 API 网关或面板。适合有公网 IP、需要绕开 Cloudflare 100 秒限制的情况。和隧道可以同时使用。</p>
+      <p>把自己的域名直接解析（A/AAAA 记录）到本机公网 IP，由 OllamaDeck 在 <code>{s.https_addr}</code> 提供 HTTPS，按域名分到 API 网关、管理后台或用户端。适合有公网 IP、需要绕开 Cloudflare 100 秒限制的情况。和隧道可以同时使用。</p>
       <p className="muted small">经过隧道的域名不需要在这里加证书：Cloudflare 会自动签发边缘证书（Universal SSL 只覆盖一级子域名，例如 <code>api.example.com</code>；<code>a.b.example.com</code> 这样的二级子域名需要另买证书，否则浏览器报证书错误）。</p>
       {s.https_error && <div className="alert err">{s.https_error}</div>}
       {s.http_error && <div className="alert warn">{s.http_error}（:80 只用于 Let's Encrypt 验证和跳转 HTTPS；不能用时 Let's Encrypt 会改走 :443 验证）</div>}
       {s.domains.length === 0 ? <Empty>还没有绑定域名</Empty> : (
         <table><thead><tr><th>域名</th><th>指向</th><th>证书</th><th>到期</th><th></th></tr></thead><tbody>
           {s.domains.map((x: any) => <tr key={x.id}>
-            <td><a href={'https://' + x.host + (x.target === 'panel' ? '' : '/health')} target="_blank" rel="noreferrer">{x.host}</a>
+            <td><a href={'https://' + x.host + (x.target !== 'api' ? '' : '/health')} target="_blank" rel="noreferrer">{x.host}</a>
               {x.last_error && <div className="small err-text">{x.last_error}</div>}
               {results[x.id] && <div className={'small ' + (results[x.id].ok ? 'ok-text' : 'err-text')}>{results[x.id].message}</div>}</td>
-            <td><select value={x.target} onChange={async e => { await put('/domains/' + x.id, { target: e.target.value }); d.reload() }}>
-              <option value="api">API 网关</option><option value="panel">管理面板</option></select></td>
+            <td><select value={x.target} onChange={async e => { try { await put('/domains/' + x.id, { target: e.target.value }) } catch (e: any) { toast(e.message, 'err') } d.reload() }}>
+              <option value="api">API 网关</option><option value="panel">管理后台</option><option value="user">用户端</option></select></td>
             <td>{CERT[x.cert_mode]}</td>
             <td>{x.expires_at ? fmtTime(x.expires_at) : <span className="muted">{x.cert_mode === 'acme' ? '首次访问时申请' : '-'}</span>}</td>
             <td className="row gap-s">
@@ -77,7 +77,7 @@ function AddDomain({ hasToken, onClose }: { hasToken: boolean; onClose: () => vo
       </Field>
       {dns && <div className={'alert ' + (dns.ok ? 'ok' : dns.resolved ? 'warn' : 'info') + ' small'}>{dns.message}{dns.resolved?.length > 0 && <div>解析结果：{dns.resolved.join(', ')}；本机：{dns.server_ips?.join(', ') || '未知'}</div>}</div>}
       <Field label="指向">
-        <select value={f.target} onChange={e => setF({ ...f, target: e.target.value })}><option value="api">API 网关（/v1、/api）</option><option value="panel">管理面板</option></select>
+        <select value={f.target} onChange={e => setF({ ...f, target: e.target.value })}><option value="api">API 网关（/v1、/api）</option><option value="panel">管理后台</option><option value="user">用户端（客户登录、对话、购买）</option></select>
       </Field>
       <Field label="SSL 证书">
         <div className="seg">

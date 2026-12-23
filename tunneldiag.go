@@ -37,11 +37,13 @@ type TunnelDiag struct {
 	Repairs   []string    `json:"repairs,omitempty"` // what repair() would do / did
 }
 
-// ingressFor builds the remotely-managed ingress for the API host and the optional panel host.
-func (tm *TunnelManager) ingressFor(apiHost, panelHost string) []map[string]any {
+// ingressFor builds the remotely-managed ingress for the API host and the optional admin and customer hosts.
+func (tm *TunnelManager) ingressFor(apiHost string, panelHosts ...string) []map[string]any {
 	ingress := []map[string]any{{"hostname": apiHost, "service": "http://" + localPanelAddr(tm.app.cfg.TunnelAddr), "originRequest": map[string]any{}}}
-	if panelHost != "" {
-		ingress = append(ingress, map[string]any{"hostname": panelHost, "service": "http://" + localPanelAddr(tm.app.cfg.PanelAddr)})
+	for _, h := range panelHosts {
+		if h != "" {
+			ingress = append(ingress, map[string]any{"hostname": h, "service": "http://" + localPanelAddr(tm.app.cfg.PanelAddr)})
+		}
 	}
 	return append(ingress, map[string]any{"service": "http_status:404"})
 }
@@ -73,7 +75,7 @@ func (tm *TunnelManager) wantedService(c *TunnelConfig, host string) string {
 	switch {
 	case strings.EqualFold(host, c.Hostname):
 		return "http://" + localPanelAddr(tm.app.cfg.TunnelAddr)
-	case c.PanelHostname != "" && strings.EqualFold(host, c.PanelHostname):
+	case host != "" && (strings.EqualFold(host, c.PanelHostname) || strings.EqualFold(host, c.UserHostname)):
 		return "http://" + localPanelAddr(tm.app.cfg.PanelAddr)
 	}
 	return ""
@@ -92,7 +94,7 @@ func ingressMismatch(tm *TunnelManager, c *TunnelConfig, rules []ingressRule) []
 			bad = append(bad, fmt.Sprintf("%s → %s（应为 %s）", r.Hostname, r.Service, want))
 		}
 	}
-	for _, h := range []string{c.Hostname, c.PanelHostname} {
+	for _, h := range []string{c.Hostname, c.PanelHostname, c.UserHostname} {
 		if h != "" && !seen[strings.ToLower(h)] {
 			bad = append(bad, h+" 没有入口规则")
 		}
@@ -124,7 +126,7 @@ func (tm *TunnelManager) syncIngress(ctx context.Context) (bool, error) {
 	}
 	tok, _ := tm.app.decrypt(c.APITokenEnc)
 	err = cfAPI(ctx, tok, "PUT", "/accounts/"+c.AccountID+"/cfd_tunnel/"+c.TunnelID+"/configurations",
-		map[string]any{"config": map[string]any{"ingress": tm.ingressFor(c.Hostname, c.PanelHostname)}}, nil)
+		map[string]any{"config": map[string]any{"ingress": tm.ingressFor(c.Hostname, c.PanelHostname, c.UserHostname)}}, nil)
 	return err == nil, err
 }
 
@@ -236,7 +238,7 @@ func (tm *TunnelManager) diagnose(ctx context.Context, public bool) TunnelDiag {
 	} else {
 		add(DiagCheck{Key: "gateway", Title: "API 网关 " + gw, Status: "fail", Detail: msg, Fix: "检查 /etc/ollamadeck/ollamadeck.env 里的 OLLAMADECK_TUNNEL_ADDR，并重启 ollamadeck"})
 	}
-	if c.PanelHostname != "" {
+	if c.PanelHostname != "" || c.UserHostname != "" {
 		if ok2, msg := probe(ctx, "http://"+panel+"/panel/api/setup/status", `"needs_setup"`); ok2 {
 			add(DiagCheck{Key: "panel", Title: "面板 " + panel, Status: "ok", Detail: msg})
 		} else {

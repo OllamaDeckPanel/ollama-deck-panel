@@ -99,8 +99,10 @@ func (tm *TunnelManager) cfAllowAPI(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	hosts := []string{`"` + c.Hostname + `"`}
-	if c.PanelHostname != "" {
-		hosts = append(hosts, `"`+c.PanelHostname+`"`)
+	for _, h := range []string{c.PanelHostname, c.UserHostname} {
+		if h != "" {
+			hosts = append(hosts, `"`+h+`"`)
+		}
 	}
 	expr := "(http.host in {" + strings.Join(hosts, " ") + "})"
 	full := map[string]any{
