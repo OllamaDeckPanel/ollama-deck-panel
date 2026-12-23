@@ -13,7 +13,10 @@ BIN=ollamadeck-linux-$ARCH
 API=http://127.0.0.1:9090/panel/api
 
 build() { CGO_ENABLED=0 go build -ldflags "-X main.Version=$1" -o "$T/od-$1" .; }
-build 1.0.0
+# the container run starts from the former commercial edition, which has to move to the plain version
+OLD=1.0.0
+[ "$MODE" = container ] && OLD=1.0.0-commercial
+build $OLD
 build 1.0.1
 release() { # release TAG FILE
   mkdir -p "$T/rel/$1"; cp "$2" "$T/rel/$1/$BIN"; (cd "$T/rel/$1" && sha256sum "$BIN" > SHA256SUMS)
@@ -42,10 +45,14 @@ PY
 python3 "$T/mock.py" "$T" "$BIN" & MOCK=$!
 trap 'kill $MOCK; rm -rf "$T"' EXIT
 
-mkdir "$T/pkg"; cp "$T/od-1.0.0" "$T/pkg/$BIN"; cp scripts/install.sh "$T/pkg/"
+mkdir "$T/pkg"; cp "$T/od-$OLD" "$T/pkg/$BIN"; cp scripts/install.sh "$T/pkg/"
 ARGS=(--skip-ollama --skip-cloudflared --no-quick-tunnel --bind 127.0.0.1)
 [ "$MODE" = container ] && ARGS+=(--container)
 bash "$T/pkg/install.sh" "${ARGS[@]}"
+# re-run on a machine that remembers its former edition, with the old command
+echo OLLAMADECK_CHANNEL=commercial >> /etc/ollamadeck/ollamadeck.env
+bash "$T/pkg/install.sh" "${ARGS[@]}" --channel commercial
+if grep -q OLLAMADECK_CHANNEL /etc/ollamadeck/ollamadeck.env; then echo "old channel setting left behind"; exit 1; fi
 printf 'OLLAMADECK_UPDATE_API=http://127.0.0.1:7999\nOLLAMADECK_UPDATE_DL=http://127.0.0.1:7999\n' >> /etc/ollamadeck/ollamadeck.env
 if [ "$MODE" = container ]; then
   kill "$(cat /var/lib/ollamadeck/ollamadeck.pid)"; while pgrep -f '^/usr/local/bin/ollamadeck serve' >/dev/null; do sleep 0.3; done
@@ -79,8 +86,8 @@ d=json.load(sys.stdin); s=d["status"]; print(s["state"], s["to"], d["version"])'
   [ ! -e /usr/local/bin/ollamadeck.update ]
   echo "ok"
 }
-expect v1.0.3 failed 1.0.0        # bad checksum: nothing is touched
-expect v1.0.2 rolled_back 1.0.0   # does not start: the old version comes back
+expect v1.0.3 failed $OLD        # bad checksum: nothing is touched
+expect v1.0.2 rolled_back $OLD   # does not start: the old version comes back
 expect v1.0.1 success 1.0.1
 bash "$T/pkg/install.sh" --uninstall --purge $([ "$MODE" = container ] && echo --container) >/dev/null
 [ ! -e /var/lib/ollamadeck-update ] && [ ! -e /usr/local/bin/ollamadeck.prev ]

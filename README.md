@@ -13,6 +13,11 @@
 - Ollama 被锁定只监听本机，所有外部请求都要经过网关的 IP 规则和密钥校验
 - 许可证 AGPL-3.0
 
+## v0.12：正式版和商用版合并
+
+- 以后只有一个版本，功能和之前两个版本相同，商用功能仍在「商用设置」里按需打开。
+- 正式版可以直接在后台一键更新。**装着商用版（版本号带 `-commercial`）的机器需要重新运行一次安装命令**，之后就能一键更新。
+
 ## v0.11 新功能
 
 - **系统更新**：后台可以查看新版本并一键更新，启动失败会自动恢复旧版本。第一次升级到 v0.11 仍要重新运行一次安装命令。
@@ -158,13 +163,13 @@ curl -fsSL https://raw.githubusercontent.com/OllamaDeckPanel/ollama-deck-panel/m
 升级：在后台「系统更新」点“一键更新”，或重新执行同一条命令，数据和配置都会保留。
 
 - 面板每 6 小时检查一次 GitHub Release，有新版本时侧边栏会显示版本号，并用 Telegram 通知管理员（可关闭）。
-- 一键更新只会更新到同一版本线的新版本，下载后校验 SHA-256；新版本启动失败时自动恢复旧版本（旧程序保留为 `/usr/local/bin/ollamadeck.prev`）。systemd 主机和没有 systemd 的容器都支持。
+- 一键更新下载后校验 SHA-256；新版本启动失败时自动恢复旧版本（旧程序保留为 `/usr/local/bin/ollamadeck.prev`）。systemd 主机和没有 systemd 的容器都支持。
 - 更新时面板和 API 会中断片刻；容器模式下 Ollama 会一起重启。trycloudflare 临时地址会变。
 - 一键更新只替换程序，不改 systemd 服务文件和 sudoers。版本说明里要求重新运行安装脚本时，请用命令升级。
 
 用命令指定版本：加 `--version v0.1.0`。
 
-版本线：发布分为两条线。`main` 是自用版（标签 `vX.Y.Z`，默认）；`commercial` 是商用版（标签 `vX.Y.Z-commercial`，以 pre-release 发布）。安装时会把版本线记在 `/etc/ollamadeck/ollamadeck.env` 的 `OLLAMADECK_CHANNEL`，以后重新执行同一条命令只会更新到同一条线的最新版，不会互相覆盖。首次安装商用版、或要换线时，加 `--channel commercial`（或 `--channel main`）。没有这条记录的旧机器，按当前程序的版本号判断：带 `-commercial` 的算商用版，其余算自用版。
+只有一个版本：以前的正式版和商用版（`vX.Y.Z-commercial`）从 v0.12 起合并，统一发布为 `vX.Y.Z`。注册、收款等商用功能都在里面，默认关闭，在「商用设置」里打开。装着商用版的机器重新执行一次上面的安装命令就会换到统一版本，数据和配置保留，以后可以在后台一键更新；旧命令里的 `--channel` 会被忽略。
 
 卸载：
 
@@ -188,8 +193,7 @@ tar xzf ollamadeck-*-linux.tar.gz && cd ollamadeck-*/ && sudo ./install.sh
 | `--skip-ollama` | 不安装 Ollama（稍后在面板里点按钮装） |
 | `--skip-cloudflared` | 不安装 cloudflared |
 | `--proxy http://IP:端口` | 下载时走代理 |
-| `--channel main` / `--channel commercial` | 选择版本线（默认沿用这台机器原来的线，新装为 main） |
-| `--version v0.1.0` | 安装指定版本（默认该版本线的最新版；`v0.9.0-commercial` 这种会自动归到商用版本线） |
+| `--version v0.1.0` | 安装指定版本（默认最新版） |
 | `--no-quick-tunnel` | 安装后不自动开 Cloudflare 临时地址 |
 | `--container` | 强制使用容器模式（没有 systemd 时会自动启用） |
 | `--uninstall [--purge]` | 卸载（`--purge` 同时删除数据；Ollama 和模型不动） |

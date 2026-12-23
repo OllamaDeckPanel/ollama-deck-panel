@@ -3,9 +3,8 @@ package main
 
 // Update monitor and one-click update of OllamaDeck itself.
 //
-// Panel side: every 6 h read the GitHub Releases of this machine's channel (main: vX.Y.Z,
-// commercial: vX.Y.Z-commercial), remember the result, push a new version once to the admins'
-// Telegram. "Update" starts `helper update-start`.
+// Panel side: every 6 h read the GitHub Releases (tags vX.Y.Z), remember the result, push a new
+// version once to the admins' Telegram. "Update" starts `helper update-start`.
 //
 // Root side: update-start validates the request and launches `helper update-run` outside the
 // panel's own process tree (systemd-run, or a new session in a container), because the update has
@@ -14,7 +13,8 @@ package main
 // binary is put back. Database migrations only ever add tables and columns, so the previous
 // version keeps working on a database the new one has already opened.
 //
-// Only a newer release of the same channel is accepted. Service files, sudoers and the config stay
+// Only a newer vX.Y.Z release is accepted. Up to v0.11 there was a second, commercial edition
+// (vX.Y.Z-commercial); a panel that still runs one updates to vX.Y.Z like any other. Service files, sudoers and the config stay
 // as they are; those are still install.sh's job.
 
 import (
@@ -62,29 +62,23 @@ func updateDL() string  { return env("OLLAMADECK_UPDATE_DL", "https://github.com
 // updateDir belongs to root; the panel only reads status.json from it.
 func updateDir() string { return env("OLLAMADECK_UPDATE_DIR", "/var/lib/ollamadeck-update") }
 
-func channelOf(version string) string {
-	if strings.HasSuffix(version, "-commercial") {
-		return "commercial"
-	}
-	return "main"
-}
-
-func parseRelease(tag string) (v [3]int, channel string, ok bool) {
+// parseRelease also accepts the former -commercial versions: one of them may be running now.
+func parseRelease(tag string) (v [3]int, commercial, ok bool) {
 	m := reRelease.FindStringSubmatch(tag)
 	if m == nil {
-		return v, "", false
+		return v, false, false
 	}
 	for i := range v {
 		v[i], _ = strconv.Atoi(m[i+1])
 	}
-	return v, channelOf(tag), true
+	return v, m[4] != "", true
 }
 
-// isUpdate reports whether tag is a newer release than current in the same channel.
+// isUpdate reports whether tag is a newer release than current.
 func isUpdate(tag, current string) bool {
-	n, nc, ok1 := parseRelease(tag)
-	c, cc, ok2 := parseRelease("v" + strings.TrimPrefix(current, "v"))
-	if !ok1 || !ok2 || nc != cc {
+	n, old, ok1 := parseRelease(tag)
+	c, _, ok2 := parseRelease("v" + strings.TrimPrefix(current, "v"))
+	if !ok1 || !ok2 || old {
 		return false
 	}
 	for i := range n {
@@ -173,7 +167,7 @@ func (r updateRequest) check() error {
 		return errors.New("版本号格式错误")
 	}
 	if !isUpdate(r.Tag, Version) {
-		return fmt.Errorf("%s 不是当前版本 %s 同一版本线的更新版本", r.Tag, Version)
+		return fmt.Errorf("%s 不是比当前版本 %s 更新的版本", r.Tag, Version)
 	}
 	if r.Proxy != "" {
 		u, err := url.Parse(r.Proxy)
@@ -633,7 +627,7 @@ type updateCheck struct {
 
 var updateCheckMu sync.Mutex
 
-// fetchReleases lists the releases newer than current in its channel, newest first.
+// fetchReleases lists the releases newer than current, newest first.
 func fetchReleases(ctx context.Context, hc *http.Client, current string) ([]ReleaseInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", updateAPI()+"/repos/"+updateRepo()+"/releases?per_page=50", nil)
 	if err != nil {
@@ -802,7 +796,7 @@ func (a *App) updateInfo() map[string]any {
 		}
 	}
 	return map[string]any{
-		"version": Version, "channel": channelOf(Version), "container": a.cfg.ManageOllama,
+		"version": Version, "container": a.cfg.ManageOllama,
 		"check": c, "settings": a.updateSettings(), "status": readUpdateStatus(),
 		"running_tasks": running, "quick_panel": a.quick.status()["panel"].Enabled,
 	}
@@ -834,7 +828,7 @@ func (a *App) hUpdateApply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "参数错误")
 		return
 	}
-	// only what the check found; the root helper validates version and channel again
+	// only what the check found; the root helper validates the version again
 	found := false
 	for _, rel := range a.lastUpdateCheck().Newer {
 		if rel.Tag == in.Tag {
