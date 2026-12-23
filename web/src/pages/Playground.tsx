@@ -329,7 +329,7 @@ export default function Playground({ me }: { me: Me }) {
               <div className="chat-hello">{t('chat.hello')}</div>
               {list.length ? <div className="chips">
                 {['chat.ex1', 'chat.ex2', 'chat.ex3', 'chat.ex4'].map(k => t(k)).map(s => <button key={s} className="chip" onClick={() => setInput(s)}>{s}</button>)}
-              </div> : <p className="muted">{t('chat.no_models_hint')}{me.role === 'admin' && <> <a href="#/models">→</a></>}</p>}
+              </div> : <p className="muted">{t(all.length === 0 && models.data?.empty_reason ? 'models.none_' + models.data.empty_reason : 'chat.no_models_hint')}{me.role === 'admin' && <> <a href="#/models">→</a></>}</p>}
             </div>}
             {msgs.map((x, i) => (
               <div key={i} className={'msg ' + x.role}>

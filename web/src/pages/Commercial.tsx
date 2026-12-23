@@ -35,6 +35,7 @@ function PortalSettings({ part }: { part: string }) {
   const toast = useToast()
   const { data, error, reload } = useLoad(() => get('/admin/portal'), [])
   const products = useLoad(() => get('/products'), [])
+  const lic = useLoad(() => get('/admin/licenses'), [])
   const [c, setC] = useState<any>(null)
   const [err, setErr] = useState('')
   const [testTo, setTestTo] = useState('')
@@ -99,6 +100,7 @@ function PortalSettings({ part }: { part: string }) {
           {trialMode !== 'none' && <label className="check-line"><input type="checkbox" checked={!!c.trial_admin_users} onChange={e => set('trial_admin_users', e.target.checked)} /><span>管理员在「用户」里手动新建的普通用户也赠送（注意：送了额度的用户用完或到期后就不能再调用，直到开通套餐）</span></label>}
         </div>
         <label className="check-line"><input type="checkbox" checked={c.commercial_only} onChange={e => set('commercial_only', e.target.checked)} /><span><b>只向普通用户开放可商用模型</b>：只有在“商用模型”里标记为可商用的模型才会出现在用户的模型列表、对话和 API 里（管理员不受限）。</span></label>
+        {c.commercial_only && lic.data?.unlicensed.length > 0 && <div className="alert warn small">有 {lic.data.unlicensed.length} 个已安装的模型没有登记为可商用，打开这个开关时普通用户看不到它们：{lic.data.unlicensed.map((x: any) => x.name).join('、')}。<a href="#/commercial?tab=licenses">去登记</a></div>}
         <Field label="月结默认单价（美元 / 100 万 tokens）" hint="审核通过的企业账户没有单独设置单价时用这个。"><input type="number" min={0} step="0.01" value={c.postpaid_price} onChange={e => set('postpaid_price', +e.target.value)} style={{ width: 160 }} /></Field>
       </div>}
       {part === 'login' && <div className="card">
@@ -240,6 +242,15 @@ function Licenses() {
   const { data, error, reload } = useLoad(() => get('/admin/licenses'), [])
   const [edit, setEdit] = useState<any>(null)
   if (!data) return <ErrorBox error={error} />
+  const allowAll = async () => {
+    const names: string[] = data.unlicensed.map((x: any) => x.name)
+    if (!confirm(`把这 ${names.length} 个模型都登记为可商用？\n\n${names.join('\n')}\n\n请先确认它们的许可证允许商用。登记后普通用户就能看到并调用。`)) return
+    try {
+      for (const n of names) await post('/admin/licenses', { pattern: n, commercial_ok: true })
+      toast('已登记')
+    } catch (e: any) { toast(e.message, 'err') }
+    reload()
+  }
   return (
     <div className="card">
       <div className="row between"><p className="muted small" style={{ margin: 0 }}>登记每个模型的许可证。打开“只向普通用户开放可商用模型”后，没登记或标记为不可商用的模型对普通用户隐藏。
@@ -247,6 +258,11 @@ function Licenses() {
         <div className="row gap-s"><button onClick={async () => { const r = await post('/admin/licenses/seed'); toast(`已添加 ${r.added} 条`); reload() }}>导入常见模型</button>
           <button className="primary" onClick={() => setEdit({ commercial_ok: true })}>＋ 登记</button></div></div>
       {!data.commercial_only && <div className="alert warn small">“只向普通用户开放可商用模型”还没打开（在“基本设置”里），目前这个列表还不生效。</div>}
+      {data.unlicensed.length > 0 && <div className="sub-card" style={{ margin: '12px 0' }}>
+        <div className="row between wrap"><b>已安装但没有登记为可商用（{data.unlicensed.length}）</b><button className="small" onClick={allowAll}>全部登记为可商用</button></div>
+        <div className="small muted">{data.commercial_only ? '普通用户现在看不到这些模型。' : '打开开关后，普通用户会看不到这些模型。'}确认许可证后点模型名登记。</div>
+        <div className="row gap-s wrap">{data.unlicensed.map((x: any) => <button key={x.name} className="small ghost" onClick={() => setEdit({ pattern: x.name, commercial_ok: true })}>＋ {x.name}</button>)}</div>
+      </div>}
       <p className="small muted">导入的条目只是起点：上架前请逐个打开许可链接确认条款，特别是 Llama、Gemma 这类带附加条件的许可。</p>
       {data.licenses.length === 0 ? <Empty>还没有登记</Empty> :
         <table><thead><tr><th>模型</th><th>许可证</th><th>可商用</th><th>备注</th><th></th></tr></thead><tbody>

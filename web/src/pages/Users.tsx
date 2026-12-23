@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { get, post, put, del, fmtTime } from '../api'
 import { Badge, ErrorBox, Field, Modal, useLoad, useToast } from '../ui'
 import type { Me } from '../App'
+import { AccessModal, useAccess } from './ModelAccess'
 
 export default function Users({ me }: { me: Me }) {
   const toast = useToast()
@@ -9,8 +10,10 @@ export default function Users({ me }: { me: Me }) {
   const [add, setAdd] = useState(false)
   const [u, setU] = useState(''); const [p, setP] = useState(''); const [role, setRole] = useState('user'); const [err, setErr] = useState('')
   const [sysPrompt, setSysPrompt] = useState(''); const [sel, setSel] = useState<string[]>([])
+  const access = useAccess()
+  const [why, setWhy] = useState<any>(null)
   const [editing, setEditing] = useState<any>(null)
-  const act = async (fn: () => Promise<any>, ok: string) => { try { await fn(); toast(ok); users.reload() } catch (e: any) { toast(e.message, 'err') } }
+  const act = async (fn: () => Promise<any>, ok: string) => { try { await fn(); toast(ok); users.reload(); access.reload() } catch (e: any) { toast(e.message, 'err') } }
   return (
     <div>
       <div className="row between"><h1>用户</h1><button className="primary" onClick={() => setAdd(true)}>＋ 添加用户</button></div>
@@ -23,7 +26,11 @@ export default function Users({ me }: { me: Me }) {
               <td><b>{x.username}</b>{x.id === me.id && <span className="muted small">（你）</span>}</td>
               <td>{x.role === 'admin' ? <Badge kind="info">管理员</Badge> : <Badge>用户</Badge>}</td>
               <td>{x.disabled ? <Badge kind="err">已禁用</Badge> : <Badge kind="ok">正常</Badge>} {x.totp_enabled ? <Badge kind="info">已绑验证器</Badge> : <Badge kind="muted">未绑验证器</Badge>}</td>
-              <td className="small">{x.allowed_models?.length ? x.allowed_models.join(', ') : <span className="muted">全部</span>}</td>
+              <td className="small">{x.allowed_models?.length ? x.allowed_models.join(', ') : <span className="muted">全部</span>}{(() => {
+                const a = access.of(x.id)
+                return a && (a.visible === 0 || (a.hidden.length > 0 && !x.allowed_models?.length)) && <div>
+                  <Badge kind={a.visible ? 'warn' : 'err'}>实际可用 {a.visible} 个</Badge> <button className="ghost small" onClick={() => setWhy(x)}>查看原因</button></div>
+              })()}</td>
               <td className="small" style={{ maxWidth: 240 }}>{x.system_prompt ? <span title={x.system_prompt}>{x.system_prompt.length > 40 ? x.system_prompt.slice(0, 40) + '…' : x.system_prompt}</span> : <span className="muted">无</span>}</td>
               <td className="small">{fmtTime(x.last_login_at)}</td>
               <td className="actions">
@@ -47,10 +54,11 @@ export default function Users({ me }: { me: Me }) {
           <Field label="角色"><select value={role} onChange={e => setRole(e.target.value)}><option value="user">普通用户</option><option value="admin">管理员</option></select></Field>
           <ModelPrompt sel={sel} setSel={setSel} prompt={sysPrompt} setPrompt={setSysPrompt} />
           <ErrorBox error={err} />
-          <button className="primary" onClick={async () => { setErr(''); try { await post('/users', { username: u, password: p, role, system_prompt: sysPrompt, allowed_models: sel }); setAdd(false); setU(''); setP(''); setSysPrompt(''); setSel([]); users.reload() } catch (e: any) { setErr(e.message) } }}>创建</button>
+          <button className="primary" onClick={async () => { setErr(''); try { await post('/users', { username: u, password: p, role, system_prompt: sysPrompt, allowed_models: sel }); setAdd(false); setU(''); setP(''); setSysPrompt(''); setSel([]); users.reload(); access.reload() } catch (e: any) { setErr(e.message) } }}>创建</button>
         </Modal>
       )}
-      {editing && <EditUser u={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); users.reload(); toast('已保存') }} />}
+      {editing && <EditUser u={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); users.reload(); access.reload(); toast('已保存') }} />}
+      {why && access.of(why.id) && <AccessModal name={why.username} access={access.of(why.id)!} installed={access.installed} onClose={() => setWhy(null)} />}
     </div>
   )
 }

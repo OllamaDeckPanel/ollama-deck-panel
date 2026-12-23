@@ -116,7 +116,7 @@ func (a *App) keyViewer(key *APIKey) modelViewer {
 	}
 	v := modelViewer{uid: key.UserID, admin: a.isAdminID(key.UserID), lists: [][]string{key.AllowedModels, key.UserAllowedModels}}
 	if !a.cfg.Edge { // an edge only has its own device
-		v.groups = key.UserGroupOrder
+		v.groups = a.liveGroups(key.UserGroupOrder)
 	}
 	return v
 }
@@ -131,12 +131,16 @@ func (a *App) userViewer(u *User) modelViewer {
 // mayUse checks the allow-lists (which may name the route or the real model) and the commercial
 // whitelist, which always looks at the real model.
 func (a *App) mayUse(v modelViewer, model, routeName string) bool {
+	return a.listsAllow(v, model, routeName) && (v.anon || a.commercialAllowed(v.uid, model))
+}
+
+func (a *App) listsAllow(v modelViewer, model, routeName string) bool {
 	for _, l := range v.lists {
 		if !modelAllowed(l, model) && (routeName == "" || !modelAllowed(l, routeName)) {
 			return false
 		}
 	}
-	return v.anon || a.commercialAllowed(v.uid, model)
+	return true
 }
 
 var (
@@ -913,6 +917,7 @@ func (a *App) suggestRoutes(routes modelRoutes) []routeSuggestion {
 
 func (a *App) modelRouteRoutes(api func(string, string, func(http.ResponseWriter, *http.Request))) {
 	api("GET /panel/api/admin/model-routes", "admin", a.hModelRoutes)
+	api("GET /panel/api/admin/model-access", "admin", a.hModelAccess)
 	api("POST /panel/api/admin/model-routes", "admin", a.hModelRouteSave)
 	api("PUT /panel/api/admin/model-routes/{id}", "admin", a.hModelRouteSave)
 	api("DELETE /panel/api/admin/model-routes/{id}", "admin", a.hModelRouteDelete)

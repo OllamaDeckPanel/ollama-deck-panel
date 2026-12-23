@@ -124,7 +124,7 @@ function Installed({ m, isAdmin }: { m: ReturnType<typeof useLoad<any>>; isAdmin
     <div className="card">
       <div className="row between"><h3>{tr(isAdmin ? 'models.installed' : 'models.available', { n: m.data.models.length })}</h3><button className="ghost small" onClick={m.reload}>{tr('models.refresh')}</button></div>
       {isAdmin && <p className="muted small">在终端用 <code>ollama pull</code> 下载的模型这里看不到？到 <a href="#/ollama">Ollama 服务 → 找回终端下载的模型</a> 扫描并导入。</p>}
-      {m.data.models.length === 0 ? <Empty>{tr('models.empty')}{isAdmin && '到「拉取模型」选一个，纯 CPU 机器推荐 qwen3:1.7b 或 qwen2.5:1.5b。'}</Empty> : (
+      {m.data.models.length === 0 ? <Empty>{tr(m.data.empty_reason ? 'models.none_' + m.data.empty_reason : 'models.empty')}{isAdmin && '到「拉取模型」选一个，纯 CPU 机器推荐 qwen3:1.7b 或 qwen2.5:1.5b。'}</Empty> : (
         <div className="table-wrap"><table>
           <thead><tr><th>{tr('models.name')}</th><th>{tr('models.params')}</th><th>{tr('models.quant')}</th><th>{tr('models.size')}</th><th>{tr('models.modified')}</th><th>{tr('models.status')}</th>{isAdmin && <th></th>}</tr></thead>
           <tbody>
