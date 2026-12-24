@@ -326,6 +326,37 @@ CREATE TABLE IF NOT EXISTS telegram_links(
   enabled {{INT}} NOT NULL DEFAULT 1,
   created_at {{INT}} NOT NULL
 );
+CREATE TABLE IF NOT EXISTS telegram_bots(
+  id {{ID}},
+  user_id {{INT}} NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  tg_id {{INT}} NOT NULL UNIQUE,
+  username TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  token_enc TEXT NOT NULL,
+  enabled {{INT}} NOT NULL DEFAULT 1,
+  read_all {{INT}} NOT NULL DEFAULT 0,
+  created_at {{INT}} NOT NULL
+);
+CREATE TABLE IF NOT EXISTS telegram_bot_links(
+  id {{ID}},
+  bot_id {{INT}} NOT NULL REFERENCES telegram_bots(id) ON DELETE CASCADE,
+  user_id {{INT}} NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  chat_id {{INT}} NOT NULL,
+  chat_type TEXT NOT NULL DEFAULT 'private',
+  tg_username TEXT NOT NULL DEFAULT '',
+  tg_name TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL DEFAULT '',
+  prompt TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  alerts {{INT}} NOT NULL DEFAULT 0,
+  enabled {{INT}} NOT NULL DEFAULT 1,
+  reply_mode TEXT NOT NULL DEFAULT 'mention',
+  allow_all {{INT}} NOT NULL DEFAULT 1,
+  rules TEXT NOT NULL DEFAULT '',
+  bound_by {{INT}} NOT NULL DEFAULT 0,
+  created_at {{INT}} NOT NULL,
+  UNIQUE(bot_id, chat_id)
+);
 CREATE TABLE IF NOT EXISTS usage_user_daily(
   date TEXT NOT NULL,
   user_id {{INT}} NOT NULL,
@@ -596,6 +627,9 @@ var migrations = []struct{ table, col, def string }{
 	{"auto_buy", "currency", "TEXT NOT NULL DEFAULT 'USD'"},
 	{"billing_accounts", "currency", "TEXT NOT NULL DEFAULT 'USD'"},
 	{"postpaid_statements", "currency", "TEXT NOT NULL DEFAULT 'USD'"},
+	// v0.14: per-group rules, see telegram_rules.go
+	{"telegram_links", "rules", "TEXT NOT NULL DEFAULT ''"},
+	{"telegram_links", "bound_by", "{{INT}} NOT NULL DEFAULT 0"},
 }
 
 // indexes on columns added by migrations

@@ -309,3 +309,6 @@ a.button:hover { border-color: var(--primary); text-decoration: none; }
 .sidebar-foot button { white-space: nowrap; }
 .pay-option { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; padding: 12px 14px; margin: 6px 0; text-align: left; }
 .pay-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
+.tg-bot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 0; border-top: 1px solid var(--border); }
+.tg-opt { display: flex; gap: 6px; align-items: flex-start; padding: 5px 0; }
+.tg-opt .hint { display: block; }
