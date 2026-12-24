@@ -72,10 +72,10 @@ function TelegramBot() {
   const [busy, setBusy] = useState(false)
   if (!d.data) return <div className="card"><h3>Telegram 机器人</h3><ErrorBox error={d.error} /></div>
   const s = d.data.settings
-  const save = async (enabled: boolean, tk?: string, noOwn?: boolean) => {
+  const save = async (enabled: boolean, tk?: string, more?: { no_own_bots?: boolean; no_shared_bot?: boolean }) => {
     setBusy(true)
     try {
-      const r = await put('/telegram/settings', { enabled, token: tk, no_own_bots: noOwn })
+      const r = await put('/telegram/settings', { enabled, token: tk, ...more })
       toast(r.bot_name ? '已保存，机器人 @' + r.bot_name : '已保存'); setToken(''); d.reload()
     } catch (e: any) { toast(e.message, 'err') } finally { setBusy(false) }
   }
@@ -92,7 +92,8 @@ function TelegramBot() {
         <label className="small"><input type="checkbox" checked={s.enabled} disabled={busy} onChange={e => save(e.target.checked)} /> 启用机器人</label>
         <button className="ghost small danger" disabled={busy} onClick={() => confirm('删除机器人 Token？已绑定的账号会保留，但收不到消息。') && save(false, '')}>删除 Token</button>
       </div>}
-      <label className="block small"><input type="checkbox" checked={!s.no_own_bots} disabled={busy} onChange={e => save(s.enabled, undefined, !e.target.checked)} /> 允许用户绑定自己的 Telegram 机器人（关闭后，用户已绑定的机器人停止工作，设置保留）</label>
+      <label className="block small"><input type="checkbox" checked={!s.no_shared_bot} disabled={busy} onChange={e => save(s.enabled, undefined, { no_shared_bot: !e.target.checked })} /> 允许用户使用公用机器人（关闭后只有管理员能用，用户已绑定的账号和群停止回答，设置保留）</label>
+      <label className="block small"><input type="checkbox" checked={!s.no_own_bots} disabled={busy} onChange={e => save(s.enabled, undefined, { no_own_bots: !e.target.checked })} /> 允许用户绑定自己的 Telegram 机器人（关闭后，用户已绑定的机器人停止工作，设置保留）</label>
     </div>
   )
 }

@@ -32,7 +32,8 @@ type TelegramSettings struct {
 	HasToken bool   `json:"has_token"`
 	Enabled  bool   `json:"enabled"`
 	BotName  string `json:"bot_name"`
-	NoOwn    bool   `json:"no_own_bots"` // users may not add bots of their own
+	NoOwn    bool   `json:"no_own_bots"`   // users may not add bots of their own
+	NoShared bool   `json:"no_shared_bot"` // the shared bot is for admins only
 }
 
 type tgState struct {
@@ -71,6 +72,9 @@ func (a *App) tgSettings() TelegramSettings {
 	s.HasToken = s.TokenEnc != ""
 	return s
 }
+
+// tgSharedOff: the admin keeps the shared bot from this user. Bound chats stay, but get no answers.
+func (a *App) tgSharedOff(u *User) bool { return !u.isAdmin() && a.tgSettings().NoShared }
 
 func (a *App) tgToken() string {
 	s := a.tgSettings()
@@ -403,6 +407,8 @@ const tgHelp = `可用命令：
 /status 设备状态（管理员）
 直接发文字就是和模型对话。在群里：@机器人 或回复机器人的消息来提问，其他消息按面板里这个群的规则处理。`
 
+const tgSharedOffText = "管理员没有开放公用机器人，请在面板的「Telegram」页绑定自己的机器人。"
+
 // tgAnonAdmin is the sender of messages that group admins send anonymously.
 const tgAnonAdmin = 1087968824
 
@@ -480,6 +486,10 @@ func (a *App) tgHandle(conn tgConn, m *tgMessage) {
 			reply("绑定码无效或已过期（10 分钟有效），请在面板重新生成。")
 			return
 		}
+		if u := a.userByID(c.user); conn.id == 0 && (u == nil || a.tgSharedOff(u)) { // switched off after the code was made
+			reply(tgSharedOffText)
+			return
+		}
 		name := strings.TrimSpace(m.From.FirstName + " " + m.From.LastName)
 		uname := m.From.Username
 		ctype := "private"
@@ -546,6 +556,12 @@ func (a *App) tgHandle(conn tgConn, m *tgMessage) {
 	if user == nil || user.Disabled {
 		if toUs {
 			reply("绑定的面板用户不存在或已被禁用。")
+		}
+		return
+	}
+	if conn.id == 0 && a.tgSharedOff(user) {
+		if toUs {
+			reply(tgSharedOffText)
 		}
 		return
 	}
@@ -859,9 +875,10 @@ func (a *App) hTgSettings(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) hTgSave(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Token   *string `json:"token"`
-		Enabled bool    `json:"enabled"`
-		NoOwn   *bool   `json:"no_own_bots"`
+		Token    *string `json:"token"`
+		Enabled  bool    `json:"enabled"`
+		NoOwn    *bool   `json:"no_own_bots"`
+		NoShared *bool   `json:"no_shared_bot"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(w, 400, "参数错误")
@@ -870,6 +887,9 @@ func (a *App) hTgSave(w http.ResponseWriter, r *http.Request) {
 	s := a.tgSettings()
 	if in.NoOwn != nil {
 		s.NoOwn = *in.NoOwn
+	}
+	if in.NoShared != nil {
+		s.NoShared = *in.NoShared
 	}
 	s.Enabled = in.Enabled
 	if in.Token != nil {
@@ -900,7 +920,7 @@ func (a *App) hTgSave(w http.ResponseWriter, r *http.Request) {
 	}
 	s.HasToken = false
 	a.setSettingJSON("telegram", s)
-	a.audit(currentUser(r), panelIP(r), "telegram_settings", "", map[string]any{"enabled": s.Enabled, "own_bots": !s.NoOwn})
+	a.audit(currentUser(r), panelIP(r), "telegram_settings", "", map[string]any{"enabled": s.Enabled, "own_bots": !s.NoOwn, "shared_bot": !s.NoShared})
 	a.tgSync()
 	writeJSON(w, 200, map[string]any{"ok": true, "bot_name": s.BotName})
 }
@@ -927,7 +947,8 @@ func (a *App) hTgLinks(w http.ResponseWriter, r *http.Request) {
 		rows.Close()
 	}
 	s := a.tgSettings()
-	writeJSON(w, 200, map[string]any{"links": out, "bot_name": s.BotName, "bot_ready": s.Enabled && s.TokenEnc != ""})
+	off := a.tgSharedOff(u)
+	writeJSON(w, 200, map[string]any{"links": out, "bot_name": s.BotName, "bot_ready": s.Enabled && s.TokenEnc != "" && !off, "shared_off": off})
 }
 
 func (a *App) hTgBindCode(w http.ResponseWriter, r *http.Request) {
@@ -940,6 +961,9 @@ func (a *App) hTgBindCode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		conn = tgConn{id: b.ID, name: b.Username}
+	} else if a.tgSharedOff(u) {
+		writeCode(w, 403, "tg_shared_off", "管理员没有开放公用机器人")
+		return
 	}
 	n, _ := rand.Int(rand.Reader, big.NewInt(1<<40))
 	code := strings.ToUpper(strconv.FormatInt(n.Int64(), 36))
@@ -1039,6 +1063,10 @@ func (a *App) hTgTest(w http.ResponseWriter, r *http.Request) {
 	l, ok := a.tgOwnLink(r)
 	if !ok {
 		writeErr(w, 404, "不存在")
+		return
+	}
+	if l.BotID == 0 && a.tgSharedOff(currentUser(r)) {
+		writeCode(w, 403, "tg_shared_off", "管理员没有开放公用机器人")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)

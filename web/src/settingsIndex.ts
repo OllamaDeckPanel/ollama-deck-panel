@@ -59,6 +59,7 @@ export const SETTINGS: SettingItem[] = [
     ['广告语', '品牌 登录页 slogan'],
     ['登录页底部文字', '品牌 公告 notice'],
     ['Telegram 机器人', 'bot token 预警 通知'],
+    ['允许用户使用公用机器人', 'telegram bot 客户 shared bot'],
     ['允许用户绑定自己的 Telegram 机器人', 'bot 群 客户 own bot'],
     ['数据库备份', 'cloudflare r2 bucket endpoint access key 恢复 backup restore'],
     ['备份加密密码', 'backup password'],

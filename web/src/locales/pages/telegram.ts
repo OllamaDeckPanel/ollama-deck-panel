@@ -171,6 +171,7 @@ const tbl: PageTable = {
   "err.tg_not_in_chat": ["The bot cannot write there: it was removed from the group or blocked.", "ボットが投稿できません。グループから外されたか、ブロックされています。", "机器人没法在那里发消息：可能已被移出群或被拉黑。", "機器人沒辦法在那裡傳訊息：可能已被移出群組或被封鎖。", "봇이 메시지를 보낼 수 없습니다. 그룹에서 제거되었거나 차단되었습니다."],
   "err.tg_other": ["Telegram returned an error. Try again later.", "Telegram がエラーを返しました。後でもう一度お試しください。", "Telegram 返回错误，请稍后再试。", "Telegram 傳回錯誤，請稍後再試。", "Telegram에서 오류가 발생했습니다. 나중에 다시 시도하세요."],
   "err.tg_own_off": ["Adding your own bot is not available on this site.", "このサイトでは自分のボットを追加できません。", "本站没有开放绑定自己的机器人。", "本站沒有開放綁定自己的機器人。", "이 사이트에서는 내 봇을 추가할 수 없습니다."],
+  "err.tg_shared_off": ["The shared bot is not available to users.", "共用ボットは利用できません。", "管理员没有开放公用机器人。", "管理員沒有開放公用機器人。", "공용 봇은 사용할 수 없습니다."],
   "err.tg_shared": ["This is the site's shared bot. Create your own with @BotFather.", "これはサイトの共用ボットです。@BotFather で自分のボットを作成してください。", "这是本站的公用机器人，请在 @BotFather 创建自己的机器人。", "這是本站的公用機器人，請在 @BotFather 建立自己的機器人。", "이 사이트의 공용 봇입니다. @BotFather에서 내 봇을 만드세요."],
   "err.tg_taken": ["This bot is already bound to another account.", "このボットは別のアカウントに連携されています。", "这个机器人已经被其他账号绑定。", "這個機器人已經被其他帳號綁定。", "이 봇은 이미 다른 계정에 연결되어 있습니다."],
   "err.tg_max": ["You have reached the maximum number of bots.", "ボット数の上限に達しました。", "机器人数量已达上限。", "機器人數量已達上限。", "봇 수가 한도에 도달했습니다."],

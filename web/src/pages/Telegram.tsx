@@ -68,6 +68,7 @@ export default function Telegram({ me }: { me: Me }) {
     const x = bots.find(x => x.id === l.bot_id)
     return x ? '@' + x.username : '#' + l.bot_id
   }
+  const off = (l: TgLink) => !l.bot_id && d.data.shared_off
   const summary = (l: TgLink) => {
     const r = l.rules
     if (!r) return ''
@@ -85,13 +86,13 @@ export default function Telegram({ me }: { me: Me }) {
           <td className="small">{botOf(l)}</td>
           {groups && <td className="small">{summary(l)}{l.rules?.who !== 'all' && <div className="muted">{t('tr.w_' + l.rules?.who)}</div>}</td>}
           <td className="small">{l.model || <span className="muted">{t('tg.auto')}</span>}</td>
-          <td>{l.enabled ? <Badge kind="ok">{t('tg.enabled')}</Badge> : <Badge kind="muted">{t('tg.disabled')}</Badge>}{l.alerts && <> <Badge kind="warn">{t('tg.alerts')}</Badge></>}</td>
+          <td>{off(l) ? null : l.enabled ? <Badge kind="ok">{t('tg.enabled')}</Badge> : <Badge kind="muted">{t('tg.disabled')}</Badge>}{off(l) && <div className="err-text small">{t('err.tg_shared_off')}</div>}{l.alerts && <> <Badge kind="warn">{t('tg.alerts')}</Badge></>}</td>
           <td className="small nowrap">{fmtTime(l.created_at)}</td>
           <td className="nowrap">
             {l.user_id === me.id && <>
               {groups ? <a className="btn small" href={'#/telegram?group=' + linkKey(l)}>{t('tg.rules')}</a>
                 : <button className="ghost small" onClick={() => setEdit({ ...l })}>{t('tg.settings')}</button>}
-              <button className="ghost small" onClick={() => call(() => post(linkPath(l) + '/test'), t('tg.test_sent'))}>{t('tg.test')}</button>
+              {!off(l) && <button className="ghost small" onClick={() => call(() => post(linkPath(l) + '/test'), t('tg.test_sent'))}>{t('tg.test')}</button>}
               <button className="ghost small danger" onClick={() => { if (confirm(t('tg.unbind_confirm', { name: linkName(l) }))) call(() => del(linkPath(l))) }}>{t('tg.unbind')}</button>
             </>}
           </td>

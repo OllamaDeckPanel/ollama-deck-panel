@@ -377,3 +377,61 @@ func TestGroupRules(t *testing.T) {
 		t.Error(bad, err)
 	}
 }
+
+func TestSharedBotOnlyForAdmins(t *testing.T) {
+	f := newFakeTelegram(t)
+	app := newTestApp(t)
+	addFakeDevice(t, app, "d", "qwen3:1b")
+	alice, _ := signIn(t, app, "alice", "user")
+	admin, _ := signIn(t, app, "root", "admin")
+	const base = "/panel/api/telegram"
+	set := func(off bool) {
+		t.Helper()
+		if st, m, _ := admin.do("PUT", base+"/settings", map[string]any{"enabled": true, "no_shared_bot": off}); st != 200 {
+			t.Fatal(st, m)
+		}
+	}
+	if st, m, _ := admin.do("PUT", base+"/settings", map[string]any{"enabled": true, "token": tokA}); st != 200 {
+		t.Fatal(st, m)
+	}
+	code := func(c *tclient) string {
+		t.Helper()
+		_, m, _ := c.do("POST", base+"/bind-code", nil)
+		s, _ := m["code"].(string)
+		return s
+	}
+	say := func(chat, from int64, text, want string) {
+		t.Helper()
+		f.say(tokA, chat, from, text, nil)
+		if got := f.wait(want == "")["text"].(string); !strings.Contains(got, want) || want == "" && got != "" {
+			t.Errorf("%s: %q, want %q", text, got, want)
+		}
+	}
+	say(-500, 7, "/bind@alpha_bot "+code(alice), "已绑定")
+	say(-500, 7, "@alpha_bot q", "hi")
+	say(8, 8, "/bind "+code(admin), "已绑定")
+	late := code(alice)
+
+	set(true)
+	say(-500, 7, "@alpha_bot q", "没有开放公用机器人")
+	say(-500, 7, "chatter", "")
+	say(-501, 7, "/bind@alpha_bot "+late, "没有开放公用机器人")
+	say(8, 8, "q", "hi") // admins keep it
+	_, m, _ := alice.do("GET", base+"/links", nil)
+	l := m["links"].([]any)
+	if len(l) != 1 || m["bot_ready"] != false || m["shared_off"] != true {
+		t.Error(m)
+	}
+	id := fmt.Sprint(l[0].(map[string]any)["id"])
+	for _, p := range []string{"/bind-code", "/links/" + id + "/test"} {
+		if st, m, _ := alice.do("POST", base+p, nil); st != 403 || m["code"] != "tg_shared_off" {
+			t.Error(p, st, m)
+		}
+	}
+	if st, m, _ := alice.do("POST", base+"/bots", map[string]any{"token": tokB}); st != 200 {
+		t.Error("own bots are a separate switch", st, m)
+	}
+
+	set(false)
+	say(-500, 7, "@alpha_bot q", "hi")
+}
