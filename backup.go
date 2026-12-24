@@ -63,7 +63,7 @@ func (a *App) backupSettings() BackupSettings {
 // A new table must be added here or to notBackedUp; TestEveryTableIsBackedUp checks that.
 var backupTables = []string{"users", "settings", "device_groups", "devices", "api_keys", "ip_rules",
 	"usage_daily", "audit_logs", "model_meta", "model_stats", "bench_results", "conversations", "memories", "vast_rentals",
-	"security_events", "telegram_links", "usage_user_daily", "model_marks", "model_library", "domains", "sec_baselines",
+	"security_events", "telegram_links", "telegram_bots", "telegram_bot_links", "usage_user_daily", "model_marks", "model_library", "domains", "sec_baselines",
 	"inspections", "backups", "products", "user_plans", "user_identities", "orders", "pay_channels", "auto_buy",
 	"billing_accounts", "postpaid_statements", "model_licenses", "request_logs"}
 
@@ -72,7 +72,7 @@ var notBackedUp = []string{"sessions", "email_tokens"}
 
 // laterTables did not exist, or were left out, in backups made by older versions, and lose their rows
 // when users are replaced. Restoring such a backup keeps the current rows, see importDB.
-var laterTables = []string{"user_plans", "user_identities", "auto_buy", "billing_accounts", "postpaid_statements"}
+var laterTables = []string{"user_plans", "user_identities", "auto_buy", "billing_accounts", "postpaid_statements", "telegram_bots", "telegram_bot_links"}
 
 type backupFile struct {
 	Format    string                      `json:"format"`
@@ -890,6 +890,7 @@ func (a *App) hBackupRestore(w http.ResponseWriter, r *http.Request) {
 	clear(planCache.m)
 	planCache.Unlock()
 	a.direct.apply()
+	a.tgSync()
 	notes := append(restoreNotes(f, same, f.autoBuyOn(), a.portal().AutoBuy, late), a.restoredSites(r, before)...)
 	writeJSON(w, 200, map[string]any{"ok": true, "counts": counts, "notes": notes, "message": "已恢复。请重新登录；建议执行 systemctl restart ollamadeck 让所有服务按新数据重启"})
 }

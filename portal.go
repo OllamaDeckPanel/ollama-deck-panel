@@ -521,6 +521,8 @@ func (a *App) resetUnverified(uid int64, email string) {
 	a.db.Exec(`DELETE FROM user_identities WHERE user_id=? AND email<>?`, uid, email)
 	a.db.Exec(`UPDATE api_keys SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL`, time.Now().Unix(), uid)
 	a.db.Exec(`DELETE FROM telegram_links WHERE user_id=?`, uid)
+	a.db.Exec(`DELETE FROM telegram_bots WHERE user_id=?`, uid) // with their chats
+	a.tgSync()
 	a.db.Exec(`UPDATE users SET totp_enabled=0, totp_secret_enc='', totp_last=0 WHERE id=?`, uid)
 }
 

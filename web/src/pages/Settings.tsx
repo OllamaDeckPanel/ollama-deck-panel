@@ -72,17 +72,17 @@ function TelegramBot() {
   const [busy, setBusy] = useState(false)
   if (!d.data) return <div className="card"><h3>Telegram 机器人</h3><ErrorBox error={d.error} /></div>
   const s = d.data.settings
-  const save = async (enabled: boolean, tk?: string) => {
+  const save = async (enabled: boolean, tk?: string, more?: { no_own_bots?: boolean; no_shared_bot?: boolean }) => {
     setBusy(true)
     try {
-      const r = await put('/telegram/settings', tk !== undefined ? { enabled, token: tk } : { enabled })
+      const r = await put('/telegram/settings', { enabled, token: tk, ...more })
       toast(r.bot_name ? '已保存，机器人 @' + r.bot_name : '已保存'); setToken(''); d.reload()
     } catch (e: any) { toast(e.message, 'err') } finally { setBusy(false) }
   }
   return (
     <div className="card">
       <h3>Telegram 机器人</h3>
-      <p className="muted small">一个机器人同时用于：① 管理员接收安全/离线预警，② 用户在 Telegram 里直接和模型对话。在 Telegram 里找 <b>@BotFather</b> 发送 <code>/newbot</code> 创建机器人，把它给的 Token 填到这里。用户在「Telegram」页面生成绑定码完成绑定。服务器访问不了 api.telegram.org 时，会使用上面的 HTTP 代理。</p>
+      <p className="muted small">一个机器人同时用于：① 管理员接收安全/离线预警，② 用户在 Telegram 里直接和模型对话。在 Telegram 里找 <b>@BotFather</b> 发送 <code>/newbot</code> 创建机器人，把它给的 Token 填到这里。用户在「Telegram」页面绑定账号和群，也可以在那里绑定自己的机器人。服务器访问不了 api.telegram.org 时，会使用上面的 HTTP 代理。</p>
       <div className="small">状态：{s.has_token ? <>机器人 <b>@{s.bot_name}</b>，{s.enabled ? (d.data.running ? '运行中' : '启动中…') : '已停用'}</> : '未配置'}{d.data.error && <span className="err-text"> · {d.data.error}</span>}</div>
       <div className="row gap-s" style={{ marginTop: 8 }}>
         <input type="password" style={{ flex: 1 }} placeholder={s.has_token ? '已保存（填写新 Token 可替换）' : '123456789:AA…'} value={token} onChange={e => setToken(e.target.value)} />
@@ -92,6 +92,8 @@ function TelegramBot() {
         <label className="small"><input type="checkbox" checked={s.enabled} disabled={busy} onChange={e => save(e.target.checked)} /> 启用机器人</label>
         <button className="ghost small danger" disabled={busy} onClick={() => confirm('删除机器人 Token？已绑定的账号会保留，但收不到消息。') && save(false, '')}>删除 Token</button>
       </div>}
+      <label className="block small"><input type="checkbox" checked={!s.no_shared_bot} disabled={busy} onChange={e => save(s.enabled, undefined, { no_shared_bot: !e.target.checked })} /> 允许用户使用公用机器人（关闭后只有管理员能用，用户已绑定的账号和群停止回答，设置保留）</label>
+      <label className="block small"><input type="checkbox" checked={!s.no_own_bots} disabled={busy} onChange={e => save(s.enabled, undefined, { no_own_bots: !e.target.checked })} /> 允许用户绑定自己的 Telegram 机器人（关闭后，用户已绑定的机器人停止工作，设置保留）</label>
     </div>
   )
 }
